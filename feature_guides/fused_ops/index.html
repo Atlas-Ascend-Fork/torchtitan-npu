@@ -420,8 +420,10 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
   <code>HcHead.Config</code>；同一节点只能选择一个实现。DeepSeek-V4.1 另有
   <code>tilelang.tilelang_hc_pre</code> / <code>tilelang.tilelang_hc_post</code>，分别声明 V4.1 自己的 <code>HcPre.Config</code> / <code>HcPost.Config</code>；
   pre 侧与 <code>mhc.asc_sinkhorn</code> / <code>mhc.asc_hc_premix</code> 三者互斥，
-  post 侧与 <code>mhc.asc_hc_post</code> 互斥。Ascend 侧只支持 <code>hc_mult=4</code>，且仅 A5（Ascend 950）可用，
-  要求 <code>bfloat16</code> 输入与 <code>hidden % 64 == 0</code>；launcher 通过 <code>USE_TILELANG</code> 选择。</li>
+  post 侧与 <code>mhc.asc_hc_post</code> 互斥。AscendC 入口统一要求 <code>hc_mult=4</code>：<code>mhc.asc_sinkhorn</code>完成 <code>comb</code> 的 Sinkhorn 均衡；
+  <code>mhc.asc_hc_premix</code> 把系数推导、Sinkhorn 与压流整段融合（需 CANN 提供带 <code>pre_mix</code> 的
+  <code>mhc_pre_sinkhorn</code> 与反向 v2）；TileLang 入口要求 <code>bfloat16</code> 输入与 <code>hidden % 64 == 0</code>；
+  launcher 通过 <code>USE_TILELANG</code> 选择。</li>
 <li>两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 <code>fqns</code> 缩小范围。</li>
 </ul>
