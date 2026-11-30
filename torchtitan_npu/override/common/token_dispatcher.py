@@ -579,6 +579,9 @@ class AscMoonEPTokenDispatcher(AscDeepEPTokenDispatcher):
 
     def __init__(self, config: Config):
         super().__init__(config)
+
+        from torchtitan_npu.ops.ascendc import moonep  # noqa: TC001
+
         self.expert_hidden_dim = config.expert_hidden_dim
         self.context: moonep.MoonEPContextHandle | None = None
 

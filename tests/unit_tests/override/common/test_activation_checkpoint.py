@@ -113,13 +113,31 @@ def test_factory_parses_a_comma_separated_edit_string() -> None:
     "edit",
     [
         "torch.ops.aten.bmm.default",
-        "+torch.ops.aten.bmm",
-        "+torch.ops.aten",
-        "+torch.ops.aten.not_an_op.default",
+        "+aten.bmm.default",
+        "+torch.ops.aten..default",
+        "+torch.ops.aten.bad-name.default",
         "",
     ],
-    ids=["missing-sign", "overload-packet", "namespace", "unknown-op", "empty"],
+    ids=["missing-sign", "missing-prefix", "empty-op", "invalid-op-name", "empty"],
 )
-def test_factory_rejects_an_invalid_edit(edit: str) -> None:
+def test_factory_rejects_a_malformed_edit(edit: str) -> None:
     with pytest.raises(ValueError):
         update_save_ops(SelectiveAC.Config(), edits=edit)
+
+
+@pytest.mark.parametrize(
+    ("op", "error"),
+    [
+        ("torch.ops.aten", "must name a specific op overload"),
+        ("torch.ops.aten.bmm", "must name a specific op overload"),
+        ("torch.ops.aten.not_an_op.default", "is not a registered torch op"),
+        ("torch.ops.aten.bmm.default.extra", "is not a registered torch op"),
+        ("torch.ops.aten.bmm.overloads", "must name a specific op overload"),
+    ],
+    ids=["namespace", "overload-packet", "unregistered-op", "missing-attribute", "non-overload-attribute"],
+)
+def test_policy_rejects_an_unresolvable_edit_when_building_save_set(op: str, error: str) -> None:
+    config = update_save_ops(SelectiveAC.Config(), edits=f"+{op}")
+
+    with pytest.raises(ValueError, match=error):
+        config.build().get_save_ops()

@@ -15,11 +15,10 @@ applies a list of edits to that set, in order:
     -torch.ops.aten.bmm.default   drop the op (always recompute its outputs)
 
 Each entry must start with ``+`` or ``-`` followed by a fully qualified op
-overload such as ``torch.ops.aten.bmm.default``. The path is resolved when the
-override is installed, so it must be registered by then; namespaces, overload
-packets and unknown paths are rejected there instead of silently doing
-nothing. The default is an empty list, so installing the override is a no-op
-baseline.
+overload such as ``torch.ops.aten.bmm.default``. Installing the override
+validates the path format. The policy resolves registered overloads when it
+builds the save set, after model components have registered their custom ops.
+The default is an empty list, so installing the override is a no-op baseline.
 
 Import it through ``--override.imports`` together with
 ``activation-checkpoint:selective``, e.g.:
@@ -38,12 +37,11 @@ _OP_PREFIX = "torch.ops."
 
 
 def _parse_edits(edits: list[str] | str | None) -> list[str]:
-    """Validate and resolve the ``edits`` override kwarg.
+    """Validate the syntax of the ``edits`` override kwarg.
 
     Override kwargs are parsed from JSON by torchtitan (``parse_cli_imports``),
     not by tyro, so a comma-separated string and a JSON array are both accepted
-    here. Each entry is resolved so an unparseable op fails at installation,
-    before the model is built.
+    here.
     """
     if edits is None:
         return []
@@ -54,9 +52,9 @@ def _parse_edits(edits: list[str] | str | None) -> list[str]:
         if not entry or entry[0] not in ("+", "-"):
             raise ValueError(f"save-op edit must be '+torch.ops.<path>' or '-torch.ops.<path>', got {entry!r}.")
         name = entry[1:]
-        if not name.startswith(_OP_PREFIX) or name == _OP_PREFIX:
-            raise ValueError(f"save-op edit must use a fully qualified 'torch.ops.' name, got {entry!r}.")
-        _resolve_op(name)
+        path = name.removeprefix(_OP_PREFIX).split(".")
+        if not name.startswith(_OP_PREFIX) or not all(part.isidentifier() for part in path):
+            raise ValueError(f"save-op edit must use a dotted attribute path under 'torch.ops.', got {entry!r}.")
         parsed.append(entry)
     return parsed
 
