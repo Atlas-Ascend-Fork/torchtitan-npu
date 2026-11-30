@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         ComputeLayout,
     )
 
-    from torchtitan_npu.extensions.cpu_offload.staging import CpuStaging, TransferHandle
+    from torchtitan_npu.extensions.cpu_offload.staging import CpuStaging
 
 
 @dataclass(slots=True)
@@ -581,9 +581,6 @@ class CpuOffloadDistributedMuon(DistMuon):
         self._offload_states = offload_states
         self._compute_device = staging.device  # pyrefly: ignore [read-only]
         self._commit_stream = torch_npu.npu.Stream(device=self._compute_device)
-        self._scratch_by_slot: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
-        self._scratch_releases: dict[int, TransferHandle] = {}
-        self._retired_scratch: list[torch.Tensor] = []
         # Prepared parameter/momentum work is kept by logical parameter until
         # finalize.  This lets the next bucket H2D its weights before the
         # current bucket finishes Muon, while one bucket-level foreach D2H
@@ -653,9 +650,6 @@ class CpuOffloadDistributedMuon(DistMuon):
             replace(plan, device=self._compute_device) if isinstance(plan, _RedistributionBucketPlan) else plan
             for plan in self._bucket_plans
         )
-        self._scratch_by_slot.clear()
-        self._scratch_releases.clear()
-        self._retired_scratch.clear()
         self._prefetched_parameters.clear()
         self._prefetched_momenta.clear()
         self._pending_parameter_prefetch.clear()
@@ -703,39 +697,18 @@ class CpuOffloadDistributedMuon(DistMuon):
     def _scratch_like(
         self,
         tensor: torch.Tensor,
-        *,
-        owner: torch.Tensor,
-        kind: str,
     ) -> torch.Tensor:
-        # The owner is the stable logical parameter, not a storage base:
-        # different CPU parameters can be slices of the same pinned slab.
-        key = (id(owner), kind, tensor.dtype)
-        scratch = self._scratch_by_slot.get(key)
-        if scratch is None or scratch.numel() < tensor.numel():
-            if scratch is not None:
-                self._retired_scratch.append(scratch)
-            scratch = torch.empty(
-                tensor.numel(),
-                dtype=tensor.dtype,
-                device=self._compute_device,
-            )
-            self._scratch_by_slot[key] = scratch
-        return scratch[: tensor.numel()].view(tensor.shape)
+        """Allocate one device work buffer for the current prefetch.
 
-    def _wait_for_scratch(self, scratch: torch.Tensor, stream: torch.Stream) -> None:
-        release = self._scratch_releases.pop(
-            scratch.untyped_storage().data_ptr(),
-            None,
-        )
-        if release is not None:
-            release.wait_on(stream)
-
-    def _release_scratch(
-        self,
-        scratch: torch.Tensor,
-        handle: TransferHandle,
-    ) -> None:
-        self._scratch_releases[scratch.untyped_storage().data_ptr()] = handle
+        The buffer lifetime is managed by ``_prefetched_*`` and
+        ``_pending_d2h`` until ``submit_d2h_batch`` records the commit stream.
+        Scratch buffers are intentionally not cached across steps.
+        """
+        return torch.empty(
+            tensor.numel(),
+            dtype=tensor.dtype,
+            device=self._compute_device,
+        ).view(tensor.shape)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # pyrefly: ignore [bad-override]
@@ -743,8 +716,6 @@ class CpuOffloadDistributedMuon(DistMuon):
         result = super().step(closure)
         self._flush_parameter_d2h()
         self._staging.wait()
-        self._scratch_releases.clear()
-        self._retired_scratch.clear()
         self._prefetched_parameters.clear()
         self._prefetched_momenta.clear()
         return result
@@ -825,8 +796,7 @@ class CpuOffloadDistributedMuon(DistMuon):
         with torch_npu.npu.stream(h2d_stream):
             for layout in compute_layouts:
                 _, momentum, _, _ = self._local_gradient_and_momentum(layout)
-                work = self._scratch_like(momentum, owner=layout.param, kind="momentum-prefetch")
-                self._wait_for_scratch(work, h2d_stream)
+                work = self._scratch_like(momentum)
                 sources, destinations = groups.setdefault(momentum.dtype, ([], []))
                 sources.append(momentum)
                 destinations.append(work)
@@ -857,12 +827,7 @@ class CpuOffloadDistributedMuon(DistMuon):
         with torch_npu.npu.stream(transfer_stream):
             for compute_layout in layouts:
                 local_param = compute_layout.param.to_local()
-                parameter_work = self._scratch_like(
-                    local_param,
-                    owner=compute_layout.param,
-                    kind="parameter-prefetch",
-                )
-                self._wait_for_scratch(parameter_work, transfer_stream)
+                parameter_work = self._scratch_like(local_param)
                 groups.setdefault(local_param.dtype, []).append((compute_layout, local_param, parameter_work))
             for group in groups.values():
                 ready = self._staging.submit_h2d_batch(
@@ -929,14 +894,12 @@ class CpuOffloadDistributedMuon(DistMuon):
             group[1].append(source)
             group[2].append(destination)
         for (_source_dtype, _producer_id), (producer, sources, destinations) in groups.items():
-            handle = self._staging.submit_d2h_batch(
+            self._staging.submit_d2h_batch(
                 sources,
                 destinations,
                 producer_stream=producer,
                 stream=self._commit_stream,
             )
-            for source in sources:
-                self._release_scratch(source, handle)
         self._pending_d2h.clear()
 
 
