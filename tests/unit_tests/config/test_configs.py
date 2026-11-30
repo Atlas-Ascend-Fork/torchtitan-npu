@@ -6,7 +6,7 @@
 import sys
 import types
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 import pytest
 from torchtitan.config import ConfigManager
@@ -450,6 +450,47 @@ def test_config_manager_materializes_muon_from_cli(monkeypatch, tmp_path):
     assert muon_group.optimizer_kwargs["foreach"] is False
     assert adamw_group.optimizer_name == "AdamW"
     assert adamw_group.optimizer_kwargs["foreach"] is False
+
+
+def test_muon_materialization_requires_a_profile_before_mutating_optimizer_groups():
+    config = OptimizerConfig(name="Muon")
+    groups = list(config.param_groups)
+    factories = dict(config.optimizer_factory_kwargs_by_name)
+
+    with pytest.raises(ValueError, match="Muon profile"):
+        config.materialize()
+
+    assert config.param_groups == groups
+    assert config.optimizer_factory_kwargs_by_name == factories
+
+
+def test_muon_materialization_preserves_the_profile_and_replica_specific_options():
+    profile = MuonOptimizerProfile(
+        muon_pattern=r"^matrix\.weight$",
+        optimizer_factory_kwargs={"DistMuon": {"bucket_configs": ()}},
+    )
+    config = OptimizerConfig(
+        name="Muon",
+        lr=0.002,
+        beta2=0.95,
+        muon_enable_hsdp_replica_dedup=True,
+        _muon_profile=profile,
+    )
+    other = replace(config, muon_enable_hsdp_replica_dedup=False)
+
+    config.materialize()
+    other.materialize()
+
+    matrix, fallback = config.param_groups
+    assert (matrix.optimizer_name, fallback.optimizer_name) == ("DistMuon", "AdamW")
+    assert (matrix.pattern, fallback.pattern) == (profile.muon_pattern, ".*")
+    assert matrix.optimizer_kwargs["lr"] == fallback.optimizer_kwargs["lr"] == pytest.approx(0.002)
+    assert fallback.optimizer_kwargs["betas"] == (0.9, 0.95)
+    first_factory = config.optimizer_factory_kwargs_by_name["DistMuon"]
+    second_factory = other.optimizer_factory_kwargs_by_name["DistMuon"]
+    assert first_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": True}
+    assert second_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": False}
+    assert profile.optimizer_factory_kwargs == {"DistMuon": {"bucket_configs": ()}}
 
 
 def test_config_manager_accepts_adamw_from_cli(monkeypatch, tmp_path):
