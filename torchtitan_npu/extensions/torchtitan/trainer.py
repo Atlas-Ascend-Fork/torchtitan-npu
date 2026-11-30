@@ -153,6 +153,15 @@ class TrainerEx(Trainer):
                         )
 
     def __init__(self, config: Config):
+        # CPU affinity early phase: bind main and every existing thread to
+        # this rank's device domain BEFORE the quantization converter, the
+        # pinned pools, and upstream Trainer.__init__ (model, DeepEP-dedicated
+        # HCCL group) allocate memory — first-touch locality, and native
+        # binding stays off so born threads inherit the domain.
+        from torchtitan_npu.extensions.affinity import AffinityExtension
+
+        self.affinity: AffinityExtension | None = AffinityExtension.early_start()
+
         # Boundary for run-wide switches: a constructed-but-never-built config must not patch
         # anything, and a later run in this process must not inherit this one's bound -- at the
         # default degree `install` revokes it and the exchange falls back to the flat collective.
@@ -277,13 +286,18 @@ class TrainerEx(Trainer):
             )
             self.activation_offload.install(self.model_parts)
 
-        # CPU affinity runs last: every runtime thread it manages (acl /
+        # CPU affinity final phase: every runtime thread it manages (acl /
         # release / watchdog / CANN internals) is born by now, so binding
         # here cannot propagate a narrow mask to threads that do not exist
-        # yet. Later arrivals are healed by the daemon.
-        from torchtitan_npu.extensions.affinity import AffinityExtension
+        # yet. Later arrivals are healed by the daemon. When the early phase
+        # ran, this rebinds precisely on top of the domain-wide first-touch
+        # bind; mode 1 keeps the early bind as its final state.
+        if self.affinity is None:
+            from torchtitan_npu.extensions.affinity import AffinityExtension
 
-        self.affinity: AffinityExtension | None = AffinityExtension.start()
+            self.affinity = AffinityExtension.start()
+        else:
+            self.affinity = self.affinity.finalize()
 
     def forward_backward_step(self, *args: Any, **kwargs: Any) -> Any:
         if self.anticipatory_schedule is not None:
