@@ -293,6 +293,8 @@ FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。DeepSeek `all_block_fp8` 与 Qwen3.5 `W4A8_MXFP`/`W8A8_MXFP8` 中的 dense 权重仍使用 FP8 通信；Qwen3.5 dense recipe 选择 `mxfp4` 时直接报错，启用范围由白名单决定 |
 | `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（全部 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
+| `hif8-scale-interval` | `1` | HiF8 延迟张量缩放（DTS）窗口长度，单位为 optimizer step。`1` 为现算现用的 current scaling；大于 `1` 则每窗口刷新一次标度，并跨 rank MAX-all-reduce。仅 `all_hif8` recipe 可用；`deepseek_v4_flash_8p_cpt_4k_a5_hif8_dts.sh` 默认传 `20` |
+| `hif8-amax-history-len` | `16` | 每个 DTS 标度取最大值的历史观测条数（每窗口一条，在窗口末步采样）。仅在 `hif8-scale-interval` 大于 1 时读取 |
 | `kv-norm-quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |
 | `kv-norm-quantization.fqns` | 空列表 | V4 的量化插入位置，脚本使用 `.attention.kv_norm,.attention.compressor.norm` |
 | `kv-norm-quantization.block-size` | `32` | V4 KV Cache MXFP8 的 block size；A5 脚本使用 `64` |

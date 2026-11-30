@@ -83,19 +83,19 @@ _AC_BLOCK_OPS_PATCHED = [False]
 
 # extension.quantization.save-block-ops-level levels -> the transformer-block ops
 # added to the selective-AC save list, grouped by the module they belong to
-# and ordered by critical-path ms per saved GiB (best first).
+# and ordered best first.
 _BLOCK_SAVE_OPS = (
-    # 1: attention
-    (1, "cann_ops_transformer.sparse_flash_mla.default"),
-    (1, "cann_ops_transformer.lightning_indexer.default"),
-    # 2: mHC
-    (2, "cann_ops_transformer.mhc_pre_sinkhorn.default"),
-    (2, "cann_ops_transformer.mhc_post.default"),
-    (2, "npu.npu_mhc_sinkhorn.default"),
-    # 3: MoE routing
-    (3, "npu.npu_moe_token_permute.default"),
-    (3, "torchtitan_npu.npu_moe_re_routing.default"),
-    (3, "torchtitan_npu.npu_moe_token_unpermute.default"),
+    # 1: MoE routing
+    (1, "npu.npu_moe_token_permute.default"),
+    (1, "torchtitan_npu.npu_moe_re_routing.default"),
+    (1, "torchtitan_npu.npu_moe_token_unpermute.default"),
+    # 2: attention
+    (2, "cann_ops_transformer.sparse_flash_mla.default"),
+    (2, "cann_ops_transformer.lightning_indexer.default"),
+    # 3: mHC
+    (3, "cann_ops_transformer.mhc_pre_sinkhorn.default"),
+    (3, "cann_ops_transformer.mhc_post.default"),
+    (3, "npu.npu_mhc_sinkhorn.default"),
 )
 
 
@@ -228,7 +228,9 @@ def apply_quantization_converter(
         li_quantization=quantization_config.li_quantization,
         kv_norm_quantization=quantization_config.kv_norm_quantization,
         fsdp_prequantize_fqns=quantization_config.fsdp_prequantize_fqns,
-        enable_hif8_save_quant_codes=quantization_config.enable_hif8_save_quant_codes,
+        enable_save_quant_codes=quantization_config.enable_save_quant_codes,
+        hif8_scale_interval=quantization_config.hif8_scale_interval,
+        hif8_amax_history_len=quantization_config.hif8_amax_history_len,
         model_config=model_config,
         override_config=override_config,
     )

@@ -90,7 +90,11 @@ DEEPSEEK_V41_RECIPE_MATRIX = {
     ],
     "all_hif8": lambda filters, ctx: [
         ParamSwapSpec(
-            swap_config=_hif8_param_swap(ctx.enable_hif8_save_quant_codes),
+            swap_config=_hif8_param_swap(
+                ctx.enable_save_quant_codes,
+                ctx.hif8_scale_interval,
+                ctx.hif8_amax_history_len,
+            ),
             filter=any_config_filter(filters[V41FilterKeys.DENSE], filters[V41FilterKeys.ROUTED_EXPERT]),
         ),
     ],

@@ -19,14 +19,11 @@ from torchao_npu.quantization.quant_configs import (
 )
 from torchtitan.tools.logging import logger
 
-# extension.quantization.enable-hif8-save-quant-codes ops added to the
-# selective-AC save list.
-_QUANT_CODE_SAVE_OPS = (
-    "npu.npu_quantize.default",
-    "npu.npu_dynamic_quant.default",
-    "npu.npu_grouped_matmul.default",
-    "npu.npu_quant_matmul.default",
-)
+# extension.quantization.enable-save-quant-codes ops added to the
+# selective-AC save list. Other ops that can be added here:
+# npu.npu_quantize.default, npu.npu_dynamic_quant.default and
+# npu.npu_quant_matmul.default.
+_QUANT_CODE_SAVE_OPS = ("npu.npu_grouped_matmul.default",)
 
 _AC_QUANT_CODES_PATCHED = [False]
 
@@ -84,7 +81,7 @@ def _patch_selective_ac_save_ops(
 
 
 def _save_quant_codes_under_selective_ac(enable: bool) -> None:
-    """extension.quantization.enable-hif8-save-quant-codes: keep the quantized
+    """extension.quantization.enable-save-quant-codes: keep the quantized
     matmul's operands and result across the selective-AC boundary instead of
     re-deriving them in the backward.
 
@@ -94,7 +91,7 @@ def _save_quant_codes_under_selective_ac(enable: bool) -> None:
     """
     if not enable:
         return
-    _patch_selective_ac_save_ops(_AC_QUANT_CODES_PATCHED, _QUANT_CODE_SAVE_OPS, "enable_hif8_save_quant_codes")
+    _patch_selective_ac_save_ops(_AC_QUANT_CODES_PATCHED, _QUANT_CODE_SAVE_OPS, "enable_save_quant_codes")
 
 
 def mxfp8_param_swap() -> ParamSwapConfig:
@@ -154,10 +151,20 @@ def _param_swap_without_prequantize(param_swap: ParamSwapConfig) -> ParamSwapCon
     )
 
 
-def _hif8_param_swap(save_quant_codes: bool) -> ParamSwapConfig:
-    # Current/constant tensor scaling only: every quantize call recomputes
-    # its scale via npu_dynamic_quant, no persisted per-parameter state.
+def _hif8_param_swap(
+    save_quant_codes: bool,
+    scale_interval: int = 1,
+    amax_history_len: int = 16,
+) -> ParamSwapConfig:
+    # scale_interval 1 is current/constant tensor scaling: every quantize call
+    # recomputes its scale via npu_dynamic_quant, no persisted per-parameter
+    # state. Above 1 installs the delayed scaler, which is what makes the
+    # parameter-swap handler allocate each weight's scale slots.
     hif8_config = HiF8QuantizeConfig()
+    if scale_interval > 1:
+        from torchao_npu.ops import hif8_delayed
+
+        hif8_delayed.enable(scale_interval, amax_history_len=amax_history_len)
     _save_quant_codes_under_selective_ac(save_quant_codes)
     return ParamSwapConfig(
         weight_config=hif8_config,

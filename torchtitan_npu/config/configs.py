@@ -191,13 +191,24 @@ class QuantizationExtensionConfig:
     configuration and raises ``ValueError``.
     """
     kv_norm_quantization: KVNormQuantizationConfig = field(default_factory=KVNormQuantizationConfig)
-    enable_hif8_save_quant_codes: bool = False
-    """Keep HiF8's quantized operands and result across the
-    selective-AC boundary instead of re-deriving them in the backward. Off
-    by default (bit-identical to not patching the save list at all)."""
+    enable_save_quant_codes: bool = False
+    """Keep a quantized matmul's operands and result across the selective-AC
+    boundary instead of re-deriving them in the backward. Off by default
+    (bit-identical to not patching the save list at all); only the all_hif8
+    recipe wires this flag today."""
     save_block_ops_level: int = 0
-    """Add attention/mHC/MoE-routing NPU ops to the selective-AC MUST_SAVE
-    list (1-3, cumulative; recipe-independent). Off (0) by default."""
+    """Add NPU ops to the selective-AC MUST_SAVE list, by level: 1 is
+    MoE-routing, 2 adds attention, 3 adds mHC (cumulative;
+    recipe-independent). Off (0) by default."""
+    hif8_scale_interval: int = 1
+    """HiF8 delayed tensor scaling (DTS) interval, in optimizer steps. 1
+    (default) is current scaling; above 1 refreshes the scale once per window
+    from an amax MAX-all-reduced across ranks. ``all_hif8`` only."""
+    hif8_amax_history_len: int = 16
+    """How many past amax observations -- one per window, taken on its last
+    step -- each HiF8 DTS scale is the max of. 16 by default; 1 makes the
+    newest observation the whole history. Read only when
+    ``hif8_scale_interval`` is above 1."""
 
     def validate(self) -> None:
         if self.all_to_all_quant_format not in (None, "mxfp8"):
@@ -218,6 +229,21 @@ class QuantizationExtensionConfig:
             raise ValueError(
                 "fsdp_prequantize_fqns is explicitly empty while enable_fsdp_prequantize is enabled; "
                 "unset it to use the recipe default whitelist, or list the FQN patterns to enable."
+            )
+        if self.hif8_scale_interval < 1:
+            raise ValueError(f"hif8_scale_interval must be >= 1 (1 = current scaling), got {self.hif8_scale_interval}")
+        if self.hif8_amax_history_len < 1:
+            raise ValueError(f"hif8_amax_history_len must be >= 1, got {self.hif8_amax_history_len}")
+        if self.hif8_scale_interval > 1 and self.recipe != "all_hif8":
+            raise ValueError(
+                f"hif8_scale_interval={self.hif8_scale_interval} only applies to the all_hif8 recipe, "
+                f"got recipe={self.recipe!r}"
+            )
+        if self.hif8_scale_interval > 1 and self.dst_type_max != 0.0:
+            raise ValueError(
+                f"hif8_scale_interval={self.hif8_scale_interval} (delayed scaling) takes each "
+                f"quantization point's target from its role (15 for the activation and the weight, "
+                f"224 for the gradient), so dst_type_max must stay 0, got {self.dst_type_max}"
             )
 
 

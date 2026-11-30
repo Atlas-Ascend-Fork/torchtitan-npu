@@ -1046,10 +1046,15 @@ def test_selective_ac_save_op_hooks_deduplicate_repeated_logs(converter_module, 
     monkeypatch.setattr(converter_module, "_AC_BLOCK_OPS_PATCHED", [False])
     monkeypatch.setattr(param_swaps, "_AC_QUANT_CODES_PATCHED", [False])
 
-    resolved_ops: dict[str, object] = {"cann_ops_transformer.sparse_flash_mla.default": object()}
+    resolved_ops: dict[str, object] = {
+        "npu.npu_moe_token_permute.default": object(),
+        "torchtitan_npu.npu_moe_re_routing.default": object(),
+        "torchtitan_npu.npu_moe_token_unpermute.default": object(),
+        "cann_ops_transformer.sparse_flash_mla.default": object(),
+    }
     monkeypatch.setattr(param_swaps, "_resolve_torch_op", lambda path: resolved_ops.get(path))
 
-    converter_module._save_block_ops_under_selective_ac(1)
+    converter_module._save_block_ops_under_selective_ac(2)
     param_swaps._save_quant_codes_under_selective_ac(True)
 
     with caplog.at_level(logging.INFO):
@@ -1058,19 +1063,19 @@ def test_selective_ac_save_op_hooks_deduplicate_repeated_logs(converter_module, 
         resolved_ops["cann_ops_transformer.lightning_indexer.default"] = object()
         ac._get_default_save_ops()
 
-    block_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("save_block_ops_level=1:")]
-    hif8_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("enable_hif8_save_quant_codes:")]
+    block_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("save_block_ops_level=2:")]
+    hif8_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("enable_save_quant_codes:")]
     assert len(block_logs) == 2
     assert "not registered: cann_ops_transformer.lightning_indexer.default" in block_logs[0]
     assert "not registered:" not in block_logs[1]
     assert len(hif8_logs) == 1
 
 
-def test_selective_ac_save_block_ops_level2_tracks_fused_mhc_pre(converter_module, monkeypatch):
-    """Level 2 must save the ops the mHC forward actually dispatches.
+def test_selective_ac_save_block_ops_mhc_level_tracks_fused_mhc_pre(converter_module, monkeypatch):
+    """The mHC level must save the ops the mHC forward actually dispatches.
 
     The unified AscHcPre forward runs ``cann_ops_transformer.mhc_pre_sinkhorn``
-    on both A3 and A5, so that op has to be on the level-2 save list while the
+    on both A3 and A5, so that op has to be on the mHC save list while the
     now caller-less split-only ``npu.npu_mhc_pre`` must not be.
     """
     from torchtitan.distributed import activation_checkpoint as ac
@@ -1093,7 +1098,7 @@ def test_selective_ac_save_block_ops_level2_tracks_fused_mhc_pre(converter_modul
 
     monkeypatch.setattr(param_swaps, "_resolve_torch_op", _fake_resolve)
 
-    converter_module._save_block_ops_under_selective_ac(2)
+    converter_module._save_block_ops_under_selective_ac(3)
     ops = ac._get_default_save_ops()
 
     assert "cann_ops_transformer.mhc_pre_sinkhorn.default" in requested

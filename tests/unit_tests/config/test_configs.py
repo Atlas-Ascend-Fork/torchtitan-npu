@@ -343,6 +343,60 @@ def test_kv_norm_quantization_config_validates_its_format():
         KVNormQuantizationConfig(format="fp8")  # pyrefly: ignore [bad-argument-type]
 
 
+def test_hif8_scale_interval_defaults_to_current_scaling():
+    """The default must be the behavior this branch already shipped.
+
+    Interval 1 means every quantize recomputes its scale, so a run that does
+    not ask for delayed scaling cannot accidentally get a stale one.
+    """
+    quantization = QuantizationExtensionConfig()
+    assert quantization.hif8_scale_interval == 1
+    assert quantization.hif8_amax_history_len == 16
+    quantization.validate()
+
+
+def test_hif8_delayed_scaling_config_validates():
+    def quantization(**kwargs):
+        kwargs.setdefault("recipe", "all_hif8")
+        return QuantizationExtensionConfig(**kwargs)
+
+    quantization(hif8_scale_interval=16).validate()
+    quantization(hif8_scale_interval=4, hif8_amax_history_len=1).validate()
+
+    with pytest.raises(ValueError, match="hif8_scale_interval must be >= 1"):
+        quantization(hif8_scale_interval=0).validate()
+
+    # An empty history would leave the scale with nothing to be the max of.
+    with pytest.raises(ValueError, match="hif8_amax_history_len must be >= 1"):
+        quantization(hif8_scale_interval=4, hif8_amax_history_len=0).validate()
+
+
+def test_hif8_scale_interval_is_rejected_for_other_recipes():
+    """An interval is only meaningful for the recipe that carries the scale state.
+
+    Only ``all_hif8`` installs the HiF8 parameter swap holding that state, so
+    asking for an interval anywhere else is a silent no-op worth failing on.
+    """
+    QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=1).validate()
+    with pytest.raises(ValueError, match="only applies to the all_hif8 recipe"):
+        QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=16).validate()
+
+
+def test_hif8_delayed_scaling_rejects_an_explicit_dst_type_max():
+    """Delayed scaling owns the target, so the knob must stay at its default.
+
+    One quantize config serves several roles whose targets differ (15 for the
+    activation and the weight, 224 for the gradient), so no single value can
+    be right. Failing here keeps that out of the quantize path, where it
+    would only surface on the first backward.
+    """
+    QuantizationExtensionConfig(recipe="all_hif8", dst_type_max=224.0).validate()
+    QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16).validate()
+
+    with pytest.raises(ValueError, match="dst_type_max must stay 0"):
+        QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16, dst_type_max=224.0).validate()
+
+
 def test_config_manager_materializes_muon_from_cli(monkeypatch, tmp_path):
     module_name = "_torchtitan_npu_muon_config_registry"
     profile = MuonOptimizerProfile(

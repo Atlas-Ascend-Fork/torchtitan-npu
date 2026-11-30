@@ -48,7 +48,9 @@ class RecipeContext:
     enable_mxfp4_qat: bool = False
     dst_type_max: float = 0.0
     enable_fsdp_prequantize: bool = False
-    enable_hif8_save_quant_codes: bool = False
+    enable_save_quant_codes: bool = False
+    hif8_scale_interval: int = 1
+    hif8_amax_history_len: int = 16
     enable_sparse_attention_quantization: bool = False
     li_quantization: LIQuantization | None = None
     kv_norm_quantization: object | None = None
@@ -428,7 +430,9 @@ def _recipe_converters(
     kv_norm_quantization: KVNormQuantizationConfig | None = None,
     fsdp_prequantize_fqns: list[str] | None = None,
     fsdp_prequantize_dtype: Literal["fp8", "mxfp4"] = "fp8",
-    enable_hif8_save_quant_codes: bool = False,
+    enable_save_quant_codes: bool = False,
+    hif8_scale_interval: int = 1,
+    hif8_amax_history_len: int = 16,
 ) -> list[QuantizationConverter.Config]:
     from .components import component_names_for_model, instantiate_component_for_model_and_name
     from .configs import get_model_config
@@ -448,7 +452,9 @@ def _recipe_converters(
         enable_mxfp4_qat=enable_mxfp4_qat,
         dst_type_max=dst_type_max,
         enable_fsdp_prequantize=enable_fsdp_prequantize,
-        enable_hif8_save_quant_codes=enable_hif8_save_quant_codes,
+        enable_save_quant_codes=enable_save_quant_codes,
+        hif8_scale_interval=hif8_scale_interval,
+        hif8_amax_history_len=hif8_amax_history_len,
         enable_sparse_attention_quantization=enable_sparse_attention_quantization,
         li_quantization=li_quantization,
         fsdp_prequantize_dtype=fsdp_prequantize_dtype,
