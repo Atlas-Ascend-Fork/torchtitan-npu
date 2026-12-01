@@ -4,70 +4,39 @@
 
 torchtitan-npu 支持 Atlas 800T A3 等昇腾训练硬件。软件版本配套表如下：
 
-| torchtitan-npu 版本 | torchtitan 分支 | PyTorch 版本 | torch_npu 版本 | CANN 版本 | Python 版本 | Triton Ascend |
+| torchtitan-npu 版本 | TorchTitan 版本 | PyTorch 版本 | torch_npu 版本 | CANN 版本 | Python 版本 | Triton Ascend |
 |---------------------|-----------------|--------------|----------------|-----------|-------------|---------------|
-| master | main | 2.14.0(daily) | 2.14.0(daily) | 9.2.0 | Python 3.12.x | 3.2.1 |
+| master | v0.4.0 | 2.15.0+cpu | 2.15.0.dev20261105 | 9.3.0 | Python 3.12.x | 3.2.1 |
 | v0.2.2-dev | v0.2.2 | 2.10.0 | 2.10.0 | 9.0.0 | Python 3.11.x | 3.2.1 |
-| dev_0.4.0 | v0.4.0 | 2.15.0+cpu | 2.15.0.dev20261105 | 9.3.0 | Python 3.12.x | 3.2.1 |
 
 > [!NOTE]
 > 安装所需的 Python 包依赖及版本见 [requirements.txt](../../requirements.txt)
-
-A3 使用 [2026-11-04 CANN 包](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/legacy/20261104000324968/)中的 Toolkit 和 A3 算子包：
-
-- `Ascend-cann-toolkit_9.3.0~weekly.20261104.01_linux-aarch64.run`
-- `Ascend-cann-A3-ops_9.3.0~weekly.20261104.01_linux-aarch64.run`
 
 ## 源码安装
 
 ### 1. 安装依赖的软件
 
-在安装 torchtitan-npu 之前，请参考版本配套表，安装配套的昇腾软件栈，软件列表如下：
+先按设备型号安装配套的 NPU 驱动和固件，确认 `npu-smi info` 能列出设备。驱动和固件见[昇腾官方下载页](https://www.hiascend.com/hardware/firmware-drivers/community)。
 
-<table>
-  <thead>
-    <tr>
-      <th>依赖软件</th>
-      <th>软件安装指南</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>昇腾 NPU 驱动</td>
-      <td rowspan="2">《<a href="https://www.hiascend.com/document/detail/zh/canncommercial/82RC1/softwareinst/instg/instg_0005.html?Mode=PmIns&InstallType=local&OS=Debian&Software=cannToolKit">驱动固件安装指南</a>》</td>
-    </tr>
-    <tr>
-      <td>昇腾 NPU 固件</td>
-    </tr>
-    <tr>
-      <td>Toolkit（开发套件）</td>
-      <td rowspan="3">《<a href="https://www.hiascend.com/cann/download?versionId=723&ids=d803%2Ch0501%2Ch0604%2Ch0703">CANN 软件安装指南</a>》</td>
-    </tr>
-    <tr>
-      <td>Kernel（算子包）</td>
-    </tr>
-    <tr>
-      <td>NNAL（Ascend Transformer Boost 加速库）</td>
-    </tr>
-    <tr>
-      <td>PyTorch</td>
-      <td rowspan="2">《<a href="https://www.hiascend.com/document/detail/zh/Pytorch/710/configandinstg/instg/insg_0001.html">Ascend Extension for PyTorch 配置与安装</a>》</td>
-    </tr>
-    <tr>
-      <td>torch_npu 插件</td>
-    </tr>
-  </tbody>
-</table>
+在 Atlas A3（aarch64）上，使用同一构建的 CANN 9.3.0 软件包。下面是通过 A3 集成测试的 2026-11-25 周包，安装步骤见 [CANN 安装指南](https://www.hiascend.com/cann/download)。
 
-> 注：安装 NNAL（Ascend Transformer Boost 加速库）前，请先执行 `source /usr/local/Ascend/cann/set_env.sh` 配置 CANN 环境变量。
+- 开发套件 [`Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-toolkit_9.3.0~weekly.20261125.01_linux-aarch64.run)
+- A3 算子包 [`Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-A3-ops_9.3.0~weekly.20261125.01_linux-aarch64.run)
+- 如需 ATB，请在已加载 CANN 环境的终端安装配套的 NNAL 加速库 [`Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run`](https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343/Ascend-cann-nnal_9.3.0~weekly.20261125.01_linux-aarch64.run)
 
 ### 2. 下载 torchtitan-npu 源码
 
-
- ```shell
+```shell
 git clone https://gitcode.com/cann/torchtitan-npu.git
 cd torchtitan-npu
- ```
+```
+
+在独立的 Python 3.12 虚拟环境中执行后续命令。
+
+```shell
+python3.12 -m venv .venv
+source .venv/bin/activate
+```
 
 ### 3. 下载 PyTorch 和 torch-npu daily 包
 
@@ -83,19 +52,21 @@ tar -xzf "$TORCH_PACKAGE_DIR/pytorch_master_py312.tar.gz" \
   -C "$TORCH_PACKAGE_DIR" --wildcards '*.whl' '*.whl.sha256'
 ```
 
-加载已安装的 CANN 环境，并将路径传给训练 launcher：
-
-```shell
-export ASCEND_SET_ENV_PATH=/path/to/cann/1104/cann/set_env.sh
-source "$ASCEND_SET_ENV_PATH"
-```
-
 ### 4. 安装 torchtitan-npu
 
 ```shell
 python -m pip install --find-links "$TORCH_PACKAGE_DIR" -r requirements.txt
 python -m pip install --find-links "$TORCH_PACKAGE_DIR" -e .
-python -m pip check
+python -I -m pip check
+```
+
+`-I` 检查当前虚拟环境的依赖，即使终端已通过 `PYTHONPATH` 加载 CANN 的 Python 工具包，也能单独核对本次安装。
+
+启动训练前，加载 CANN 环境。以下命令使用默认路径，自定义安装时将 `ASCEND_SET_ENV_PATH` 设为实际的 `set_env.sh` 路径。
+
+```shell
+export ASCEND_SET_ENV_PATH=/usr/local/Ascend/cann/set_env.sh
+source "$ASCEND_SET_ENV_PATH"
 ```
 
 ### 5. 安装 torchao-npu（可选）
@@ -125,10 +96,10 @@ export PYTHONPATH="/path/to/custom/parent${PYTHONPATH:+:${PYTHONPATH}}"
 
 ## PyPI 安装
 
-> 主线暂未提供此安装方式，待 torchtitan 发布稳定版本后提供
+TorchTitan 0.4.0 由 `requirements.txt` 安装。本指南对应的 NPU 插件按[源码安装](#源码安装)部署。已发布的插件版本见 [PyPI 发布记录](https://pypi.org/project/torchtitan-npu/#history)。
 
 ## 卸载
 
 ```shell
-pip uninstall torchtitan_npu
+python -m pip uninstall torchtitan-npu
 ```

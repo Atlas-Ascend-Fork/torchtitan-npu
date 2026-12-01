@@ -1,22 +1,48 @@
 # 快速上手
 
-本文介绍如何在 TorchTitan 0.4.0 中以 eager 模式启动 DeepSeek 文本训练。先按[安装指南](installation.md)准备匹配的 torch、torch-npu、TorchTitan 与 CANN 环境，再从仓库根目录运行启动脚本。
+先按[安装指南](installation.md)准备 TorchTitan 0.4.0 环境并加载 CANN。从仓库根目录选择以下示例。如需指定 CANN 环境脚本，设置 `ASCEND_SET_ENV_PATH`。
 
-## 数据和模型资源
+<a id="deepseek-v4-flash"></a>
 
-基础调试配置使用 `tests/assets/c4_test/data.json` 作为训练数据，将 `hf_assets_path` 设为 `/path/to/DeepSeekV4_tokenizer`。运行前，将对应 recipe 中的占位路径改为实际 tokenizer 目录。正式模型需要准备与模型匹配的 Hugging Face 资源；调试用 tokenizer 的训练结果不能代替正式模型的数值验证。
+## DeepSeek-V4-Flash 单卡训练
 
-## 单卡 eager
+单卡训练默认使用仓内的 `tests/assets/c4_test/data.json`。运行前，在[配置函数 `deepseek_v4_flash_1p_2k`](../../torchtitan_npu_recipes/tests/models/deepseek_v4.py) 中，将 `hf_assets_path` 设为实际的 DeepSeek-V4-Flash tokenizer 目录。首次短测可将 `steps` 从默认的 100 调为 2。
+
+从仓库根目录打印配置，确认 `hf_assets_path` 指向已准备好的 tokenizer，`training.max_context_length` 为 2048，`training.steps` 与预期一致，再启动训练。
 
 ```bash
-MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 CONFIG=deepseek_v4_flash_1p_2k NGPU=1 bash scripts/run_train.sh
+(
+  export MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4
+  export CONFIG=deepseek_v4_flash_1p_2k NGPU=1
+  bash scripts/run_train.sh --print-config && bash scripts/run_train.sh
+)
 ```
 
-启动脚本调用已验证的 `torchtitan_npu_recipes.tests.models.deepseek_v4.deepseek_v4_flash_1p_2k`，使用单卡 2K eager 配置。在命令末尾加上 `--print-config` 可以只查看配置，不启动训练。
+### 验证训练结果
 
-需要缩短试运行步数或更换优化器时，直接修改对应 recipe；也可编写 Python 配置函数，通过 `MODULE`、`CONFIG` 指定，见[配置组合指南](../developer_guides/python_recipes.md)。
+首次运行会编译算子扩展，随后在终端和 `logs/` 中的本次训练日志输出每步的 `loss` 和 `grad_norm`。确认第 1、2 步均出现，两项指标均为有限值，训练命令以状态码 0 退出。自定义训练配置见[配置组合指南](../developer_guides/python_recipes.md)。
 
-查看 DeepSeek-V4.1 的多模态调试配置时，将 `HF_ASSETS_PATH` 指向实际的模型资产目录。
+<a id="qwen-27b-sft"></a>
+
+## Qwen 27B 文本 SFT
+
+以 Qwen3.5-27B 为例，默认使用 16 张 NPU。按[Qwen 训练环境说明](../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境)准备依赖和编译器。将 `/models/Qwen3.5-27B` 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用[仓内对话样本](../../tests/assets/qwen3_5/alpaca.jsonl)，输出目录请选择本次短测的新目录。
+
+```bash
+bash examples/qwen3_5/run_qwen_sft.sh \
+  --hf-assets-path /models/Qwen3.5-27B \
+  --dataset-path tests/assets/qwen3_5/alpaca.jsonl \
+  --output-dir ./outputs/qwen-alpaca-smoke \
+  --smoke-test
+```
+
+`--smoke-test` 执行一个优化步。确认日志中第 1 步的 loss 为有限值，且命令以状态码 0 退出。Qwen3.6 和 Qwen3.8 的模板、loss mask 及长上下文配置见 [Qwen 模型指南](../../torchtitan_npu/models/qwen3_5/README.md)。
+
+<a id="deepseek-v41-config"></a>
+
+## 查看 DeepSeek-V4.1-Flash 多模态配置
+
+将 `HF_ASSETS_PATH` 指向实际的 DeepSeek-V4.1-Flash 模型资产目录。
 
 ```bash
 HF_ASSETS_PATH=/path/to/deepseek-v4.1-tokenizer \
@@ -25,19 +51,8 @@ CONFIG=deepseek_v4_1_debugmodel_multimodal NGPU=1 \
   bash scripts/run_train.sh --print-config
 ```
 
-去掉 `--print-config` 即可启动训练。
-
-CANN 的 `set_env.sh` 不在默认位置时，显式指定环境脚本路径：
-
-```bash
-ASCEND_SET_ENV_PATH=/path/to/ascend-toolkit/set_env.sh \
-  MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 CONFIG=deepseek_v4_flash_1p_2k NGPU=1 bash scripts/run_train.sh
-```
-
-环境脚本的默认搜索位置见 [`scripts/run_train.sh`](../../scripts/run_train.sh)。启动脚本负责加载环境和启动训练进程，训练参数在 Python 配置中设置。
+命令打印配置后退出。检查 `hf_assets_path` 指向所选资产目录；需要启动训练时，去掉 `--print-config`。
 
 ## 集成和数值验证
 
 集成测试入口及用例定义见[集成测试指南](../../tests/integration_tests/README.md)。训练组合的验证状态以实际执行结果为准；按[数值验证要求](../developer_guides/numerical_alignment.md)比较固定 checkpoint 下未截断的 loss 与 grad_norm。
-
-旧示例中的通用字段 CLI 不再适用于 0.4.0。图训练、CP、PP、多模态、LoRA 和其他延期能力的历史说明不表示当前依赖组合已完成支持；具体边界见[升级计划](../../.agents/notes/proposed/upstream/2026-11-04-upgrade-torchtitan-v0.4.0-eager-plan.md)。
