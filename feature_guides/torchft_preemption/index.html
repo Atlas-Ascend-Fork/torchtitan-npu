@@ -177,9 +177,12 @@
 <p>Ascend 上的同步 TorchFT 训练可以在运行中释放整个副本的 NPU，供其他任务使用。Lighthouse 根据申请的卡数和节点选择副本，在下一次 quorum 成员决策中移出目标实例并终止其 Manager。节点上的 launcher 负责清理该实例的本地进程，资源归还后重新拉起副本。幸存副本继续训练。</p>
 <p>以下以双机双副本为例。节点 <code>node-a</code> 运行 Lighthouse 和副本 0，节点 <code>node-b</code> 运行副本 1，每个副本使用本机的 0、1 号卡。将节点名替换为实际主机名，确认训练节点之间的 Manager、checkpoint 和 HCCL 通信可达。以下命令使用 Bash，从各自的 torchtitan-npu 仓库根目录执行。</p>
 <h2 id="wheel">安装配套 wheel</h2>
-<p>在各节点激活可运行 DeepSeek-V4 Flash TorchFT 训练的 Python 和 CANN 环境，再安装与该环境匹配、包含 Lighthouse <code>POST /preemption</code> 接口的配套 torchft wheel。控制端和 Lighthouse 使用相同构建。配套 wheel 与上游标准包都可能显示为 <code>0.2.0</code>，可用下面的 <code>status</code> 命令确认实际运行的服务支持抢占。<a href="https://github.com/chango9543/torchft/pull/1">配套 torchft 实现</a></p>
+<p>在各节点激活可运行 DeepSeek-V4 Flash TorchFT 训练的 Python 和 CANN 环境，再安装与该环境匹配、包含 Lighthouse <code>POST /preemption</code> 接口的配套 torchft wheel。控制端和 Lighthouse 使用相同构建。<a href="https://github.com/chango9543/torchft/pull/1">配套 torchft 实现</a></p>
+<p>当前仓内补丁构建版本为 <code>0.2.0+preempt.2</code>，包含准备抢占期间的故障恢复修复。旧版 <code>0.2.0+preempt.1</code> 不包含此修复；仅更新 torchtitan-npu 源码不会更新已安装 wheel 中的 Rust 实现。按下一节构建新 wheel，分发到各节点安装，并重新启动 Lighthouse 和训练作业。</p>
 <p>节点 launcher 使用 <code>psutil</code> 检查和清理训练进程。项目的 <code>torchft</code> 可选依赖已包含 <code>psutil</code>。如果跳过该可选依赖，直接用下方的 <code>--no-deps</code> 命令安装预编译或自行构建的 wheel，请先在每个运行 launcher 的 Python 环境中执行 <code>python -m pip install psutil</code>。</p>
-<pre><code class="language-bash">python -m pip install --force-reinstall --no-deps --no-index --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torchft-suspend/index.html torchft==0.2.0+preempt.1
+<pre><code class="language-bash">python -m pip install --no-cache-dir \
+  --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torchft-suspend/index.html \
+  'torchft==0.2.0+preempt.2'
 </code></pre>
 <h3 id="wheel_1">从源码构建同一功能的 wheel</h3>
 <p>需要自行构建时，使用仓内的 <a href="../../torchtitan_npu/patches/torchft/torchft-0.2.0-lighthouse-preemption.patch">Lighthouse 抢占补丁</a>。补丁在编译 torchft 时应用，将抢占路由和 quorum 成员管理编入 <code>torchft._torchft</code>。训练环境只需安装构建产物。</p>
@@ -254,6 +257,7 @@ python &quot;$LAUNCHER&quot; launch --replica &quot;$REPLICA&quot; --node &quot;
 <li>抢占任务归还设备后，执行 <code>python "$CONTROL" resume --request inference-1</code>。目标 launcher 使用原命令重启训练。用 <code>status</code> 确认 <code>lease.phase</code> 为 <code>restored</code>、副本 1 以新的实例 ID 加入 quorum，再从训练日志确认两个副本均已提交新的训练步。</li>
 </ol>
 <p>同一作业一次处理一个成员变更，下一次抢占使用新的请求 ID。若请求返回 <code>insufficient releasable cards</code>，检查指定节点的设备数，以及保留最少副本后可释放的卡数。</p>
+<p>在 <code>preparing</code> 阶段，原成员仍健康但尚未全部请求本轮 quorum 时，Lighthouse 继续等待。若原实例心跳失效，或本轮 quorum 请求出现不属于原成员集合的实例，Lighthouse 将本次抢占置为 <code>cancelled</code>，通过 <code>lease.reason</code> 返回原因，并恢复原生 quorum 计算。该取消发生在计划内剔除和 Kill 之前，不代表资源已经释放；调度器应等待作业成员恢复稳定后，以新的请求 ID 重新申请资源。后续训练能否继续仍由原生心跳、加入超时和最少副本数规则决定。</p>
 <p>要自动验证两个单节点副本（可在同一台机器上）的完整流程，可在申请释放设备的节点上执行下列命令。先启动 Lighthouse 和两个 launcher，并预留足够训练步数供副本重新加入。将卡数改为本次申请值，布局中的节点名使用本机主机名。</p>
 <pre><code class="language-bash">python &quot;$CONTROL&quot; verify --cards 2 --after-step 3 --timeout 900 --probe
 </code></pre>
