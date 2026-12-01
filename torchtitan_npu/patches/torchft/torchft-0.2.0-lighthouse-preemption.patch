@@ -5,7 +5,7 @@ index 63fa9734002daccc0892047457b235697e279aa5..aa8919eb8fb165cbf31e4bca36937f6e
 @@ -2,3 +2,3 @@
  name = "torchft"
 -version = "0.2.0"
-+version = "0.2.0+preempt.1"
++version = "0.2.0+preempt.2"
  edition = "2021"
 @@ -6,2 +6,4 @@ edition = "2021"
  [dependencies]
@@ -27,10 +27,10 @@ index 12fce2868a3d35776bebc4fa683918819d0c2a09..78d87ebf7a50ab47958480973aebf47e
 
 diff --git a/src/lighthouse/preemption.rs b/src/lighthouse/preemption.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1be269027703b087944e6611df8dcff0a07c525
+index 0000000000000000000000000000000000000000..077f11c978e566f48ddbc905aa64deaa790a800d
 --- /dev/null
 +++ b/src/lighthouse/preemption.rs
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,528 @@
 +// Copyright (c) 2026 Huawei Technologies Co., Ltd.
 +// This source code is licensed under the BSD-style license found in LICENSE.
 +
@@ -261,14 +261,20 @@ index 0000000000000000000000000000000000000000..f1be269027703b087944e6611df8dcff
 +                    lease.reason = Some("timed out waiting for incumbents to reach quorum");
 +                    return true;
 +                }
-+                if !lease.incumbents.values().all(|id| participants.contains_key(id)
-+                    && heartbeats.get(id).is_some_and(|last| last.elapsed() < heartbeat_timeout)) {
-+                    return false;
++                // A failed incumbent must not hold native fault recovery behind the lease timeout.
++                if lease.incumbents.values().any(|id|
++                    !heartbeats.get(id).is_some_and(|last| last.elapsed() < heartbeat_timeout)) {
++                    lease.phase = Phase::Cancelled;
++                    lease.reason = Some("incumbent heartbeat expired before shrink");
++                    return true;
 +                }
-+                if participants.len() != lease.incumbents.len() {
++                if participants.keys().any(|id| !lease.incumbents.values().any(|old| old == id)) {
 +                    lease.phase = Phase::Cancelled;
 +                    lease.reason = Some("membership changed before shrink");
 +                    return true;
++                }
++                if !lease.incumbents.values().all(|id| participants.contains_key(id)) {
++                    return false;
 +                }
 +                lease.phase = Phase::Draining;
 +                lease.since = Instant::now();
@@ -389,11 +395,10 @@ index 0000000000000000000000000000000000000000..f1be269027703b087944e6611df8dcff
 +        assert!(p.command(suspend("too-many",3),Some(&q),2).is_err());
 +        p.command(suspend("job",2),Some(&q),2)?;
 +        let mut participants = HashMap::new();
-+        let mut beats = HashMap::new();
 +        let now=Instant::now();
++        let mut beats = members.iter().map(|m| (m.replica_id.clone(),now)).collect();
 +        for (i, mut member) in members.into_iter().enumerate() {
 +            member.step=i as i64;
-+            beats.insert(member.replica_id.clone(),now);
 +            participants.insert(member.replica_id.clone(),QuorumMemberDetails{member,joined:now});
 +            assert_eq!(p.before_tick(&mut participants,&mut beats,Duration::from_secs(5)),i==2);
 +        }
@@ -432,6 +437,125 @@ index 0000000000000000000000000000000000000000..f1be269027703b087944e6611df8dcff
 +        // A lost HTTP response can cause a late duplicate after resume.
 +        p.command(Command::Released{request:"job".into(),slot:"b".into(),instance:"b:one".into(),node:"east".into()},Some(&q),2)?;
 +        assert_eq!(p.lease.as_ref().unwrap().phase,Phase::Restored);
++        Ok(())
++    }
++
++    async fn preparing_lighthouse() -> Result<Arc<Lighthouse>> {
++        let lighthouse = Lighthouse::new(LighthouseOpt {
++            bind: "127.0.0.1:0".into(), min_replicas: 1,
++            join_timeout_ms: 0, quorum_tick_ms: 10, heartbeat_timeout_ms: 5000,
++        }).await?;
++        let mut state = lighthouse.state.lock().await;
++        let now = Instant::now();
++        let members: Vec<_> = ["a:one", "b:one", "c:one"].iter().map(|id| QuorumMember {
++            replica_id: (*id).into(), step: 10, ..Default::default()
++        }).collect();
++        let quorum = Quorum { participants: members.clone(), ..Default::default() };
++        let mut preemption = Preemption {
++            layout: serde_json::from_str(r#"{"a":{"east":[0]},"b":{"west":[0,1]},"c":{"west":[2]}}"#)?,
++            token: "test".into(), lease: None, retired: Default::default(),
++            used_requests: Default::default(), timeout: Duration::from_secs(600),
++        };
++        preemption.command(suspend("job", 2), Some(&quorum), 1)?;
++        state.heartbeats = members.iter().map(|m| (m.replica_id.clone(), now)).collect();
++        state.participants = members.iter().take(1).map(|m| (m.replica_id.clone(),
++            QuorumMemberDetails { member: m.clone(), joined: now })).collect();
++        state.prev_quorum = Some(quorum);
++        state.preemption = Some(preemption);
++        drop(state);
++        Ok(lighthouse)
++    }
++
++    #[tokio::test]
++    async fn preparing_waits_for_healthy_stragglers() -> Result<()> {
++        let lighthouse = preparing_lighthouse().await?;
++        let mut state = lighthouse.state.lock().await;
++        let mut updates = state.channel.subscribe();
++
++        lighthouse.clone()._quorum_tick(&mut state)?;
++
++        let p = state.preemption.as_ref().unwrap();
++        assert_eq!(p.lease.as_ref().unwrap().phase, Phase::Preparing);
++        assert!(p.retired.is_empty());
++        assert!(updates.try_recv().is_err());
++        assert_eq!(state.participants.len(), 1);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn preparing_heartbeat_loss_allows_native_quorum() -> Result<()> {
++        // Cover failure of both the selected target and an intended survivor.
++        for failed in ["b:one", "c:one"] {
++            for missing in [false, true] {
++                let lighthouse = preparing_lighthouse().await?;
++                let mut state = lighthouse.state.lock().await;
++                let mut updates = state.channel.subscribe();
++                let healthy = if failed == "b:one" { "c:one" } else { "b:one" };
++                state.participants.insert(healthy.into(), QuorumMemberDetails {
++                    member: QuorumMember { replica_id: healthy.into(), step: 10, ..Default::default() },
++                    joined: Instant::now(),
++                });
++                if missing {
++                    state.heartbeats.remove(failed);
++                } else {
++                    state.heartbeats.insert(failed.into(), Instant::now() - Duration::from_secs(5));
++                }
++
++                lighthouse.clone()._quorum_tick(&mut state)?;
++
++                let p = state.preemption.as_ref().unwrap();
++                let lease = p.lease.as_ref().unwrap();
++                assert_eq!(lease.phase, Phase::Cancelled);
++                assert_eq!(lease.reason, Some("incumbent heartbeat expired before shrink"));
++                assert!(lease.pending_kills.is_empty());
++                assert_eq!(lease.kill_attempts, 0);
++                assert!(p.retired.is_empty());
++                let quorum = updates.try_recv()?;
++                let ids: Vec<_> = quorum.participants.iter().map(|m| m.replica_id.as_str()).collect();
++                assert_eq!(ids, vec!["a:one", healthy]);
++            }
++        }
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn preparing_new_instance_allows_native_quorum() -> Result<()> {
++        // One case has the same member count as the incumbent quorum.
++        for extra in [None, Some("b:one")] {
++            let lighthouse = preparing_lighthouse().await?;
++            let mut state = lighthouse.state.lock().await;
++            let mut updates = state.channel.subscribe();
++            let now = Instant::now();
++            for id in std::iter::once("c:restart").chain(extra) {
++                state.heartbeats.insert(id.into(), now);
++                state.participants.insert(id.into(), QuorumMemberDetails {
++                    member: QuorumMember { replica_id: id.into(), step: 10, ..Default::default() },
++                    joined: now,
++                });
++            }
++
++            lighthouse.clone()._quorum_tick(&mut state)?;
++
++            let p = state.preemption.as_ref().unwrap();
++            let lease = p.lease.as_ref().unwrap();
++            assert_eq!(lease.phase, Phase::Cancelled);
++            assert_eq!(lease.reason, Some("membership changed before shrink"));
++            assert!(lease.pending_kills.is_empty());
++            assert_eq!(lease.kill_attempts, 0);
++            assert!(p.retired.is_empty());
++            if extra.is_none() {
++                // Native split-brain protection still requires a majority of live instances.
++                assert!(updates.try_recv().is_err());
++                state.participants.insert("b:one".into(), QuorumMemberDetails {
++                    member: QuorumMember { replica_id: "b:one".into(), step: 10, ..Default::default() },
++                    joined: Instant::now(),
++                });
++                lighthouse.clone()._quorum_tick(&mut state)?;
++            }
++            let quorum = updates.try_recv()?;
++            let ids: Vec<_> = quorum.participants.iter().map(|m| m.replica_id.as_str()).collect();
++            assert_eq!(ids, vec!["a:one", "b:one", "c:restart"]);
++        }
 +        Ok(())
 +    }
 +}

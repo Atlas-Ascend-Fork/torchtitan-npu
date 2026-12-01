@@ -46,6 +46,26 @@ def test_preemption_requires_launcher_environment(tmp_path, monkeypatch, missing
         FTManagerEx(config)
 
 
+def test_preemption_rejects_minimum_equal_to_group_size():
+    from torchtitan_npu.extensions.torchtitan.experiments.torchft.ft_manager import FTManagerEx
+
+    config = FTManagerEx.Config(enable_preemption=True, replica_id=0, group_size=2, min_replica_size=2)
+
+    with pytest.raises(ValueError, match="min_replica_size < group_size"):
+        FTManagerEx(config)
+
+
+def test_preemption_rejects_launcher_replica_mismatch(tmp_path, monkeypatch):
+    from torchtitan_npu.extensions.torchtitan.experiments.torchft.ft_manager import FTManagerEx
+
+    monkeypatch.setenv("TT_PREEMPT_LOCAL", str(tmp_path))
+    monkeypatch.setenv("TT_PREEMPT_SLOT", "torchtitan_ft_1")
+    config = FTManagerEx.Config(enable_preemption=True, replica_id=0, group_size=2, min_replica_size=1)
+
+    with pytest.raises(ValueError, match="Launcher and trainer replica IDs differ"):
+        FTManagerEx(config)
+
+
 def test_preemption_registers_worker_for_launcher(tmp_path, monkeypatch):
     from torchtitan_npu.extensions.torchtitan.experiments.torchft import ft_manager
 
@@ -173,6 +193,71 @@ def test_supervise_ignores_drain_for_an_older_instance(tmp_path, monkeypatch):
     assert preempt.supervise(child, tmp_path, slot, "node-b") is False
     assert status.call_args_list == [call("status"), call("status")]
     stop.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The node launcher uses POSIX locks and /proc on Linux.")
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("missing-devices", "Set ASCEND_RT_VISIBLE_DEVICES"),
+        ("invalid-devices", "comma-separated integer device IDs"),
+        ("missing-token", "TORCHFT_PREEMPT_TOKEN"),
+        ("missing-lighthouse", "TORCHFT_LIGHTHOUSE"),
+        ("missing-slot", "no placement for torchtitan_ft_0 on node-a"),
+        ("missing-node", "no placement for torchtitan_ft_0 on node-a"),
+    ],
+    ids=["missing-devices", "invalid-devices", "missing-token", "missing-lighthouse", "missing-slot", "missing-node"],
+)
+def test_launcher_reports_invalid_configuration_before_starting(tmp_path, monkeypatch, case, message):
+    monkeypatch.setenv("TORCHFT_LIGHTHOUSE", "http://lighthouse")
+    monkeypatch.setenv("TORCHFT_PREEMPT_TOKEN", "test")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    layout = {"torchtitan_ft_0": {"node-a": [0]}}
+    missing = {
+        "missing-devices": "ASCEND_RT_VISIBLE_DEVICES",
+        "missing-token": "TORCHFT_PREEMPT_TOKEN",
+        "missing-lighthouse": "TORCHFT_LIGHTHOUSE",
+    }
+    if case in missing:
+        monkeypatch.delenv(missing[case])
+    elif case == "invalid-devices":
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,invalid")
+    elif case == "missing-slot":
+        layout.clear()
+    elif case == "missing-node":
+        layout["torchtitan_ft_0"].clear()
+    monkeypatch.setattr(preempt, "urlopen", lambda *a, **kw: io.BytesIO(json.dumps({"layout": layout}).encode()))
+    popen = Mock()
+    monkeypatch.setattr(preempt.subprocess, "Popen", popen)
+    args = Namespace(replica=0, node="node-a", state_dir=tmp_path, command=["--", "torchrun", "train.py"])
+
+    with pytest.raises(ValueError, match=message):
+        preempt.launch(args)
+
+    popen.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The node launcher uses POSIX locks and /proc on Linux.")
+def test_launcher_reports_duplicate_without_starting_workers(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(preempt, "send_request", Mock(return_value={"layout": {"torchtitan_ft_0": {"node-a": [0]}}}))
+    popen = Mock()
+    monkeypatch.setattr(preempt.subprocess, "Popen", popen)
+    args = Namespace(replica=0, node="node-a", state_dir=tmp_path, command=["--", "torchrun", "train.py"])
+
+    with (tmp_path / "torchtitan_ft_0-node-a.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="Another launcher already holds the lock for torchtitan_ft_0 on node-a"):
+            preempt.launch(args)
+        # A failed contender must leave the original lock held.
+        with (tmp_path / "torchtitan_ft_0-node-a.lock").open("a") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    popen.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="The node launcher uses POSIX locks and /proc on Linux.")

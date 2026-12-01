@@ -6,12 +6,16 @@ Ascend 上的同步 TorchFT 训练可以在运行中释放整个副本的 NPU，
 
 ## 安装配套 wheel
 
-在各节点激活可运行 DeepSeek-V4 Flash TorchFT 训练的 Python 和 CANN 环境，再安装与该环境匹配、包含 Lighthouse `POST /preemption` 接口的配套 torchft wheel。控制端和 Lighthouse 使用相同构建。配套 wheel 与上游标准包都可能显示为 `0.2.0`，可用下面的 `status` 命令确认实际运行的服务支持抢占。[配套 torchft 实现](https://github.com/chango9543/torchft/pull/1)
+在各节点激活可运行 DeepSeek-V4 Flash TorchFT 训练的 Python 和 CANN 环境，再安装与该环境匹配、包含 Lighthouse `POST /preemption` 接口的配套 torchft wheel。控制端和 Lighthouse 使用相同构建。[配套 torchft 实现](https://github.com/chango9543/torchft/pull/1)
+
+当前仓内补丁构建版本为 `0.2.0+preempt.2`，包含准备抢占期间的故障恢复修复。旧版 `0.2.0+preempt.1` 不包含此修复；仅更新 torchtitan-npu 源码不会更新已安装 wheel 中的 Rust 实现。按下一节构建新 wheel，分发到各节点安装，并重新启动 Lighthouse 和训练作业。
 
 节点 launcher 使用 `psutil` 检查和清理训练进程。项目的 `torchft` 可选依赖已包含 `psutil`。如果跳过该可选依赖，直接用下方的 `--no-deps` 命令安装预编译或自行构建的 wheel，请先在每个运行 launcher 的 Python 环境中执行 `python -m pip install psutil`。
 
 ```bash
-python -m pip install --force-reinstall --no-deps --no-index --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torchft-suspend/index.html torchft==0.2.0+preempt.1
+python -m pip install --no-cache-dir \
+  --find-links https://cann-ai.obs.cn-north-4.myhuaweicloud.com/torchtitan-npu/simple/torchft-suspend/index.html \
+  'torchft==0.2.0+preempt.2'
 ```
 
 ### 从源码构建同一功能的 wheel
@@ -112,6 +116,8 @@ python "$LAUNCHER" launch --replica "$REPLICA" --node "$NODE" --state-dir "$JOB_
 4. 抢占任务归还设备后，执行 `python "$CONTROL" resume --request inference-1`。目标 launcher 使用原命令重启训练。用 `status` 确认 `lease.phase` 为 `restored`、副本 1 以新的实例 ID 加入 quorum，再从训练日志确认两个副本均已提交新的训练步。
 
 同一作业一次处理一个成员变更，下一次抢占使用新的请求 ID。若请求返回 `insufficient releasable cards`，检查指定节点的设备数，以及保留最少副本后可释放的卡数。
+
+在 `preparing` 阶段，原成员仍健康但尚未全部请求本轮 quorum 时，Lighthouse 继续等待。若原实例心跳失效，或本轮 quorum 请求出现不属于原成员集合的实例，Lighthouse 将本次抢占置为 `cancelled`，通过 `lease.reason` 返回原因，并恢复原生 quorum 计算。该取消发生在计划内剔除和 Kill 之前，不代表资源已经释放；调度器应等待作业成员恢复稳定后，以新的请求 ID 重新申请资源。后续训练能否继续仍由原生心跳、加入超时和最少副本数规则决定。
 
 要自动验证两个单节点副本（可在同一台机器上）的完整流程，可在申请释放设备的节点上执行下列命令。先启动 Lighthouse 和两个 launcher，并预留足够训练步数供副本重新加入。将卡数改为本次申请值，布局中的节点名使用本机主机名。
 

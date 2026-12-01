@@ -24,8 +24,12 @@ _REQUEST_TIMEOUT = 10.0
 
 def send_request(action, *, timeout=_REQUEST_TIMEOUT, **params):
     """Send one authenticated Lighthouse request. The caller owns retries."""
-    url = os.environ["TORCHFT_LIGHTHOUSE"].rstrip("/") + "/preemption"
-    headers = {"Authorization": "Bearer " + os.environ["TORCHFT_PREEMPT_TOKEN"], "Content-Type": "application/json"}
+    lighthouse = os.environ.get("TORCHFT_LIGHTHOUSE")
+    token = os.environ.get("TORCHFT_PREEMPT_TOKEN")
+    if not lighthouse or not token:
+        raise ValueError("Set TORCHFT_LIGHTHOUSE and TORCHFT_PREEMPT_TOKEN before sending preemption requests")
+    url = lighthouse.rstrip("/") + "/preemption"
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     req = Request(url, data=json.dumps({"action": action, **params}).encode(), headers=headers)
     try:
         with urlopen(req, timeout=timeout) as response:
@@ -163,9 +167,21 @@ def launch(args):
 
     slot = f"torchtitan_ft_{args.replica}"
     node = args.node
+    devices = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+    if not devices:
+        raise ValueError("Set ASCEND_RT_VISIBLE_DEVICES to the device IDs assigned to this launcher in the layout")
+    try:
+        cards = [int(x) for x in devices.split(",")]
+    except ValueError as error:
+        raise ValueError("ASCEND_RT_VISIBLE_DEVICES must contain comma-separated integer device IDs") from error
     state = launcher_control("status")
-    expected = state["layout"][slot][node]
-    cards = [int(x) for x in os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")]
+    try:
+        expected = state["layout"][slot][node]
+    except KeyError as error:
+        raise ValueError(
+            f"Lighthouse layout has no placement for {slot} on {node}; "
+            "check --replica, --node and TORCHFT_PREEMPT_LAYOUT on Lighthouse"
+        ) from error
     if expected != cards:
         raise ValueError(f"Launcher devices {cards} differ from layout {expected}")
     if not args.command or args.command[0] != "--" or len(args.command) < 2:
@@ -173,7 +189,10 @@ def launch(args):
     root = Path(args.state_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with (root / f"{slot}-{node}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Another launcher already holds the lock for {slot} on {node} in {root}") from error
         attempts = root / f"{slot}-{node}"
         attempts.mkdir(exist_ok=True)
         while True:
