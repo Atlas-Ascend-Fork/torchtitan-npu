@@ -6,7 +6,8 @@
 """Cases introduced by the base layer; inheritance lives in .github/ci/suites.json."""
 
 from tests.integration_tests import OverrideDefinitions
-from .common import ASSETS, COMMON, EAGER, CP_ARGS, V4_ENV, V41_ENV, case_defaults
+
+from .common import ASSETS, COMMON, CP_ARGS, EAGER, V4_ENV, V41_ENV, case_defaults
 
 
 def build_test_list() -> list[OverrideDefinitions]:
@@ -52,7 +53,7 @@ def build_test_list() -> list[OverrideDefinitions]:
             nnodes=1,
             ngpu=8,
             train_script="examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh",
-            env_vars={**V41_ENV, "DATASET": "cc12m-test", "GBS": "8"},
+            env_vars={**V41_ENV, "DATASET": "cc12m-test", "GBS": "8", "DATASET_PATH": "tests/assets/cc12m_test"},
             override_args=[(*COMMON, *EAGER)],
             **{**common, "required_env": (*ASSETS, "DATASET_PATH")},
         ),
@@ -63,7 +64,7 @@ def build_test_list() -> list[OverrideDefinitions]:
             nnodes=1,
             ngpu=8,
             train_script="examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_cpt_4k_a3.sh",
-            env_vars={**V41_ENV, "DATASET": "cc12m-test", "GBS": "8"},
+            env_vars={**V41_ENV, "DATASET": "cc12m-test", "GBS": "8", "DATASET_PATH": "tests/assets/cc12m_test"},
             override_args=[COMMON],
             **{**common, "required_env": (*ASSETS, "DATASET_PATH")},
         ),

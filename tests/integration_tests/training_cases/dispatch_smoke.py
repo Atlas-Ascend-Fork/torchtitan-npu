@@ -20,6 +20,7 @@ SMOKE_PROFILES = {
         "dispatch_smoke_8p",
         "dispatch_smoke_16p",
         "dispatch_smoke_8p",
+        "dispatch_smoke_yellow_a3_8p",
     ],
 }
 
@@ -37,15 +38,24 @@ def build_smoke_list() -> list[OverrideDefinitions]:
             check_loss=False,
         )
 
-    def npu_smoke(nodes: int) -> OverrideDefinitions:
+    def npu_smoke(
+        nodes: int,
+        *,
+        test_name: str | None = None,
+        ci_overrides: dict | None = None,
+        env_vars: dict[str, str] | None = None,
+    ) -> OverrideDefinitions:
         return OverrideDefinitions(
-            test_name=f"dispatch_smoke_{nodes * 8}p",
+            test_name=test_name or f"dispatch_smoke_{nodes * 8}p",
             test_descr=f"Lite Actions dispatch smoke: {nodes} node(s), {nodes * 8}P HCCL/DP handshake",
             ci_kind="npu_smoke",
+            ci_overrides=ci_overrides or {},
             nnodes=nodes,
             ngpu=8,
             timeout=75,
-            env_vars={"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/ascend-toolkit/set_env.sh"},
+            env_vars={"ASCEND_SET_ENV_PATH": "/usr/local/Ascend/ascend-toolkit/set_env.sh"}
+            if env_vars is None
+            else env_vars,
             check_loss=False,
         )
 
@@ -54,6 +64,16 @@ def build_smoke_list() -> list[OverrideDefinitions]:
         worker_os("yellow"),
         npu_smoke(1),
         npu_smoke(2),
+        npu_smoke(
+            1,
+            test_name="dispatch_smoke_yellow_a3_8p",
+            ci_overrides={
+                "worker": "yellow",
+                "target_pool": "a3_shared_yellow",
+                "docker": None,
+            },
+            env_vars={},
+        ),
     ]
 
 

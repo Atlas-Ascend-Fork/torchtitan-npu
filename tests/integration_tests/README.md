@@ -303,11 +303,13 @@ gh workflow run dispatcher_smoke.yml -R torchtitan-npu/torchtitan-npu --ref mast
 
 #### GitCode 原生 Smoke
 
-GitCode 的三个入口都以 `lite-ci-` 开头：`lite-ci-dispatcher-smoke`、`lite-ci-nightly-alltest`、`lite-ci-per-pr-alltest`；Lite Actions Worker 按这个前缀识别 GitCode 入口。GitCode 要求可复用工作流位于 `.gitcode/workflows/` 或 `.atomgit/workflows/`；等待与结果汇总由 `tools/lite_actions/entrypoint.py` 的 `wait-gitcode` 入口执行。用例定义位于 `training_cases/dispatch_smoke.py`；当前 `dispatch_smoke` 包含 Blue OS 探针以及 8P、16P、8P HCCL 通信用例，Yellow OS 探针暂未启用。
+GitCode 的三个 `lite-ci-` 入口均由 `workflow_dispatch` 手动触发。Dispatcher Smoke 的 `profile` 为 `dispatch_smoke`，按顺序运行 Blue OS 探针、Yellow OS 探针、Blue A3 8P/16P/8P 与 Yellow A3 8P（`a3_shared_yellow`）共六个用例。Per-PR Alltest 和 Nightly Alltest 各自生成请求，分别默认选择 `pr` 和 `nightly`，也可选择 `base`、`pr` 或 `nightly`。选择决定本次发布的 `ci-request.json` 和等待端的预期用例。重跑按平台 attempt 发布 `lite-ci-request-<attempt>`，并只接收与该次调度匹配的回执。
 
-三个入口都只支持手动触发，表单里只有一个 `profile` 选择框，当前可选值为 `dispatch_smoke`；`lite-ci-dispatcher-smoke` 另外提供 `workflow_call`，供 `lite-ci-nightly-alltest` 和 `lite-ci-per-pr-alltest` 复用。手动表单的选择只影响等待端校验的用例集；实际执行集合仍由被测提交上的 `SMOKE_PROFILES` 决定，因此新增 profile 必须同时修改该文件。
+三条工作流均只需配置受信结果回写账号 `LITE_CI_RESULT_AUTHORS`（多个账号用逗号分隔）：默认配置维护在仓内 [`.ci/lite_actions.env`](../../.ci/lite_actions.env) 中，若仓库设置了 Actions 变量 `LITE_CI_RESULT_AUTHORS` 则优先使用仓库变量，无需在 GitCode 配置容器绑定名或内网资产路径变量。同时调度 Blue 和 Yellow 时，名单须包含两个 Worker 实际使用的账号。用例在 180 秒内既无 ACK 也无结果时会被标记为 Worker 离线，已收到 ACK 的用例继续等待最终结果。任一用例离线、执行失败、结果缺失或清理未确认都会使工作流失败，因此完整 Dispatcher Smoke 需要 Yellow OS 探针及 `a3_shared_yellow` 均在线。
 
-Lite Actions Worker 需要启用对应的 GitCode 仓库与工作流。结果回写账号默认为 `depeng1994`，可通过仓库变量 `LITE_CI_RESULT_ACTOR` 覆盖，且须与 Worker 所用账号一致。PR 运行使用关联 PR 的 Head 提交，包括 Fork 来源。GitCode Actions 页面显示每个用例的结果；缺少结果、执行失败或清理失败时，工作流不会报告成功。
+NPU 冒烟与 Alltest 用例默认在计划中发送 `"docker": null` 并省略 `ASCEND_SET_ENV_PATH` 与 `HF_ASSETS_PATH`（入口会在生成请求时强制剥离这两个站点变量，即使用例定义里误写了也不会下发），由内网 Blue/Yellow Worker 按目标池（A3 冒烟路由至 `blue`/`a3_shared_blue` 或 `yellow`/`a3_shared_yellow`，A3 训练路由至 `yellow`/`a3_shared_yellow`，A5 训练路由至 `yellow`/`a5_shared_yellow`）的默认容器绑定及 `case_environments` 自动补齐并做白名单校验。仓内数据集路径（如 `DATASET_PATH`）随训练用例定义维护。等待结果的默认上限为训练 280 分钟、纯 Smoke 180 分钟，可通过 `CI_WAIT_TIMEOUT_SECONDS` 覆盖。
+
+Dispatcher Smoke 还支持可选输入 `target_test_id`（格式为 `id<数字>` 或 `id<数字>a<attempt>`，例如 `id231241244` 或 `id231241244a1`，对应环境变量 `CI_TARGET_TEST_ID`），用于将请求中的 `worker` 路由至临时测试 Worker（`blue-test-id<数字>[a<attempt>]` / `yellow-test-id<数字>[a<attempt>]`），同时保持正式目标池 `a3_shared_blue` / `a3_shared_yellow` / `a5_shared_yellow` 不变，等待端仅接收目标测试 Worker 的 ACK 与结果回执；留空时保持默认 `blue` / `yellow` 路由。
 
 ### 3.3 CI 矩阵并发与动态端口分配
 

@@ -33,7 +33,11 @@ V4_A5_ENV = _script_default_env(V4_ENV)
 
 # The A5 V4.1 wrapper selects the 24-expert multimodal recipe and its own
 # DeepEP config; keep the remaining V4.1 knobs from the shared environment.
-V41_A5_ENV = {**_script_default_env(V41_ENV), "DATASET": "cc12m-test"}
+V41_A5_ENV = {
+    **_script_default_env(V41_ENV),
+    "DATASET": "cc12m-test",
+    "DATASET_PATH": "tests/assets/cc12m_test",
+}
 
 
 def build_test_list() -> list[OverrideDefinitions]:
