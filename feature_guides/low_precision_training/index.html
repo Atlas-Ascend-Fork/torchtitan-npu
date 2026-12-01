@@ -584,6 +584,16 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
 <td>预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 <code>.attention.wq_b,.attention.wo_a</code>）；<code>None</code> 用 recipe 默认白名单（全部 Block FP8 投影），显式空表与开关同开报 <code>ValueError</code>，命中但对齐失败的权重启动即报错</td>
 </tr>
 <tr>
+<td><code>hif8-scale-interval</code></td>
+<td><code>1</code></td>
+<td>HiF8 延迟张量缩放（DTS）窗口长度，单位为 optimizer step。<code>1</code> 为现算现用的 current scaling；大于 <code>1</code> 则每窗口刷新一次标度，并跨 rank MAX-all-reduce。仅 <code>all_hif8</code> recipe 可用；<code>deepseek_v4_flash_8p_cpt_4k_a5_hif8_dts.sh</code> 默认传 <code>20</code></td>
+</tr>
+<tr>
+<td><code>hif8-amax-history-len</code></td>
+<td><code>16</code></td>
+<td>每个 DTS 标度取最大值的历史观测条数（每窗口一条，在窗口末步采样）。仅在 <code>hif8-scale-interval</code> 大于 1 时读取</td>
+</tr>
+<tr>
 <td><code>kv-norm-quantization.format</code></td>
 <td>未设置</td>
 <td>V4 nope KV Cache 量化格式，目前为 <code>mxfp8</code>（8 bit E4M3）</td>
