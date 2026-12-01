@@ -6,11 +6,13 @@
 # ``CheckpointManager`` installs its upstream replacement at import time; keep
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
+from collections.abc import Callable, Iterator
 from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+import torch
 from torchtitan.config import derive
 from torchtitan.distributed.activation_checkpoint import FullAC
 from torchtitan.tools.logging import logger
@@ -253,6 +255,9 @@ class TrainerEx(Trainer):
             self._carve_grad_slots(pool)
         else:
             super().__init__(config)
+        self._window_attention_flops = 0
+        self._window_flops_tokens = 0
+        self._parameter_flops_per_token: int | None = None
         self._sdc = config.sdc.build(
             trainer_config=config,
             model_parts=self.model_parts,
@@ -315,15 +320,103 @@ class TrainerEx(Trainer):
         self._sdc.finalize_sdc_step()
         return result
 
-    def train_step(self, data_iterator):
+    def _run_upstream_train_step(self, data_iterator):
         if self.anticipatory_schedule is not None:
             with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
                 return super().train_step(self.step_batches(batches))
         return super().train_step(self.step_batches(data_iterator))
 
+    def train_step(self, data_iterator):
+        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
+        if estimate_attention is None:
+            return self._run_upstream_train_step(data_iterator)
+
+        attention_flops = self._window_attention_flops
+        flops_tokens = self._window_flops_tokens
+        flops_per_token = self.metrics_processor.num_flops_per_token
+        try:
+            return self._run_upstream_train_step(data_iterator)
+        except Exception:
+            self._window_attention_flops = attention_flops
+            self._window_flops_tokens = flops_tokens
+            self.metrics_processor.num_flops_per_token = flops_per_token
+            raise
+
     def step_batches(self, batches):
         """Adapt this step's batches after any anticipatory scheduling."""
-        return batches
+        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
+        if estimate_attention is None:
+            return batches
+        return self._count_document_flops(batches, estimate_attention)
+
+    # Temporary adapter for https://github.com/pytorch/torchtitan/pull/6325
+    # and https://github.com/pytorch/torchtitan/pull/6372 on TorchTitan 0.3.
+    # Remove with the DeepSeek-V4 estimator once upstream batch FLOPs are available.
+    def _count_document_flops(
+        self,
+        batches: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
+        estimate_attention: Callable[[list[int]], int],
+    ) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
+        num_batches = self.gradient_accumulation_steps * self.num_pipeline_parallel_microbatches
+        should_log = self.metrics_processor.should_log(self.step)
+        for batch_index, (inputs, labels) in enumerate(batches, start=1):
+            self._window_attention_flops += self._batch_attention_flops(inputs, labels, estimate_attention)
+            self._window_flops_tokens += labels.numel()
+            if should_log and batch_index == num_batches:
+                self.metrics_processor.num_flops_per_token = self._document_flops_per_token(
+                    self._window_attention_flops, self._window_flops_tokens, estimate_attention
+                )
+                self._window_attention_flops = 0
+                self._window_flops_tokens = 0
+            yield inputs, labels
+
+    @staticmethod
+    def _batch_attention_flops(
+        inputs: dict[str, torch.Tensor],
+        labels: torch.Tensor,
+        estimate_attention: Callable[[list[int]], int],
+    ) -> int:
+        from itertools import pairwise
+
+        positions = inputs.get("positions")
+        row_length = labels.size(-1)
+        if positions is None:
+            document_lengths = [row_length] * (labels.numel() // row_length)
+        else:
+            starts = positions.reshape(-1, row_length) == 0
+            starts[:, 0] = True
+            offsets = starts.flatten().nonzero().flatten().tolist()
+            offsets.append(labels.numel())
+            document_lengths = [end - start for start, end in pairwise(offsets)]
+
+        # The pinned data pipeline carries aligned positions, without a padding mask.
+        return estimate_attention(document_lengths)
+
+    def _document_flops_per_token(
+        self,
+        attention_flops: int,
+        tokens: int,
+        estimate_attention: Callable[[list[int]], int],
+        *,
+        extra_pg: torch.distributed.ProcessGroup | None = None,
+    ) -> int:
+        if self._parameter_flops_per_token is None:
+            seq_len = self.config.training.seq_len
+            static_attention = estimate_attention([seq_len]) // seq_len
+            self._parameter_flops_per_token = self.metrics_processor.num_flops_per_token - static_attention
+
+        if self.parallel_dims.dp_enabled or extra_pg is not None:
+            from torchtitan.distributed.utils import dist_sum_tensor
+
+            # Raw batches are replicated across CP, TP and PP. Sum only over DP
+            # and, for TorchFT, across the active replicas.
+            batch_mesh = self.parallel_dims.get_mesh("batch") if self.parallel_dims.dp_enabled else None
+            flops_per_mflop = 1_000_000
+            totals = torch.tensor([attention_flops // flops_per_mflop, tokens], dtype=torch.int64, device=self.device)
+            attention_mflops, tokens = dist_sum_tensor(totals, batch_mesh, extra_pg).tolist()
+            attention_flops = attention_mflops * flops_per_mflop
+
+        return self._parameter_flops_per_token + attention_flops // tokens
 
     def batch_generator(self, data_iterable):
         if self.anticipatory_schedule is not None:

@@ -12,6 +12,7 @@ import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import cast
 
 import torch
 import torch.distributed as dist
@@ -92,6 +93,7 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
         manager = ft_manager.manager
         if not isinstance(manager, ManagerEx):
             raise TypeError("FaultTolerantTrainerEx requires ManagerEx")
+        self._flops_window_started_at: float | None = None
         self.recovery = StepRecovery(
             ft_manager.process_group.recovery,
             manager=manager,
@@ -372,11 +374,30 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             self.last_words.update_status("completed", state=self._last_words_completed)
 
     def _train_step(self, data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]):
+        metrics = self.metrics_processor
+        tokens_before = metrics.ntokens_since_last_log
+        loading_times_before = len(metrics.data_loading_times)
+        try:
+            return self._run_ft_train_step(data_iterator)
+        except Exception:
+            metrics.ntokens_since_last_log = tokens_before
+            del metrics.data_loading_times[loading_times_before:]
+            raise
+
+    def _run_ft_train_step(self, data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]):
         """Keep the v0.3 FT loop, but finish metrics before authorizing updates."""
         self.optimizers.zero_grad(set_to_none=self.config.training.disable_cuda_graphs)
         lr = self.lr_schedulers.schedulers[0].get_last_lr()[0]
         should_log = self.metrics_processor.should_log(self.step)
         parallel_dims = self.parallel_dims
+        model_config = cast("DeepSeekV4Model.Config", self.model_config)
+        estimate_attention = model_config.attention_flops_for_documents
+        window_started_at = self.metrics_processor.time_last_log
+        attention_flops = 0
+        flops_tokens = 0
+        if self._flops_window_started_at == window_started_at:
+            attention_flops = self._window_attention_flops
+            flops_tokens = self._window_flops_tokens
 
         microbatch_groups: list[list[tuple[dict[str, torch.Tensor], torch.Tensor]]] = []
         local_valid_tokens = torch.tensor(0, dtype=torch.int64)
@@ -384,6 +405,8 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             microbatches = []
             for _ in range(self.num_pipeline_parallel_microbatches):
                 input_dict, labels = next(data_iterator)
+                attention_flops += self._batch_attention_flops(input_dict, labels, estimate_attention)
+                flops_tokens += labels.numel()
                 local_valid_tokens += (labels != IGNORE_INDEX).sum()
                 microbatches.append((input_dict, labels))
             microbatch_groups.append(microbatches)
@@ -433,6 +456,9 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
         self.checkpointer.maybe_wait_for_staging()
         if not should_log:
             self._step_optimizer_and_scheduler()
+            self._window_attention_flops = attention_flops
+            self._window_flops_tokens = flops_tokens
+            self._flops_window_started_at = window_started_at
             return
 
         assert accumulated_loss is not None
@@ -452,8 +478,12 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             global_avg_loss = global_max_loss = accumulated_loss.item()
             global_ntokens_seen = self.ntokens_seen
 
+        flops_per_token = self._document_flops_per_token(
+            attention_flops, flops_tokens, estimate_attention, extra_pg=self.ft_manager.loss_sync_pg
+        )
         # No new cross-replica collective may be issued after a successful vote.
         self._step_optimizer_and_scheduler()
+        self.metrics_processor.num_flops_per_token = flops_per_token
         self.metrics_processor.log(
             self.step,
             global_avg_loss,
@@ -461,3 +491,5 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
             grad_norm.item(),
             extra_metrics={"n_tokens_seen": global_ntokens_seen, "lr": lr},
         )
+        self._window_attention_flops = 0
+        self._window_flops_tokens = 0

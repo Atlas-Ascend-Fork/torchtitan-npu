@@ -19,8 +19,19 @@ from .mhc import HcPost, HcPre
 from .mtp import DeepSeekV4MTPDecoder, MTPBatch, prepare_mtp_batch
 
 if TYPE_CHECKING:
-    from .compressor import Indexer
     from .mtp import DeepSeekV4MTPTransformerBlock
+
+
+def _causal_pairs(document_lengths: list[int], ratio: int, *, limit: int | None = None) -> int:
+    """Sum capped, causally complete KV blocks over the queries of each document."""
+    pairs = 0
+    for length in document_lengths:
+        blocks = length // ratio
+        if limit is not None:
+            blocks = min(blocks, limit)
+        # Block j first becomes visible at query position ratio * j (one-based).
+        pairs += blocks * (length + 1) - ratio * blocks * (blocks + 1) // 2
+    return pairs
 
 
 class DeepSeekV4TransformerBlock(TransformerBlock):
@@ -144,11 +155,45 @@ class DeepSeekV4Model(DeepSeekV4MTPDecoder):
 
                 ContextParallelConverter.Config().build().convert(self)
 
-        # Pending upstream PR: https://github.com/pytorch/torchtitan/pull/4441
-        # Temporary backport of the upstream DeepSeek-V4 sparse FLOPs
-        # estimation, adapted to the pinned TorchTitan dependency.
-        # Remove this implementation after the TorchTitan dependency includes
-        # the PR.
+        # Backport https://github.com/pytorch/torchtitan/pull/4441 and
+        # https://github.com/pytorch/torchtitan/pull/6325 (causal/document pairs),
+        # https://github.com/pytorch/torchtitan/pull/6372 (Indexer forward/backward).
+        # Remove this estimator and the TrainerEx batch accounting after updating
+        # the pinned TorchTitan to a version that provides batch FLOPs estimation.
+        def attention_flops_for_documents(self, document_lengths: list[int]) -> int:
+            flops = 0
+            pair_counts: dict[tuple[int, int | None], int] = {}
+            for layer in (*self.layers, *self.mtp_layers):
+                attention = layer.attention
+                inner = attention.inner_attention
+                window_key = (1, inner.window_size)
+                if window_key not in pair_counts:
+                    pair_counts[window_key] = _causal_pairs(document_lengths, 1, limit=inner.window_size)
+                attention_pairs = pair_counts[window_key]
+
+                ratio = attention.compress_ratio
+                if ratio > 1:
+                    prefix_key = (ratio, None)
+                    if prefix_key not in pair_counts:
+                        pair_counts[prefix_key] = _causal_pairs(document_lengths, ratio)
+                    prefix_pairs = pair_counts[prefix_key]
+
+                    if attention.indexer is None:
+                        attention_pairs += prefix_pairs
+                    else:
+                        selected_key = (ratio, inner.index_topk)
+                        if selected_key not in pair_counts:
+                            pair_counts[selected_key] = _causal_pairs(document_lengths, ratio, limit=inner.index_topk)
+                        selected_pairs = pair_counts[selected_key]
+                        attention_pairs += selected_pairs
+                        indexer = attention.indexer
+                        index_dim = indexer.num_index_heads * indexer.index_head_dim
+                        flops += 2 * index_dim * prefix_pairs
+                        if inner.aux_loss is not None:
+                            flops += 4 * index_dim * selected_pairs
+
+                flops += 12 * attention.n_heads * attention.head_dim * attention_pairs
+            return flops
 
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             deepseek_v4_model = cast("DeepSeekV4Model", model)
@@ -164,23 +209,7 @@ class DeepSeekV4Model(DeepSeekV4MTPDecoder):
 
             num_flops_per_token -= 6 * len(self.layers) * first_attention.n_heads * head_dims * seq_len
 
-            for layers in (self.layers, self.mtp_layers):
-                for layer in layers:
-                    attention = layer.attention
-                    inner_attention = attention.inner_attention
-                    num_flops_per_token += (
-                        6 * attention.n_heads * (2 * attention.head_dim) * min(seq_len, inner_attention.window_size)
-                    )
-
-                    if attention.compress_ratio > 1:
-                        compressed_seq_len = seq_len // attention.compress_ratio
-                        if attention.compress_ratio == 4:
-                            indexer = cast("Indexer.Config", attention.indexer)
-                            num_flops_per_token += (
-                                6 * indexer.num_index_heads * indexer.index_head_dim * compressed_seq_len
-                            )
-                            compressed_seq_len = min(compressed_seq_len, inner_attention.index_topk)
-                        num_flops_per_token += 6 * attention.n_heads * (2 * attention.head_dim) * compressed_seq_len
+            num_flops_per_token += self.attention_flops_for_documents([seq_len]) // seq_len
 
             model_mtp_layers = deepseek_v4_model.mtp_layers
             if model_mtp_layers is not None:
