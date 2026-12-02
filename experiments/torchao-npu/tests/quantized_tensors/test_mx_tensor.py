@@ -1123,3 +1123,35 @@ def test_to_block_mx_matches_block_mx_quantize_of_the_same_tensor():
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8)), (
             f"{name} values differ from the directly quantized block MX tensor"
         )
+
+
+def test_fp8_dequantize_keeps_the_non_differentiable_semantics():
+    """``dequantize`` never returns a grad-tracking tensor.
+
+    The wire primitive has no autograd formula, so tracking would only build a node
+    whose backward raises. The generic ``mx_dequantize`` branch is non-differentiable
+    already, and the FP8 fast path must match it.
+    """
+    config = MXQuantizeConfig(elem_dtype=torch.float8_e4m3fn)
+    activation = torch.randn(8, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    wire = MXTensor.from_hp(activation, config, axis=-1)
+
+    out = wire.dequantize()
+
+    assert wire.requires_grad
+    assert not out.requires_grad
+    assert out.grad_fn is None
+
+
+def test_dequantize_fake_rejects_plain_tensors():
+    """A fake kernel sees a plain tensor only when the caller misuses the op.
+
+    It must fail like the eager default implementation instead of reaching into
+    ``qdata`` and raising ``AttributeError``.
+    """
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode() as mode:
+        plain = mode.from_tensor(torch.empty(4, 64, device="npu", dtype=torch.bfloat16))
+        with pytest.raises(TypeError, match="requires a last-axis float8_e4m3fn MXTensor"):
+            torch.ops.torchao_npu.mxfp8_dequantize_tensor(plain)

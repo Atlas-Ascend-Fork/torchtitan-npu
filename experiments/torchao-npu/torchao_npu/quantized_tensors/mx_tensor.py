@@ -43,9 +43,9 @@ class MXTensor(BaseQuantizedTensor):
     leading dims, only when the quant axis is the last dim and
     innermost-contiguous (and, for FP4, the pack axis is that same last dim);
     the last dim may change only between multiples of ``2 * block_size`` (whole
-    packed block pairs). ``mm`` / ``bmm`` / ``addmm`` / ``_grouped_mm`` /
-    ``linear`` / ``matmul`` are intercepted too (see below). Every other op
-    raises ``NotImplementedError``, except the handlers inherited from
+    packed block pairs). ``dequantize`` / ``mm`` / ``bmm`` / ``addmm`` /
+    ``_grouped_mm`` / ``linear`` / ``matmul`` are intercepted too (see below).
+    Every other op raises ``NotImplementedError``, except the handlers inherited from
     :class:`~torchao_npu.quantized_tensors.base_quantized_tensor.BaseQuantizedTensor`.
 
     Matmul: the right operand is the weight and must be an ``MXTensor``
@@ -197,16 +197,29 @@ class MXTensor(BaseQuantizedTensor):
                 ``torch.float16``.
 
         Returns:
-            A plain tensor of dtype ``output_dtype``
+            A plain tensor of dtype ``output_dtype``.
+
+        Dequantization is not differentiable, like the ``mx_dequantize`` path: the
+        result never requires grad, even when the wrapper does. The all-to-all wire
+        paths define their VJP in the enclosing autograd function instead.
         """
+        logical_dtype = self.dtype  # pyrefly: ignore [missing-attribute]
+        output_dtype = logical_dtype if output_dtype is None else output_dtype
+        if (
+            output_dtype is logical_dtype
+            and self.qdata.dtype is torch.float8_e4m3fn
+            and self.quant_axis == self.qdata.ndim - 1
+        ):
+            # Keep wire gradients opaque to AOTAutograd: the op has no autograd formula,
+            # so a grad-tracking call would build a node whose backward raises.
+            return _mxfp8_dequantize_tensor(self.detach())  # pyrefly: ignore [missing-attribute]
         return mx_dequantize(
             self.qdata,
             self.scale,
             self.quant_axis,
             block_size=self.quant_config.block_size,
             src_dtype=self.quant_config.elem_dtype,
-            # pyrefly: ignore [missing-attribute]
-            output_dtype=self.dtype if output_dtype is None else output_dtype,
+            output_dtype=output_dtype,
         )
 
     def to_block_mx(self, quant_config: BlockMXQuantizeConfig) -> "BlockMXTensor":
@@ -249,6 +262,44 @@ class MXTensor(BaseQuantizedTensor):
 
 
 implements = MXTensor.implements
+
+
+@torch.library.custom_op(  # pyrefly: ignore [missing-attribute]
+    "torchao_npu::mxfp8_dequantize_tensor", mutates_args=(), device_types="npu"
+)
+def _mxfp8_dequantize_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    # The real dequantization lives in the ``MXTensor`` dispatcher below. Reaching the
+    # default implementation means a plain tensor was passed, so fail loudly instead of
+    # returning an unresolved clone.
+    raise TypeError(f"mxfp8_dequantize_tensor requires a last-axis float8_e4m3fn MXTensor; got {type(tensor).__name__}")
+
+
+@_mxfp8_dequantize_tensor.register_fake
+def _mxfp8_dequantize_tensor_fake(tensor: torch.Tensor) -> torch.Tensor:
+    # ``register_fake`` types the argument as a plain tensor and this fake would only
+    # run for one: an ``MXTensor`` fake dispatches through the ``implements`` handler
+    # below instead. Keep the error identical to the default implementation.
+    if not isinstance(tensor, MXTensor):
+        raise TypeError(
+            f"mxfp8_dequantize_tensor requires a last-axis float8_e4m3fn MXTensor; got {type(tensor).__name__}"
+        )
+    # Only ``MXTensor`` carries the wire layout. Its ``qdata`` strides decide the
+    # dequantized layout, so delegate to the payload primitive, whose fake already
+    # reports them.
+    from torchao_npu.ops.mxfp8_wire import _mxfp8_dequantize_or_empty
+
+    return _mxfp8_dequantize_or_empty(tensor.qdata, tensor.scale, tensor.quant_config.block_size, tensor.dtype)
+
+
+@implements(torch.ops.torchao_npu.mxfp8_dequantize_tensor.default)  # pyrefly: ignore [missing-attribute]
+def _(func, types, args, kwargs):
+    x = args[0]
+    if x.qdata.dtype is not torch.float8_e4m3fn or x.quant_axis != x.ndim - 1:
+        raise ValueError("mxfp8_dequantize_tensor requires a last-axis float8_e4m3fn MXTensor")
+
+    from torchao_npu.ops.mxfp8_wire import _mxfp8_dequantize_or_empty
+
+    return _mxfp8_dequantize_or_empty(x.qdata, x.scale, x.quant_config.block_size, x.dtype)
 
 
 def _permute(x: MXTensor, perm: list[int]) -> MXTensor:

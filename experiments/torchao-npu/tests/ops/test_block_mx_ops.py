@@ -21,6 +21,7 @@ from torchao_npu.quantization.quant_configs import (
     MXQuantizeConfig,
 )
 from torchao_npu.quantization.quant_primitives.block_mx import block_mx_quantize
+from torchao_npu.quantized_tensors import MXTensor
 
 # (shape, config_a, config_b, sqnr_threshold) cases shared by the forward and
 # gradient SQNR tests below.
@@ -345,6 +346,69 @@ def test_grouped_sqnr_gradients(shape, group_sizes, config_a, config_b, sqnr_thr
     assert sqnr_da > sqnr_threshold, f"da SQNR too low: {sqnr_da:.2f} db"
 
     sqnr_db = compute_error(weight_ref.grad.float(), weight_fp8.grad.float()).item()
+    assert sqnr_db > sqnr_threshold, f"db SQNR too low: {sqnr_db:.2f} db"
+
+
+@pytest.mark.parametrize(
+    "shape, group_sizes, config_a, config_b, _sqnr_threshold",
+    grouped_sqnr_cases,
+)
+def test_grouped_forward_accepts_prequantized_activation(shape, group_sizes, config_a, config_b, _sqnr_threshold):
+    """A last-axis ``MXTensor`` activation yields the same output as its high-precision form.
+
+    The pre-quantized path reuses ``A``'s ``dim=-1`` form for the forward, so the
+    result must match quantizing the same values inside the op, bit for bit.
+    """
+    m, k, n, num_experts = shape
+    torch.manual_seed(42)
+    a = torch.randn(m, k, device="npu", dtype=torch.bfloat16)
+    b = torch.randn(num_experts, k, n, device="npu", dtype=torch.bfloat16)
+    group_list = _group_list_from_sizes(group_sizes)
+
+    out_hp = to_block_mx_then_grouped_mm(a, b, group_list, config_a, config_b)
+    out_wire = to_block_mx_then_grouped_mm(MXTensor.from_hp(a, config_a, axis=-1), b, group_list, config_a, config_b)
+
+    assert torch.equal(out_wire, out_hp)
+
+
+@pytest.mark.parametrize(
+    "shape, group_sizes, config_a, config_b, sqnr_threshold",
+    grouped_sqnr_cases,
+)
+def test_grouped_backward_accepts_prequantized_activation_and_gradient(
+    shape, group_sizes, config_a, config_b, sqnr_threshold
+):
+    """A pre-quantized activation and dy reproduce the high-precision path's gradients.
+
+    The dgrad consumes the same wire operands on both sides, so it matches bit for
+    bit. The wgrad operand is not the same tensor: the pre-quantized path dequantizes
+    ``A`` and re-quantizes it along the grouped M axis, which folds the K-axis
+    quantization error into the M-axis grid, so it is only equivalent up to
+    quantization error and is asserted against ``sqnr_threshold``.
+    """
+    m, k, n, num_experts = shape
+    torch.manual_seed(42)
+    a = torch.randn(m, k, device="npu", dtype=torch.bfloat16)
+    weight = torch.randn(num_experts, n, k, device="npu", dtype=torch.bfloat16)
+    dy = torch.randn(m, n, device="npu", dtype=torch.bfloat16)
+    group_list = _group_list_from_sizes(group_sizes)
+
+    a_ref = a.clone().detach().requires_grad_(True)
+    weight_ref = weight.clone().detach().requires_grad_(True)
+    out_ref = to_block_mx_then_grouped_mm(a_ref, weight_ref.transpose(-1, -2), group_list, config_a, config_b)
+    da_ref, db_ref = torch.autograd.grad(out_ref, (a_ref, weight_ref), grad_outputs=dy)
+
+    mx_a = MXTensor.from_hp(a.clone().detach().requires_grad_(True), config_a, axis=-1)
+    weight_wire = weight.clone().detach().requires_grad_(True)
+    out_wire = to_block_mx_then_grouped_mm(mx_a, weight_wire.transpose(-1, -2), group_list, config_a, config_b)
+    da_wire, db_wire = torch.autograd.grad(
+        out_wire,
+        (mx_a, weight_wire),
+        grad_outputs=MXTensor.from_hp(dy, config_a, axis=-1),
+    )
+
+    assert torch.equal(da_wire, da_ref)
+    sqnr_db = compute_error(db_ref.float(), db_wire.float()).item()
     assert sqnr_db > sqnr_threshold, f"db SQNR too low: {sqnr_db:.2f} db"
 
 
