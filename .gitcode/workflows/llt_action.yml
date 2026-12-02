@@ -9,7 +9,7 @@ on:
       ut_package:
         type: string
         default: '*.tar.gz'
-      image_version:
+      image:
         required: true
         type: string
 
@@ -82,4 +82,4 @@ jobs:
     if: "${{ default() }}"
     runs-on: ["self-hosted", "arch=x64", "spec=xlarge"]
     container:
-      image: swr.cn-north-4.myhuaweicloud.com/ci_cann/${{ inputs.image_version }}
+      image: ${{ inputs.image }}

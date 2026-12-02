@@ -3,7 +3,7 @@ name: codecheck_action
 on:
   workflow_call:
     inputs:
-      precommit_image_version:
+      precommit_image:
         required: true
         type: string
       codecheck_image_version:
@@ -39,15 +39,12 @@ jobs:
           key: "${{ env.obs_path }}/pr_filelist_precommit.txt"
           path: ${{ steps.process_checkout.outputs.path }}
       -
-        name: install torchtitan
+        name: Prepare TorchTitan for Pyrefly
         run: |
           set -e
           workspace="${{ steps.process_checkout.outputs.path }}"
           source "${workspace}/.ci/setup_torchtitan.sh"
           _setup_torchtitan /tmp/torchtitan
-          export PIP_EXTRA_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-          python3 -m pip install -r /tmp/torchtitan/requirements.txt
-          python3 -m pip install -e /tmp/torchtitan
       -
         name: precommit
         identifier: precommit
@@ -69,7 +66,7 @@ jobs:
     if: "${{ default() }}"
     runs-on: ["self-hosted", "arch=x64", "spec=small"]
     container:
-      image: swr.cn-north-4.myhuaweicloud.com/ci_cann/${{ inputs.precommit_image_version }}
+      image: ${{ inputs.precommit_image }}
 
   JOB_Check_pr:
     name: CodeCheck_check-pr
