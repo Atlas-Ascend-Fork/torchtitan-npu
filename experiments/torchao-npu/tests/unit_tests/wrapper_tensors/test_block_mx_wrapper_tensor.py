@@ -165,7 +165,8 @@ def test_disabled_prequantize_falls_back_to_padded_hp_payload(local_shape, outer
     )
 
     (data,) = payload
-    assert metadata == ()
+    expected_metadata = {"_uneven_logical_dim0": outer_size[0]} if outer_size[0] % world_size else ()
+    assert metadata == expected_metadata
     local_dim0 = local_shape[0]
     padded_dim0 = -(-outer_size[0] // world_size)
     assert data.shape == (padded_dim0, *local_shape[1:])
@@ -229,6 +230,27 @@ def test_fsdp_post_all_gather_single_payload_requires_hp_dtype():
         wrapper.fsdp_post_all_gather((torch.empty(64, 128, dtype=torch.float8_e4m3fn),), (), torch.bfloat16)
 
 
+def test_hp_post_all_gather_trims_to_stashed_logical_dim0_not_out_size():
+    # ``out`` is the outer EP DTensor: its dim-0 is the global expert count, larger
+    # than the gathered buffer's EP-local padded dim-0. Narrowing to ``out.size(0)``
+    # would exceed the buffer; the fix trims to the EP-local dim-0 stashed by pre.
+    gathered = torch.arange(4 * 8, dtype=torch.float32).reshape(4, 2, 4)
+    out = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(6, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    source = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(2, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    assert source.fsdp_post_all_gather((gathered,), {"_uneven_logical_dim0": 3}, torch.float32, out=out) is None
+    assert out._data.shape == (3, 2, 4)
+    assert torch.equal(out._data, gathered[:3])
+
+
 @pytest.mark.parametrize("experts", [3, 4], ids=["uneven", "even"])
 def test_hp_post_all_gather_reused_out_preserves_logical_experts(experts):
     # FSDP retains the padded payload on step 0, then hands post-gather a
@@ -241,14 +263,36 @@ def test_hp_post_all_gather_reused_out_preserves_logical_experts(experts):
         activation_config=MXQuantizeConfig(),
     )
 
-    initial, buffers = source.fsdp_post_all_gather((padded,), (), torch.float32)
+    metadata = {"_uneven_logical_dim0": experts} if experts < 4 else ()
+    initial, buffers = source.fsdp_post_all_gather((padded,), metadata, torch.float32)
 
-    assert initial.shape == (4, 2, 4)
+    assert initial.shape == logical.shape
     assert buffers[0] is padded
     out = torch.as_strided(initial, logical.shape, logical.stride())
     for step in (1, 2):
         gathered = padded + step
-        source.fsdp_post_all_gather((gathered,), (), torch.float32, out=out)
+        source.fsdp_post_all_gather((gathered,), metadata, torch.float32, out=out)
         assert out.shape == out._data.shape == logical.shape
         assert torch.equal(out._data, logical + step)
         assert out._data.untyped_storage().data_ptr() == gathered.untyped_storage().data_ptr()
+
+
+def test_hp_post_all_gather_size_one_mesh_with_outer_out():
+    # E-FSDP=1 + EP: 0-byte payload, rebuild from the local weight; out mimics the
+    # outer EP DTensor, whose global dim-0 made an ``out.size(0)`` trim overflow.
+    logical = torch.arange(6 * 8, dtype=torch.float32).reshape(6, 2, 4)
+    source = BlockMXTrainingWeightWrapperTensor(
+        logical,
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+    out = BlockMXTrainingWeightWrapperTensor(
+        torch.randn(24, 2, 4, dtype=torch.float32),
+        weight_config=BlockMXQuantizeConfig(fsdp_prequantize=False),
+        activation_config=MXQuantizeConfig(),
+    )
+
+    payload = (torch.empty(0, dtype=torch.float32),)
+    assert source.fsdp_post_all_gather(payload, (), torch.float32, out=out) is None
+    assert out._data.shape == logical.shape
+    assert torch.equal(out._data, logical)
