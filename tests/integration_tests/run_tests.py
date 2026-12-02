@@ -387,18 +387,6 @@ def _emit_line(prefix: str, line: str) -> None:
 # torchtitan-npu override: reference losses are selected
 # from the repository using the case name.
 _GOLDEN_DIR = Path(__file__).parents[1] / "assets" / "losses"
-# Common launch options. Loss-checking cases additionally enable deterministic
-# execution so the produced trajectory can be compared exactly.
-DEFAULT_TRAIN_ARGS = (
-    "--metrics.enable_tensorboard",
-    "--metrics.log_freq=1",
-    "--metrics.save_tb_folder=tb",
-    "--training.disable-cuda-graphs",
-)
-DETERMINISTIC_ARGS = (
-    "--debug.deterministic",
-    "--debug.seed=42",
-)
 
 
 def _golden_file_for(test_flavor: OverrideDefinitions) -> Path | None:
@@ -496,27 +484,9 @@ def run_single_test(
             raise ValueError(f"golden_file is required when check_loss=True for {test_name}")
         golden_losses = read_losses_from_file(golden_file)
 
-    for idx, override_arg in enumerate(test_flavor.override_args):
-        # torchtitan-npu override: launch the case-specific training script
-        # directly with an argv list and pass settings through the environment;
-        # no shell is involved, so tokens are never re-split or interpolated.
-        if test_flavor.python_config:
-            cmd = ["bash", test_flavor.train_script, "--output-dir", str(case_dir / "test_run")]
-            # The recipe uses this per-phase channel for TensorBoard paths; all
-            # deterministic, topology and training settings remain in Python.
-            env["TT_NPU_INTEGRATION_PHASE"] = str(idx)
-            if test_flavor.train_args:
-                cmd += list(test_flavor.train_args)
-        else:
-            cmd = ["bash", test_flavor.train_script, "--dump_folder", str(case_dir / "test_run")]
-            train_args = DEFAULT_TRAIN_ARGS if test_flavor.train_args is None else test_flavor.train_args
-            cmd += list(train_args)
-            if test_flavor.check_loss or test_flavor.check_resume:
-                cmd += list(DETERMINISTIC_ARGS)
-            if test_flavor.expected_steps is not None:
-                cmd.append(f"--metrics.save_tb_folder=tb_phase_{idx}")
-        if override_arg:
-            cmd += list(override_arg)
+    for idx, phase_args in enumerate(test_flavor.override_args):
+        cmd = ["bash", test_flavor.train_script, "--output-dir", str(case_dir / "test_run"), *phase_args]
+        env["TT_NPU_INTEGRATION_PHASE"] = str(idx)
         # Human-readable rendering for the log header and error messages:
         # the runner-controlled env settings followed by the argv command.
         shown_cmd = (
@@ -634,40 +604,17 @@ def _filter_tests(
             continue
         if test_flavor.disabled or test_flavor.test_name in exclude_set:
             continue
-        # Keep unrelated, unmigrated features out of the selected suite.
-        migration_pending = _migration_pending_reason(test_flavor)
-        if migration_pending is not None:
-            log_print(f"Skipping {test_flavor.test_name}: {migration_pending}")
+        if args.test_name == "all" and test_flavor.test_name in {"dsv4_smla_1rank_aot_eager", "dsv4_smla_ep2_fsdp2"}:
+            log_print(f"Skipping {test_flavor.test_name}: the eager NPU trainer rejects whole-model compilation")
+            continue
+        if test_flavor.skip_reason is not None:
+            log_print(f"Skipping {test_flavor.test_name}: {test_flavor.skip_reason}")
             continue
         if args.ngpu < test_flavor.ngpu:
             skipped_ngpu.append(test_flavor)
             continue
         runnable.append(test_flavor)
     return runnable, skipped_ngpu
-
-
-def _migration_pending_reason(case: OverrideDefinitions) -> str | None:
-    if any(modality in case.test_name for modality in ("vision", "multimodal")):
-        return "vision migration is outside the current text migration"
-    arguments = {arg for phase in case.override_args for arg in phase}
-    uses_muon = bool(arguments & {"--optimizer.name=Muon", "--optim.optimizer.name=Muon"})
-    if uses_muon and "--training.enable-cpu-offload" in arguments:
-        return "native CPU-offload Muon migration is pending"
-    if uses_muon and (
-        "lora" in case.test_name
-        or any(
-            arg.startswith("--parallelism.context-parallel-degree=") and arg.rsplit("=", 1)[1] != "1"
-            for arg in arguments
-        )
-    ):
-        return "Muon LoRA/context-parallel integration migration is pending"
-    if case.verify_ema_checkpoint:
-        return "EMA migration is pending"
-    if case.check_resume and "lora" in case.test_name:
-        resume_option = "--resume-step=" if case.python_config else "--checkpointer.load-step="
-        if not any(arg.startswith(resume_option) for arg in arguments):
-            return "LoRA checkpoint migration is pending"
-    return None
 
 
 def run_tests(

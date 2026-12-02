@@ -17,26 +17,16 @@ import torch.distributed as dist
 from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
 from torchtitan.components.optim import AdamW, DistMuon
-from torchtitan.config import override
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import apply_transforms
 
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.deepseek_v4.lora import deepseek_v4_lora_transform, is_lora_parameter
 from torchtitan_npu.models.deepseek_v4.peft import DeepSeekV4PEFTCheckpointManager
-from torchtitan_npu.override.common.rope import WorkaroundComplexRoPE, workaround
-from torchtitan_npu.patches.torchtitan.models.common.rope import SplitComplexRoPEConfig
 from torchtitan_npu_recipes.models.deepseek_v4 import _dsv4_muon_profile
 from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
 logger = logging.getLogger(__name__)
-
-
-@override(target=SplitComplexRoPEConfig)
-def lora_rope_workaround(cfg: SplitComplexRoPEConfig) -> WorkaroundComplexRoPE.Config:
-    # LoRA wraps the config in a frozen subclass, so the exact-type override skips it.
-    # This RoPE module has buffers only.
-    return workaround(cfg)
 
 
 def _cpu_tensor(tensor):

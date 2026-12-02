@@ -9,18 +9,18 @@
 # `.ci/smoke_test.sh` and runs as its own CI job.
 set -euo pipefail
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/setup_torchtitan.sh"
+_setup_npu_test_env
 
-# The CI Triton launcher still uses C++17, but PyTorch ATen requires C++20.
-# Restore this GDN-dependent case once the CI toolchain is fixed.
+# Both Qwen GDN cases require a Triton launcher that can compile the PyTorch headers with C++20.
 INTEGRATION_TESTS_START="$(date +%s)"
 "${PYTHON_BIN}" -m tests.integration_tests.run_tests \
     "${OUTPUT_DIR}" \
     --test_suite models \
-    --exclude qwen3_5_debugmodel_1rank \
+    --exclude qwen3_5_debugmodel_1rank,qwen3_5_packed_sft_cp2 \
     --module "${MODULE}" \
     --config "${CONFIG}" \
-    --ngpu "${NGPU}"
+    --ngpu "${NGPU}" "$@"
 INTEGRATION_TESTS_END="$(date +%s)"
 
 echo "tests.integration_tests finished in $((INTEGRATION_TESTS_END - INTEGRATION_TESTS_START))s"

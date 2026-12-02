@@ -46,8 +46,8 @@
 | `requirements.txt` | 训练环境的精确 pin、extra index / find-links 与 `torchtitan==<version>` 基线 | 保留实际存在的 index、marker 与安装顺序；关键 pin 变化时检查使用该版本的安装命令、CI 和文档 |
 | `pyproject.toml` | 包元数据、`requires-python >=3.12`、`[project]` 中的 `dependencies`、optional extras、pytest marker 与 pyrefly 配置 | 按 `pip install -e .` 的公开承诺判断是否同步，不把环境精确 pin 复制进来 |
 | `requirements-dev.txt` | unit test、lint 与类型检查的开发依赖 | 新增 test/dev import 必须能由 `.ci` 的实际安装路径获得 |
-| `.ci/common.sh` | smoke 与 integration 共享的 CANN 环境、解释器 shim 和 torchtitan checkout | 改 torchtitan 基线或 CI 环境变量时先看这里，再看各 entrypoint |
-| `.ci/unit_test.sh`、`.ci/smoke_test.sh`、`.ci/integration_test.sh` | UT、smoke 与 integration 三个 CI job 对应的依赖安装与测试命令 | `.ci/unit_test.sh` 自带安装逻辑并按名硬编码部分 wheel；smoke 与 integration 经由 `.ci/common.sh`。改这些脚本是否真的改变流水线行为，见下方入口说明 |
+| `.ci/setup_torchtitan.sh` | smoke 与 integration 共享的 CANN 环境、解释器 shim 和 torchtitan checkout | 改 torchtitan 基线或 CI 环境变量时先看这里，再看各 entrypoint |
+| `.ci/unit_test.sh`、`.ci/smoke_test.sh`、`.ci/integration_test.sh` | UT、smoke 与 integration 三个 CI job 对应的依赖安装与测试命令 | `.ci/unit_test.sh` 自带安装逻辑并按名硬编码部分 wheel；smoke 与 integration 经由 `.ci/setup_torchtitan.sh`。改这些脚本是否真的改变流水线行为，见下方入口说明 |
 | `.gitcode/scripts/torchtitan-npu_ut.sh`、`.gitcode/scripts/torchtitan-npu_smoke.sh` | 仓内跟踪的 UT 与 smoke 包装脚本，分别调用 `.ci/unit_test.sh` 和 `.ci/smoke_test.sh` | 改测试入口、环境变量或退出码处理时一并核对；流水线实际执行的是 OBS 同名副本，见下方入口说明 |
 | `.ci/gitcode.dockerfile` | CI 镜像的 Python 3.12 与 CANN 基础环境 | 先确认镜像与脚本的分工；镜像已固定的 wheel 不在脚本里重装 |
 | `.gitcode/workflows/llt_action.yml` | PR 流水线调用的 UT job 定义 | 核对传入镜像、checkout ref 与 OBS 包装脚本入口；实际执行副本见下方入口说明 |
@@ -87,7 +87,7 @@
 ### torchtitan 基线
 
 当前 `requirements.txt` 的 `torchtitan==<version>` 是唯一基线声明，不是 VCS/commit 依赖。
-`.ci/setup_torchtitan.sh`、`.ci/common.sh` 和 `.ci/unit_test.sh` 都解析该行并推导 tag
+`.ci/setup_torchtitan.sh` 解析该行并推导 tag
 `v<version>`；UT、smoke 与 integration 还允许 `TORCHTITAN_COMMIT` 覆盖。tag 与该环境变量
 默认值是脚本派生值，不是需要手工同步的第二份 pin。
 
@@ -96,7 +96,7 @@
 - `requirements.txt` 的 `torchtitan==` 行；
 - `docs/user-guides/installation.md` 中适用的软件配套行；
 - `.ci/setup_torchtitan.sh`（checkout 到 `/tmp/torchtitan`，供 codecheck workflow 使用）
-  与 `.ci/common.sh`、`.ci/unit_test.sh`（checkout 到 `third_party/torchtitan`）；
+  与三个 `.ci/*_test.sh` 入口（本地 checkout 默认位于 `third_party/torchtitan`）；
 - `torchtitan_npu/patches/torchtitan/README.md` 和 `torchtitan_npu/override/README.md`
   中确实绑定该上游 API 的说明；
 - `docs/community/governance.md` 的「版本基线」要求，及其指向 installation 版本配套表的
@@ -112,10 +112,8 @@
 若 `(daily)` 等标注与同一安装路径中的正式版声明冲突，核实该行适用的软件栈；无法确定
 时标为待决，不能靠改标签宣称兼容性已验证。
 
-CI 与 `requirements.txt` 的部分版本和 CANN 路径有意不同：`.ci/unit_test.sh` 与
-`.ci/common.sh` 都改装 PyTorch CPU index 的 `torchvision==0.29.0+cpu`，覆盖镜像内按
-requirements 安装的同版本 wheel，两者的 CANN 入口也不同（前者 source Jenkins 目录下的
-CANN，后者用 `/usr/local/Ascend/cann/set_env.sh`）。
+核对实际运行的 CANN 环境和 `torchvision` 来源。UT 的安装路径见 `.ci/unit_test.sh`；
+smoke 和 integration 的预装依赖检查与 CANN 激活入口见 `.ci/setup_torchtitan.sh`。
 
 CI 通过只能证明其实际软件栈下的检查结果，不能替代另一套 requirements 配置的验证。
 

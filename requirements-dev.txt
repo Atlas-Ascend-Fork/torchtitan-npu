@@ -6,8 +6,8 @@ pytest==8.3.2
 pytest-cov
 pre-commit
 pyrefly==0.45.1
-# Match the DeepSeek-V4 reference used by the PEFT round-trip tests.
-transformers==5.13.0
+# Used by the DeepSeek-V4 PEFT adapter round-trip tests.
+transformers==5.22.1
 peft==0.21.2
 # Test dependencies
 einops

@@ -30,11 +30,14 @@ import sys
 from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
+
+if TYPE_CHECKING:
+    from torchao.core.config import AOBaseConfig
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _TORCHTITAN_NPU_DIR = _SCRIPT_DIR.parents[1]
@@ -635,7 +638,7 @@ def _build_fqn_to_config_record(quantized: dict[str, int], plan) -> dict | None:
     for fqn, idx in quantized.items():
         groups.setdefault(idx, []).append(fqn)
 
-    fqn_to_config: OrderedDict[str, object] = OrderedDict()
+    fqn_to_config: OrderedDict[str, AOBaseConfig | None] = OrderedDict()
     for idx, (swap_config, _) in enumerate(plan):
         config = _drop_callable_fields(swap_config)
         for fqn in sorted(groups.get(idx, ())):

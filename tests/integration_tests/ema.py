@@ -4,45 +4,33 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""EMA checkpoint smoke coverage for the default model integration suite."""
+"""Opt-in EMA checkpoint coverage, gated while native NPU EMA is unsupported."""
 
 from pathlib import Path
 
 import torch.distributed.checkpoint as dcp
 
 from tests.integration_tests import OverrideDefinitions
-from tests.integration_tests.deepseek_v4 import GOLDEN_OVERRIDES, V4_TRAIN_ARGS
 
 _EMA_CHECKPOINT_PREFIX = "ema_optimizer."
 
 
 def build_ema_test_list() -> list[OverrideDefinitions]:
-    """Return the lightweight EMA feature smoke case run by ``models``."""
+    """Keep the EMA case behind the runner's existing migration gate."""
 
     return [
         OverrideDefinitions(
-            override_args=[
-                (
-                    *GOLDEN_OVERRIDES,
-                    "--training.steps=2",
-                    "--parallelism.expert-parallel-degree=2",
-                    "--hf-assets-path=tests/assets/deepseek_v3",
-                    "--training.num-tokens-per-train-step=4096",
-                    "--ema-weights.enable",
-                    "--ema-weights.decay=0.5",
-                    "--ema-weights.offload-to-cpu",
-                    "--checkpoint.enable",
-                    "--checkpoint.interval=1",
-                    "--checkpoint.no-last-save-model-only",
-                )
-            ],
+            env_vars={
+                "MODULE": "tests.integration_tests.v4_optional_recipes",
+                "CONFIG": "dsv4_ema_ep2_fsdp2",
+            },
             test_descr="DeepSeek-V4 EMA EP2/FSDP2 CPU-offload checkpoint smoke",
             test_name="dsv4_ema_ep2_fsdp2",
             ngpu=2,
-            train_args=V4_TRAIN_ARGS,
-            use_golden=True,
+            expected_steps=((1, 2),),
             check_loss=False,
             verify_ema_checkpoint=True,
+            skip_reason="EMA migration is pending",
         )
     ]
 

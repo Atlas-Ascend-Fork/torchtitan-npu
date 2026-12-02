@@ -61,7 +61,7 @@ TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -v -rs --tb=short \
   tests/unit_tests/config/test_config_loader.py -x
 ```
 
-未安装可选包 `torchft` 时，pytest 不会收集 TorchFT 目录下的单测，跳过统计中也不会列出这些用例。要覆盖这组用例，按 [CI 单测脚本](../../.ci/unit_test.sh)安装 `torchft==0.2.0`，并确认同一环境已安装 `psutil`。
+未安装可选包 `torchft` 时，pytest 不会收集 TorchFT 目录下的单测，跳过统计中也不会列出这些用例。CI 单测镜像已预装 `torchft==0.2.0`。本地运行这组用例时，请安装同一版本并确认环境中已有 `psutil`。
 
 运行整个 CPU 单测目录。
 
@@ -139,4 +139,4 @@ python -m tests.integration_tests.run_tests ./test_reports/local-integration
 | 训练报错或 DCP 运行时加载失败 | 从输出的完整启动命令和各 rank 日志定位运行时错误，按集成指南检查对应能力的限制 |
 | golden loss 或续训指标不一致 | 对照固定配置和软件版本检查差异，按精度指南完成分析后再判断基线是否需要更新 |
 
-CI 脚本中的预置路径、wheel 安装和排除项可作为环境对照。本文的本地流程使用上述直接入口；CI 专用配置见[单测脚本](../../.ci/unit_test.sh)、[共享环境脚本](../../.ci/common.sh)和[集成脚本](../../.ci/integration_test.sh)。
+对照 CI 环境时，查看[单测脚本](../../.ci/unit_test.sh)如何启动 pytest。NPU 冒烟和集成测试共用[环境准备脚本](../../.ci/setup_torchtitan.sh)，集成测试的用例排除项见[集成脚本](../../.ci/integration_test.sh)。

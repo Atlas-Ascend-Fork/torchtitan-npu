@@ -182,7 +182,7 @@ def apply() -> None:
         not hasattr(torch, "_namedtensor_internals")
         and "_namedtensor_internals" in npu_reductions._npu_reduce_tensor.__code__.co_names
     ):
-        npu_reductions._npu_reduce_tensor = _npu_reduce_tensor
+        npu_reductions._npu_reduce_tensor = _npu_reduce_tensor  # pyrefly: ignore [bad-assignment]
         # Re-register ForkingPickler too; rebinding the Python function is not enough.
         npu_reductions._add_reductions_methods()
 

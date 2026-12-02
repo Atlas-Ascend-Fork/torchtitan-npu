@@ -23,7 +23,11 @@ from torchtitan_npu.models.deepseek_v4_1.checkpoint import DeepSeekV41LoRACheckp
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41Trainer
 from torchtitan_npu.models.deepseek_v4_1.vision.data import build_image_token_layout
-from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _apply_lora, _make_trainer_config
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
+    _apply_lora,
+    _make_trainer_config,
+    _v41_optimizer_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +152,7 @@ def _lora_adamw_recipe(*, resume: bool):
     config.metrics.enable_tensorboard = True
     config.metrics.log_freq = 1
     config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
-    config.override.imports = ["tests.integration_tests.lora_config.lora_rope_workaround"]
+    config.override.imports = ["torchtitan_npu_recipes.tests.ci.deepseek_v4_1.lora_rope_workaround"]
     return config
 
 
@@ -209,10 +213,62 @@ class V41MultimodalLoRATrainer(V41LoRATrainer):
 
 
 def deepseek_v4_1_lora_multimodal_training():
-    config = _make_trainer_config("deepseek_v4_1_debugmodel")
+    config = _make_trainer_config(
+        "deepseek_v4_1_debugmodel",
+        parallelism=ParallelismConfig(data_parallel_shard_degree=2, expert_parallel_degree=2),
+        seq_len=128,
+        hf_assets_path="tests/assets/deepseek_v3",
+    )
     config.optim.optimizer = OptimizerConfig(optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-6)])
     config = _apply_lora(config)
     # C4 supplies text/labels; the trainer adds a deterministic image-protocol fixture.
-    config.dataloader = _make_trainer_config("deepseek_v4_1_debugmodel_text").dataloader
-    config.checkpointer = DeepSeekV41LoRACheckpointManager.Config(periodic_save_adapter_only=False)
+    config.dataloader = _make_trainer_config("deepseek_v4_1_debugmodel_text", seq_len=128).dataloader
+    config.checkpointer = DeepSeekV41LoRACheckpointManager.Config(
+        periodic_save_adapter_only=False,
+        keep_latest_k=0,
+        last_save_model_only=False,
+    )
+    config.training.steps = 2
+    config.training.num_tokens_per_train_step = 256
+    config.debug.seed = 42
+    config.debug.deterministic = True
+    config.metrics.enable_tensorboard = True
+    config.metrics.log_freq = 1
+    config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
+    config.override.imports = ["torchtitan_npu_recipes.tests.ci.deepseek_v4_1.lora_rope_workaround"]
     return derive(config, V41MultimodalLoRATrainer.Config)
+
+
+def _lora_resume_recipe(*, optimizer: str, adapter_only: bool = False, steps: int = 4, interval: int = 2):
+    config = _lora_adamw_recipe(resume=True)
+    if optimizer == "Muon":
+        config.optim.optimizer = _v41_optimizer_config(config.model, include_engram_table=False)
+    config.training.steps = steps
+    config.checkpointer.interval = interval
+    config.checkpointer.periodic_save_adapter_only = adapter_only
+    config.check_resume_state = adapter_only
+    return config
+
+
+def deepseek_v4_1_lora_muon_resume():
+    return _lora_resume_recipe(optimizer="Muon")
+
+
+def deepseek_v4_1_lora_muon_adapter_only_resume():
+    return _lora_resume_recipe(optimizer="Muon", adapter_only=True, steps=10, interval=5)
+
+
+def _quantized_lora_resume(*, optimizer: str):
+    config = _lora_resume_recipe(optimizer=optimizer)
+    config.extension.quantization.enable_quantized_training = True
+    config.extension.quantization.recipe = "all_block_fp8"
+    config.extension.quantization.enable_fsdp_prequantize = False
+    return config
+
+
+def deepseek_v4_1_lora_adamw_quantized_resume():
+    return _quantized_lora_resume(optimizer="AdamW")
+
+
+def deepseek_v4_1_lora_muon_quantized_resume():
+    return _quantized_lora_resume(optimizer="Muon")

@@ -86,9 +86,7 @@ def run_distributed(test: OverrideDefinitions, *, phase: str,
         parser.error("output_dir must be empty")
     if len(test.override_args) != 1:
         raise ValueError("multi-node CI case requires exactly one CLI phase")
-    command = ["bash", test.train_script, "--dump_folder", str(run_root),
-               *(test.train_args or ()), *test.override_args[0],
-               "--metrics.save_tb_folder=tb_phase_0"]
+    command = ["bash", test.train_script, "--output-dir", str(run_root), *test.override_args[0]]
     print("[MULTINODE_LAUNCH] " + " ".join(command), flush=True)
-    env = {**os.environ, **(test.env_vars or {}), **dispatcher_port_env()}
+    env = {**os.environ, **(test.env_vars or {}), **dispatcher_port_env(), "TT_NPU_INTEGRATION_PHASE": "0"}
     raise SystemExit(subprocess.call(command, env=env))

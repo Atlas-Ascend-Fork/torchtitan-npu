@@ -274,13 +274,9 @@ def build_engram_hf_test_list() -> list[OverrideDefinitions]:
             test_descr=descr.format(layout=layout),
             env_vars={"ENGRAM_HF_JOINT_SHARDING": joint, "ENGRAM_HF_BACKEND": backend},
             ngpu=4,
-            use_golden=True,
             check_loss=False,
-            python_config=True,
             timeout=1800,
             train_script="tests/integration_tests/run_engram_hf.sh",
-            train_args=(),
-            override_args=[()],
         )
         for layout, joint in (("ep4", "0"), ("ep2_efsdp2", "1"))
     ]

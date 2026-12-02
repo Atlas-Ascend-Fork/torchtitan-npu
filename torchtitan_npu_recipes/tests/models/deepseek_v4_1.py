@@ -305,7 +305,7 @@ def _make_trainer_config(
     num_max_tokens_per_rank: int | None = None,
     engram: EngramArgs | None = None,
     engram_enabled: bool = True,
-) -> TrainerEx.Config:
+) -> DeepSeekV41Trainer.Config:
     """Assemble the base V4.1 model and trainer configuration."""
     from torchtitan_npu.models.common.moe import dispatcher_capacity
 
@@ -418,9 +418,20 @@ def _apply_lora(config: TrainerEx.Config) -> TrainerEx.Config:
     return apply_transforms(config, [deepseek_v4_lora_transform()])
 
 
-def deepseek_v4_1_debugmodel_multimodal() -> TrainerEx.Config:
+def deepseek_v4_1_debugmodel_text(
+    *, parallelism: ParallelismConfig | None = None, seq_len: int | None = None
+) -> DeepSeekV41Trainer.Config:
+    return _make_trainer_config(
+        "deepseek_v4_1_debugmodel_text",
+        parallelism=parallelism,
+        seq_len=seq_len,
+        hf_assets_path="tests/assets/deepseek_v3",
+    )
+
+
+def deepseek_v4_1_debugmodel_multimodal(*, hf_assets_path: str | None = None) -> DeepSeekV41Trainer.Config:
     """Build the multimodal debug model for image-caption pretraining."""
-    return _make_trainer_config("deepseek_v4_1_debugmodel")
+    return _make_trainer_config("deepseek_v4_1_debugmodel", hf_assets_path=hf_assets_path)
 
 
 def deepseek_v4_1_debugmodel_multimodal_sft(

@@ -8,93 +8,23 @@ from dataclasses import replace
 
 from tests.integration_tests import OverrideDefinitions
 
-# DeepSeek-V4 NPU recipe from the example scripts.  Ascend attention and MHC
-# overrides are only used on the fused path.
-NPU_OVERRIDES = (
-    "--override.imports",
-    "torchtitan_npu.override.common.rms_norm.asc",
-    "torchtitan_npu.override.common.rope.asc_complex",
-    "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
-    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={"num_heads":16,"index_num_heads":8}',
-    "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
-    "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
-    "torchtitan_npu.override.common.token_dispatcher.asc",
-)
-
-# DeepSeek-V4 reference recipe. It runs the model-dir default (attn-gym's
-# reference attention and the reference MoE token dispatcher) so the checked-in
-# loss baselines stay independent of the NPU fused implementations.
-GOLDEN_OVERRIDES = (
-    "--override.imports",
-    "torchtitan_npu.override.common.rope.workaround",
-)
-
-# The V4 Grain recipe already points at tests/assets/c4_test/data.json.
-V4_TRAIN_ARGS = (
-    "--metrics.enable_tensorboard",
-    "--metrics.log_freq=1",
-    "--metrics.save_tb_folder=tb",
-    "--training.disable-cuda-graphs",
-)
-
-
-def _build_case(
-    *,
-    test_name: str,
-    test_descr: str,
-    ngpu: int,
-    extra_args: tuple[str, ...],
-    use_golden: bool = True,
-    check_loss: bool = True,
-    extra_override_imports: tuple[str, ...] = (),
-    env_vars: dict[str, str] | None = None,
-    disabled: bool = False,
-    use_cp_attention: bool = False,
-) -> OverrideDefinitions:
-    """Build one DeepSeek-V4 integration case.
-
-    ``use_golden`` selects the operator recipe and ``check_loss`` controls
-    whether deterministic loss comparison is enabled. The switches stay
-    independent so eager SMLA paths can be covered without deterministic loss
-    checking.
-    """
-    recipe = GOLDEN_OVERRIDES if use_golden else NPU_OVERRIDES
-    if use_cp_attention:
-        # The CP recipe selects the fused CP backend before Trainer config validation.
-        recipe = tuple(
-            arg for arg in recipe if not arg.startswith("torchtitan_npu.override.deepseek_v4.sparse_attn.asc=")
-        )
-    return OverrideDefinitions(
-        override_args=[recipe + extra_override_imports + extra_args],
-        train_args=V4_TRAIN_ARGS,
-        test_descr=test_descr,
-        test_name=test_name,
-        ngpu=ngpu,
-        use_golden=use_golden,
-        check_loss=check_loss,
-        env_vars=env_vars,
-        disabled=disabled,
-    )
+_OPTIONAL_RECIPES = "tests.integration_tests.v4_optional_recipes"
 
 
 def build_deepseek_v4_checkpoint_resume_test_list() -> list[OverrideDefinitions]:
     """Compare two resumed steps with uninterrupted FSDP2/EP2 training."""
     checkpoint_case = OverrideDefinitions(
-        python_config=True,
-        train_args=(),
         env_vars={"MODULE": "tests.integration_tests.optimizer_config", "CONFIG": "deepseek_v4_swap_checkpoint"},
         override_args=[(), ("--resume-step=2",)],
         test_descr="DeepSeek-V4 AdamW NovaSwap checkpoint FSDP2 EP2 exact resume",
         test_name="dsv4_checkpoint_resume_ep2_fsdp2",
         expected_steps=((1, 2, 3, 4), (3, 4)),
         ngpu=2,
-        use_golden=True,
         check_loss=False,
         check_resume=True,
     )
     lora_checkpoint_case = replace(
         checkpoint_case,
-        python_config=True,
         test_name="dsv4_lora_resume_ep2_fsdp2",
         test_descr="DeepSeek-V4 LoRA checkpoint resume EP2/FSDP2",
         env_vars={"MODULE": "tests.integration_tests.lora_config", "CONFIG": "deepseek_v4_lora_resume"},
@@ -112,41 +42,20 @@ def build_deepseek_v4_checkpoint_resume_test_list() -> list[OverrideDefinitions]
 def build_deepseek_v4_quantized_test_list() -> list[OverrideDefinitions]:
     return [
         OverrideDefinitions(
-            train_args=V4_TRAIN_ARGS,
             test_name="dsv4_mxfp4_communication_fsdp2",
             test_descr="MXFP4 QAT communication, two forward/backward/optimizer steps on A5",
-            env_vars={"MODULE": "torchtitan_npu_recipes.tests.models.deepseek_v4", "CONFIG": "deepseek_v4_debugmodel"},
-            override_args=[
-                (
-                    *GOLDEN_OVERRIDES,
-                    "--training.steps=2",
-                    "--training.num-tokens-per-microbatch-per-dp-rank=256",
-                    "--training.num-tokens-per-train-step=512",
-                    "--training.max-context-length=256",
-                    "--parallelism.data-parallel-shard-degree=2",
-                    "--parallelism.expert-parallel-degree=1",
-                    "--parallelism.fsdp-reshard-after-forward=always",
-                    "--hf-assets-path=tests/assets/deepseek_v3",
-                    "--extension.quantization.enable-quantized-training",
-                    "--extension.quantization.recipe=all_block_fp8",
-                    "--extension.quantization.enable-mxfp4-qat",
-                    "--extension.quantization.enable-fsdp-prequantize",
-                    "--extension.quantization.fsdp-prequantize-dtype=mxfp4",
-                )
-            ],
+            env_vars={"MODULE": _OPTIONAL_RECIPES, "CONFIG": "dsv4_mxfp4_communication_fsdp2"},
             ngpu=2,
-            use_golden=True,
             check_loss=False,
             expected_steps=((1, 2),),
         ),
-        replace(
-            build_deepseek_v4_checkpoint_resume_test_list()[1],
+        OverrideDefinitions(
+            ngpu=2,
             test_name="dsv4_lora_block_fp8_ep2_fsdp2",
             test_descr="DeepSeek-V4 block-FP8 base and floating LoRA training EP2/FSDP2",
             env_vars={"MODULE": "tests.integration_tests.lora_config", "CONFIG": "deepseek_v4_lora_quantized_training"},
-            override_args=[()],
             expected_steps=((1, 2),),
-            check_resume=False,
+            check_loss=False,
         ),
     ]
 
@@ -162,25 +71,12 @@ def _build_grain_sft_case() -> OverrideDefinitions:
         ngpu=1,
         timeout=600,
         env_vars={
-            "MODULE": "torchtitan_npu_recipes.tests.ci.deepseek_v4",
-            "CONFIG": "deepseek_v4_debugmodel_sft",
+            "MODULE": _OPTIONAL_RECIPES,
+            "CONFIG": "dsv4_grain_sft",
+            "DSV4_SFT_ASSETS": assets,
             "DSV4_SFT_DATASET": dataset,
         },
-        train_args=("--metrics.enable_tensorboard", "--metrics.log_freq=1", "--training.disable-cuda-graphs"),
-        override_args=[
-            (
-                *GOLDEN_OVERRIDES,
-                f"--hf-assets-path={assets}",
-                "--training.steps=2",
-                "--training.max-context-length=512",
-                "--training.num-tokens-per-microbatch-per-dp-rank=512",
-                "--training.num-tokens-per-train-step=512",
-                "--parallelism.data-parallel-shard-degree=1",
-                "--parallelism.expert-parallel-degree=1",
-            )
-        ],
         expected_steps=((1, 2),),
-        use_golden=True,
         # External assets/corpus have no fixed golden loss. This checks completion only.
         check_loss=False,
     )
@@ -190,49 +86,22 @@ def build_deepseek_v4_test_list() -> list[OverrideDefinitions]:
     return [
         _build_grain_sft_case(),
         OverrideDefinitions(
-            train_args=V4_TRAIN_ARGS,
             test_name="dsv4_anticipatory_recovery",
             test_descr="DeepSeek-V4 CLI loss spike, native checkpoint rollback and route replay",
             env_vars={
-                "MODULE": "tests.integration_tests.optimizer_config",
-                "CONFIG": "deepseek_v4_checkpoint",
+                "MODULE": "tests.integration_tests.ci_recipes",
+                "CONFIG": "dsv4_anticipatory_recovery",
                 "TRAIN_FILE": "tests.integration_tests.anticipatory_routing",
             },
-            override_args=[
-                (
-                    *GOLDEN_OVERRIDES,
-                    "--training.steps=10",
-                    "--training.num-tokens-per-microbatch-per-dp-rank=256",
-                    "--training.num-tokens-per-train-step=256",
-                    "--training.max-context-length=256",
-                    "--parallelism.data-parallel-shard-degree=1",
-                    "--parallelism.expert-parallel-degree=1",
-                    "--hf-assets-path=tests/assets/deepseek_v3",
-                    "--debug.seed=42",
-                    "--checkpointer.no-load-only",
-                    "--checkpointer.interval=2",
-                    "--checkpointer.keep-latest-k=0",
-                    "--checkpointer.no-last-save-model-only",
-                    "--anticipatory.enable",
-                    "--anticipatory.delay-steps=1",
-                    "--anticipatory.active-steps=2",
-                    "--anticipatory.max-rollbacks=1",
-                    "--anticipatory.detector.warmup-steps=4",
-                )
-            ],
             ngpu=1,
             timeout=600,
-            use_golden=True,
             check_loss=False,
         ),
         OverrideDefinitions(
-            python_config=True,
             test_name="dsv4_lora_ep2_fsdp2",
             test_descr="DeepSeek-V4 LoRA A/B training, frozen base and PEFT export EP2/FSDP2",
             env_vars={"MODULE": "tests.integration_tests.lora_config", "CONFIG": "deepseek_v4_lora_training"},
-            override_args=[()],
             ngpu=2,
-            use_golden=True,
             check_loss=False,
             check_resume=False,
             expected_steps=((1, 2),),
@@ -241,49 +110,26 @@ def build_deepseek_v4_test_list() -> list[OverrideDefinitions]:
             test_name="dsv4_golden_1rank",
             test_descr="DeepSeek-V4 golden 1rank",
             ngpu=1,
-            python_config=True,
-            env_vars={"MODULE": "tests.integration_tests.dsv4_eager_config", "CONFIG": "dsv4_golden_1rank"},
-            train_args=(),
-            override_args=[()],
-            use_golden=True,
-            check_loss=True,
+            env_vars={"MODULE": "tests.integration_tests.ci_recipes", "CONFIG": "dsv4_golden_1rank"},
         ),
         OverrideDefinitions(
             test_name="dsv4_golden_ep2_fsdp2",
             test_descr="DeepSeek-V4 golden ep2 fsdp2",
             ngpu=2,
-            python_config=True,
-            env_vars={"MODULE": "tests.integration_tests.dsv4_eager_config", "CONFIG": "dsv4_golden_ep2_fsdp2"},
-            train_args=(),
-            override_args=[()],
-            use_golden=True,
-            check_loss=True,
+            env_vars={"MODULE": "tests.integration_tests.ci_recipes", "CONFIG": "dsv4_golden_ep2_fsdp2"},
         ),
-        _build_case(
+        OverrideDefinitions(
             test_name="dsv4_smla_1rank_aot_eager",
             test_descr="DeepSeek-V4 SMLA 1rank aot_eager",
             ngpu=1,
-            env_vars={"MODULE": "tests.integration_tests.optimizer_config", "CONFIG": "deepseek_v4_aot_eager"},
-            extra_args=(
-                "--training.steps=1",
-                "--hf-assets-path=tests/assets/deepseek_v3",
-                "--training.num-tokens-per-train-step=4096",
-            ),
-            use_golden=False,
+            env_vars={"MODULE": "tests.integration_tests.ci_recipes", "CONFIG": "dsv4_smla_1rank_aot_eager"},
             check_loss=False,
         ),
-        _build_case(
+        OverrideDefinitions(
             test_name="dsv4_smla_ep2_fsdp2",
             test_descr="DeepSeek-V4 SMLA ep2 fsdp2",
             ngpu=2,
-            env_vars={"MODULE": "tests.integration_tests.optimizer_config", "CONFIG": "deepseek_v4_aot_eager"},
-            extra_args=(
-                "--training.steps=1",
-                "--parallelism.expert-parallel-degree=2",
-                "--hf-assets-path=tests/assets/deepseek_v3",
-                "--training.num-tokens-per-train-step=4096",
-            ),
-            use_golden=False,
+            env_vars={"MODULE": "tests.integration_tests.ci_recipes", "CONFIG": "dsv4_smla_ep2_fsdp2"},
             check_loss=False,
         ),
     ]

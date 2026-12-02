@@ -19,10 +19,16 @@ CI 流水线主要通过以下脚本一键拉起集成测试：
 .ci/integration_test.sh
 ```
 
-该脚本会自动准备 CANN 环境变量与运行解释器环境。
+该脚本准备 CANN 和 Python 环境。当前 CI 镜像的 Triton-Ascend 使用 C++17 编译 launcher，
+因此集成入口默认跳过依赖该 launcher 的 `qwen3_5_debugmodel_1rank` 和 `qwen3_5_packed_sft_cp2`。
+验证修复后的编译器时，可清空排除列表并指定单个用例：
+
+```bash
+.ci/integration_test.sh --exclude '' --test_name qwen3_5_packed_sft_cp2
+```
 
 #### Python 原生 Runner 入口
-在开发机上手动运行测试时，可直接调用 Python 模块：
+在已准备对应依赖和编译器的开发环境中，可以直接调用 Python 模块：
 
 ```bash
 python -m tests.integration_tests.run_tests \
@@ -30,6 +36,10 @@ python -m tests.integration_tests.run_tests \
   --test_suite models \
   --ngpu 4
 ```
+
+`models` suite 通过 [DeepSeek-V4 配方](ci_recipes.py)和 [DeepSeek-V4.1 配方](../../torchtitan_npu_recipes/tests/ci/deepseek_v4_1.py)
+运行已迁移的原生训练用例。Runner 使用 `--output-dir` 设置输出目录。当前 eager Trainer 不支持整模型编译，默认跳过两个 SMLA 编译用例。
+可通过 `--test_name dsv4_smla_1rank_aot_eager` 或 `--test_name dsv4_smla_ep2_fsdp2` 单独验证。
 
 > **参数说明**：
 > - `./test_reports/integration`：**必填**测试输出目录，运行前必须确保为空；
@@ -48,7 +58,7 @@ python -m tests.integration_tests.run_tests \
 * **`deepseek_v4_checkpoint`**：DeepSeek-V4 分布式断点续训两阶段比对；
 * **`deepseek_v4_quantized`**：DeepSeek-V4 Block-FP8 量化（需 Ascend 950 芯片）；
 * **`deepseek_v4_1`**：DeepSeek-V4.1 文本和图像 LoRA 训练与 PEFT 导出；同时纳入默认 `models` suite；
-* **`deepseek_v4_1_checkpoint`**：DeepSeek-V4.1 AdamW/Muon 断点续训验证，单独运行；
+* **`deepseek_v4_1_checkpoint`**：单独运行 DeepSeek-V4.1 AdamW 断点续训验证，Muon 用例暂缓；
 * **`deepseek_v4_1_quantized`**：DeepSeek-V4.1 Block-FP8 LoRA 专项验证，需支持的设备和运行时；
 * **`deepseek_v4_1_golden`**：DeepSeek-V4.1 golden 用例，30 步参考 Loss 逐值比对；同时纳入默认 `models` suite；
 * **`deepseek_v4_1_fused`**：DeepSeek-V4.1 多模态打包/融合与 Muon 冒烟，需 vision fixture，单独运行；
@@ -91,14 +101,15 @@ python -m tests.integration_tests.run_tests ./test_reports/v41-reference-mm \
 
 ### 1.3 核心校验机制与调度原则
 
-#### 1. 精度对齐判定原则：`use_golden` 与 `check_loss`
-集成测试严格区分**算子实现选择**与**数值精确对齐**两个独立维度：
-* **`use_golden`**：决定模型使用参考实现（DeepSeek-V4 为模型默认内核，即 attn-gym `gather_attn`；V4.1 为同一入口的 reference override 组合），还是使用 SMLA / NPU 专用算子优化 override；
-* **`check_loss`**：决定是否严格读取参考基准 Loss 执行逐值比对。Python recipe 用例还需在工厂中显式设置 `config.debug.deterministic=True` 和固定随机种子。
+#### 1. 精度对齐判定原则
+
+Python 配方通过模型默认实现和 `config.override.imports` 选择算子路径。Runner 默认启用 `check_loss`，需要精确比对的配方应设置 `config.debug.deterministic=True` 和固定随机种子。
 
 **判定规则**：
-1. 设置 `check_loss=True` 的用例（如 Golden 用例与 DSA 对齐用例），会自动比对 TensorBoard 中的标量 `loss_metrics/global_avg_loss`，**要求执行步骤集合和每一个浮点数值均严格相等（不允许浮点容差）**；
+1. 启用 `check_loss` 的用例（如 Golden 用例与 DSA 对齐用例），会自动比对 TensorBoard 中的标量 `loss_metrics/global_avg_loss`，**要求执行步骤集合和每一个浮点数值均严格相等（不允许浮点容差）**；
 2. 设置 `check_loss=False` 的用例主要用于验证算子图在特定编译模式（如 `aot_eager`）或并行拓扑下的稳定性与执行路径，只要正常完成指定步数且主进程退出码为 0 即判定通过。
+
+三个 DeepSeek-V4/V4.1 golden 用例使用 30 步原生 eager Loss 基线，固定随机种子为 42。
 
 #### 2. 核心特色用例设计机制
 * **DCP 动态断点续训比对 (`dsv4_checkpoint_resume_ep2_fsdp2`)**：
@@ -164,7 +175,7 @@ python -m tests.integration_tests.run_tests ./test_reports/v41-reference-mm \
 
 ### 1.4 DeepSeek-V4.1 LoRA checkpoint 验证
 
-`deepseek_v4_1_checkpoint` 单独运行 AdamW adapter-only、Muon 完整 DCP 和 Muon adapter-only 恢复用例。
+当前 `deepseek_v4_1_checkpoint` 可运行 AdamW adapter-only 恢复用例。Muon 完整 DCP 和 adapter-only 用例等待 LoRA 迁移完成。
 AdamW 使用固定基座与 adapter-only DCP；Muon adapter-only 保持公共 LoRA 配方的默认保存模式。
 完整模型配置见 [A3/A5 示例入口](../../torchtitan_npu_recipes/README.md)。
 
@@ -179,7 +190,9 @@ python -m tests.integration_tests.run_tests ./v41-adamw-resume \
   --test_name dsv41_lora_adamw_resume_ep2_fsdp2 --ngpu 2 --no-parallel
 ```
 
-#### Muon adapter-only resume
+#### Muon adapter-only resume（暂缓）
+
+迁移期间，runner 会跳过此用例，显式指定 `--test_name` 也会跳过。以下是恢复执行后的验证目标。
 
 `dsv41_lora_muon_adapter_only_resume_ep2_fsdp2` 保持公共 LoRA 配方的
 `periodic_save_adapter_only=True`，使用固定基座、Muon、EP2/FSDP2 和确定性模式。
@@ -189,12 +202,6 @@ TensorBoard 中 steps 6–10 的原始 loss 和 grad_norm 必须逐值精确相�
 每个 rank 在恢复后、首次更新前检查 step 5 的全部 adapter 参数与 optimizer state，
 并在 steps 6–10 每次更新后与连续训练快照做零容差比较，包括 Muon momentum。
 恢复阶段只读基准快照，不覆盖连续训练的参数或状态证据；不更新 golden 文件。
-
-```bash
-python -m tests.integration_tests.run_tests /tmp/v41_muon_adapter_resume \
-  --test_suite deepseek_v4_1_checkpoint \
-  --test_name dsv41_lora_muon_adapter_only_resume_ep2_fsdp2 --ngpu 2
-```
 
 ---
 
@@ -257,10 +264,9 @@ Nightly 用例统一存放于：
 | **`test_name`** | `str` | 用例唯一标识（不可重复，用于 GitHub Matrix 调度命名与结果报告） |
 | **`nnodes`** | `int` | 所需节点数（单机写 `1`，双机写 `2`） |
 | **`ngpu`** | `int` | 单节点卡数（通常为 `8`） |
-| **`override_args`** | `Sequence[Sequence[str]]` | 各阶段启动参数。Python recipe 用例只传 ConfigLoader 支持的选项 |
+| **`override_args`** | `Sequence[Sequence[str]]` | 每阶段的原生启动参数，例如 `--resume-step=2`。默认执行一个无额外参数的阶段 |
 | **`env_vars`** | `Mapping[str, str]` | 运行资源及 recipe 读取的环境变量，如 `MODULE`、`CONFIG` 和资源路径 |
 | **`expected_steps`** | `Sequence[Sequence[int]]` | 各阶段预期的训练步骤序列 |
-| **`python_config`** | `bool` | 标记 Python recipe 用例，单机 runner 使用 `--output-dir` 等原生启动参数 |
 
 #### 步骤三：代码编写模板
 
@@ -293,9 +299,7 @@ def build_test_list():
             test_descr="V4 Flash eager five-step recipe",
             nnodes=1,
             ngpu=8,
-            python_config=True,
             check_loss=False,
-            override_args=[()],
             train_script="scripts/run_train.sh",
             env_vars={"MODULE": "my_recipes", "CONFIG": "nightly_five_steps"},
             expected_steps=(tuple(range(1, 6)),),
@@ -304,8 +308,8 @@ def build_test_list():
 ```
 
 执行前准备 CANN 和 HF 资源路径。将工厂与用例放入实际可导入的模块后，
-可使用单机 `run_tests` 验证。多机 Nightly runner 仍需独立迁移其旧字段参数，
-仅修改用例定义或通过 `inspect` 不代表多机启动已经适配。
+可使用单机 `run_tests` 验证。单机与多机 Nightly runner 均通过 `--output-dir` 启动 Python 配方。
+`inspect` 只检查用例元数据，实际训练需在对应 NPU 拓扑上验证。
 
 #### 步骤四：本地静态语法与元数据解析自测（无需 NPU）
 在提交代码前，在普通的 CPU 开发机环境下执行 `inspect` 子命令，验证用例语法与参数是否合法：

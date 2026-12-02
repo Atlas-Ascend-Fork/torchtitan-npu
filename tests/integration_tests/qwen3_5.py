@@ -10,74 +10,40 @@ from tempfile import TemporaryDirectory
 
 from tests.integration_tests import OverrideDefinitions
 
-# The Qwen3.5 launcher supplies the tokenizer and cc12m-test defaults.  Keep
-# only the common metrics switches here so the suite exercises that launcher
-# exactly as users do.
-QWEN3_5_TRAIN_ARGS = (
-    "--metrics.enable_tensorboard",
-    "--metrics.log_freq=1",
-    "--metrics.save_tb_folder=tb",
-    "--training.disable-cuda-graphs",
-)
-
-
-def _build_case(
-    *,
-    test_name: str,
-    test_descr: str,
-    ngpu: int,
-    extra_args: tuple[str, ...],
-    disabled: bool = False,
-) -> OverrideDefinitions:
-    return OverrideDefinitions(
-        override_args=[extra_args],
-        test_descr=test_descr,
-        test_name=test_name,
-        ngpu=ngpu,
-        disabled=disabled,
-        env_vars={
-            "MODULE": "torchtitan_npu_recipes.tests.models.qwen3_5",
-            "CONFIG": "qwen35_debugmodel",
-        },
-        use_golden=False,
-        check_loss=False,
-        train_script="scripts/run_train.sh",
-        train_args=QWEN3_5_TRAIN_ARGS,
-    )
-
 
 def build_qwen3_5_test_list() -> list[OverrideDefinitions]:
-    """Return the runnable Qwen3.5 NPU smoke case.
-
-    The multimodal stack (torchvision and the torchtitan tokenizer and
-    cc12m-test assets) is installed by .ci/smoke_test.sh in the smoke
-    runner environment.
-    """
-    common = (
-        "--training.steps=1",
-        "--training.num-tokens-per-microbatch-per-dp-rank=512",
-        "--training.num-tokens-per-train-step=512",
-        "--training.max-context-length=512",
-    )
+    """Return the Qwen3.5 NPU integration cases."""
     return [
-        _build_case(
+        OverrideDefinitions(
             test_name="qwen3_5_debugmodel_1rank",
             test_descr="Qwen3.5 debug model 1rank",
             ngpu=1,
-            extra_args=common,
+            env_vars={"MODULE": "tests.integration_tests.qwen3_5", "CONFIG": "debugmodel_1rank"},
+            check_loss=False,
+            expected_steps=((1,),),
         ),
         OverrideDefinitions(
-            override_args=[()],
             test_descr="Qwen packed text SFT on CP2 and FSDP2",
             test_name="qwen3_5_packed_sft_cp2",
             ngpu=4,
             env_vars={"MODULE": "tests.integration_tests.qwen3_5", "CONFIG": "packed_sft_debug"},
-            use_golden=False,
             check_loss=False,
-            python_config=True,
             expected_steps=((1,),),
         ),
     ]
+
+
+def debugmodel_1rank():
+    from torchtitan_npu_recipes.tests.models.qwen3_5 import qwen3_5_debugmodel_1p_cpt_512
+
+    config = qwen3_5_debugmodel_1p_cpt_512()
+    # This eager smoke runs on CANN 9.2, whose Autofuse lacks the binary build hook.
+    config.model.local_compile_regions = []
+    config.training.steps = 1
+    config.metrics.enable_tensorboard = True
+    config.metrics.log_freq = 1
+    config.metrics.save_tb_folder = "tb_phase_0"
+    return config
 
 
 def packed_sft_debug():

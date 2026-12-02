@@ -9,7 +9,6 @@ from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.optim import AdamW
 from torchtitan.config.parallelism import ParallelismConfig
 
-from torchtitan_npu.config import CompileConfig, ModelCompileConfig
 from torchtitan_npu.extensions.torchtitan.components.optimizer.muon import DistMuon
 from torchtitan_npu_recipes.models.deepseek_v4 import (
     _dsv4_muon_profile,
@@ -66,10 +65,4 @@ def deepseek_v4_muon_swap_checkpoint():
         ),
         AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-8, fused=True, foreach=False),
     ]
-    return config
-
-
-def deepseek_v4_aot_eager():
-    config = deepseek_v4_debugmodel()
-    config.compile = CompileConfig(components=[], model=ModelCompileConfig(backend="aot_eager"))
     return config

@@ -27,7 +27,7 @@ if not hasattr(_pipelining, "PipelineStageInfo"):
         def __init__(self, *args, **kwargs):
             raise RuntimeError("PipelineStageInfo requires torch >= 2.15")
 
-    _pipelining.PipelineStageInfo = _PipelineStageInfo  # pyrefly: ignore [missing-attribute]
+    _pipelining.PipelineStageInfo = _PipelineStageInfo  # pyrefly: ignore [missing-attribute, bad-assignment]
 
 
 # Upstream #5744: 0.4.0's ``torchtitan.config`` re-exports ``ParallelismConfig``,

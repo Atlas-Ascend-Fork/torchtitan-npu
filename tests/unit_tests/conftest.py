@@ -54,9 +54,21 @@ collect_ignore = [
     "models/qwen3_5/test_qwen3_5_npu_adapter.py",
     # EMA is rejected by the eager NPU trainer.
     "extensions/torchtitan/components/optimizer/test_ema.py",
-    # Anticipatory routing still targets the pre-0.4 dynamo/config interfaces.
-    "extensions/experiment/anticipatory_routing",
 ]
+
+
+_DEFERRED_ROUTING_TESTS = {
+    "test_forward_only_preserves_batch_and_forwards_model_metadata",
+    "test_rollback_restores_training_state_and_restarts_iterator",
+    "test_spike_recovery_warmup_active_drain_and_normal",
+    "test_replay_failure_cleans_state_and_blocks_checkpoint",
+    "test_recording_failure_resets_routing_before_next_forward",
+    "test_compiled_routes_share_graphs_across_layers_modes_and_microbatches",
+    "test_capture_compile_failure_preserves_upstream_entry_and_state",
+    "test_compiled_capture_preserves_hooks_and_rng",
+    "test_compiled_spike_recovery_runs_capture_and_replay_without_recompiling",
+    "test_compiled_capture_keeps_disabled_hooks_outside_graph",
+}
 
 
 # Mixed modules retain their text cases; entries may name a whole vision class.
@@ -104,6 +116,11 @@ def pytest_collection_modifyitems(items):
         if not item.path.is_relative_to(_REPO / "tests/unit_tests"):
             continue
         relative_path = item.path.relative_to(_REPO / "tests/unit_tests").as_posix()
+        if (
+            relative_path == "extensions/experiment/anticipatory_routing/test_anticipatory_routing.py"
+            and getattr(item, "originalname", item.name) in _DEFERRED_ROUTING_TESTS
+        ):
+            item.add_marker(pytest.mark.skip(reason="Anticipatory routing CPU fixture migration is deferred to #238"))
         vision_names = _DEFERRED_VISION_TESTS.get(relative_path, ())
         is_vision = any(getattr(node, "originalname", node.name) in vision_names for node in item.listchain())
         if relative_path.startswith("models/deepseek_v4_1/"):

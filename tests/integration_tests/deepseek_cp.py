@@ -12,11 +12,8 @@ def build_deepseek_cp_test_list() -> list[OverrideDefinitions]:
             test_name=f"{model}_cp2_{layout}",
             test_descr=f"Fused {model} CP2 with {layout} document layout",
             ngpu=2,
-            python_config=True,
-            override_args=[()],
             env_vars={"MODULE": __name__, "CONFIG": f"{model}_cp2_{layout}"},
             expected_steps=((1, 2),),
-            use_golden=False,
             check_loss=False,
         )
         for model in ("dsv4", "dsv41")

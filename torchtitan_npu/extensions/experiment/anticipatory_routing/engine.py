@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Bridge jojo's schedule to the monolithic 0.3.0 Trainer."""
+"""Bridge anticipatory scheduling to the native TorchTitan trainer."""
 
 import copy
 import logging
@@ -125,7 +125,18 @@ class AnticipatoryTrainingEngine:
             np.random.set_state(numpy_rng)
             self._reset_fsdp()
 
-    def initialize_routing(self, cache, batch):
+    def routing_token_counts_for_step(self, microbatches: list[TrainingMicrobatch]) -> torch.Tensor:
+        """Use the same step-wide routing counts as Trainer.train_step."""
+        counts = torch.zeros_like(microbatches[0].routing_token_counts)
+        for microbatch in microbatches:
+            counts.add_(microbatch.routing_token_counts)
+        counts = counts.to(self.device)
+        parallelism_context = self.runtime.parallelism_context
+        if parallelism_context.dp_enabled:
+            counts = dist_utils.dist_sum_tensor(counts, parallelism_context.get_mesh("dp"))
+        return counts
+
+    def initialize_routing(self, cache, batch: TrainingMicrobatch, *, global_routing_token_counts: torch.Tensor):
         """Allocate runtime tensors without changing the real training path.
 
         Reuse the first already-fetched microbatch and the existing isolation.
@@ -137,14 +148,14 @@ class AnticipatoryTrainingEngine:
             try:
                 cache.begin_initialization()
                 with torch.compiler.set_stance("force_eager"):
-                    self.forward_only_microbatch(batch)
+                    self.forward_only_microbatch(batch, global_routing_token_counts=global_routing_token_counts)
             finally:
                 cache.reset()
             if cache.needs_materialization:
                 raise RuntimeError("The initialization forward did not visit every dynamic router")
 
     @torch.no_grad()
-    def forward_only_microbatch(self, batch: TrainingMicrobatch):
+    def forward_only_microbatch(self, batch: TrainingMicrobatch, *, global_routing_token_counts: torch.Tensor):
         # ``TrainingMicrobatch`` owns the new input/loss protocol.  Build a
         # device-local input dict and run the same preprocessing seam as
         # ``TrainingEngine._preprocess_microbatch_groups``; the forward is
@@ -154,12 +165,13 @@ class AnticipatoryTrainingEngine:
             input_dict = batch.to_input_dict(self.device, non_blocking=True)
             input_dict.pop("num_valid_tokens", None)
             with self.runtime.parallelism_context.activate_spmd():
-                inputs, _, kwargs = model.preprocess_inputs(
+                inputs, _, kwargs, _ = model.preprocess_inputs(
                     input_dict,
                     parallelism_context=self.runtime.parallelism_context,
                     parallelism=self.runtime.config.parallelism,
                     max_num_documents=self.runtime.max_num_documents,
                     max_context_length=self.runtime.config.training.max_context_length,
+                    global_routing_token_counts=global_routing_token_counts,
                     **self.runtime.preprocess_inputs_kwargs,
                 )
                 model(inputs, **kwargs)

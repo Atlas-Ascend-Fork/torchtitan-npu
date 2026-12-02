@@ -3,8 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# Shared torchtitan revision resolution and checkout for CI scripts.
-# Usage: source .ci/setup_torchtitan.sh; _setup_torchtitan <target_dir>
+# Shared TorchTitan checkout and Ascend test environment setup for CI entrypoints.
 
 TORCHTITAN_REPOSITORY="${TORCHTITAN_REPOSITORY:-https://gitcode.com/GitHub_Trending/to/torchtitan.git}"
 
@@ -46,16 +45,8 @@ _setup_torchtitan() {
     export GIT_CONFIG_COUNT="$((git_config_index + 1))"
 
     echo "Preparing torchtitan at ${revision}..."
-    if [[ ! -e "$target_dir" ]]; then
-        mkdir -p "$(dirname "$target_dir")"
+    if [[ ! -e "$target_dir/.git" ]]; then
         git clone --filter=blob:none --no-checkout "$repository" "$target_dir" || return
-    elif ! git -C "$target_dir" rev-parse --git-dir >/dev/null 2>&1 \
-        || [[ "$(git -C "$target_dir" rev-parse --show-toplevel)" != "$(cd "$target_dir" && pwd -P)" ]]; then
-        echo "TorchTitan target exists and is not a Git checkout: ${target_dir}" >&2
-        return 1
-    elif [[ -n "$(git -C "$target_dir" status --porcelain)" ]]; then
-        echo "Refusing to change a dirty TorchTitan checkout: ${target_dir}" >&2
-        return 1
     fi
 
     # Mirrors may reject fetch-by-SHA while retaining the object in branch history.
@@ -68,4 +59,24 @@ _setup_torchtitan() {
     fi
     git -C "$target_dir" checkout --detach --quiet "$revision" || return
     git -C "$target_dir" rev-parse HEAD
+}
+
+_setup_npu_test_env() {
+    cd "$(dirname "${BASH_SOURCE[0]}")/.."
+    source "${ASCEND_SET_ENV_PATH:-/usr/local/Ascend/cann/set_env.sh}"
+    export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONNOUSERSITE=1
+    export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
+    export CXXFLAGS="${CXXFLAGS:-} -std=c++20"
+    # Parallel model cases share the runner's process limit.
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+
+    OUTPUT_DIR="${OUTPUT_DIR:-${PWD}/test_reports/smoke}"
+    export PYTHON_BIN="${PYTHON_BIN:-python3.12}"
+    export MODULE="${MODULE:-torchtitan_npu_recipes.tests.models.deepseek_v4}"
+    export CONFIG="${CONFIG:-deepseek_v4_debugmodel}"
+    export NGPU="${NGPU:-4}" LOG_RANK="${LOG_RANK:-0}"
+    # Qwen resolves its fixtures from the image's TORCHTITAN_DIR.
+    export -n TORCHTITAN_REPO
 }
