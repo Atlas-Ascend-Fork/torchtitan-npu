@@ -257,6 +257,7 @@ class TrainerEx(Trainer):
             super().__init__(config)
         self._window_attention_flops = 0
         self._window_flops_tokens = 0
+        self._flops_window_started_at: float | None = None
         self._parameter_flops_per_token: int | None = None
         self._sdc = config.sdc.build(
             trainer_config=config,
@@ -331,12 +332,14 @@ class TrainerEx(Trainer):
         if estimate_attention is None:
             return self._run_upstream_train_step(data_iterator)
 
+        window_started_at = self._flops_window_started_at
         attention_flops = self._window_attention_flops
         flops_tokens = self._window_flops_tokens
         flops_per_token = self.metrics_processor.num_flops_per_token
         try:
             return self._run_upstream_train_step(data_iterator)
         except Exception:
+            self._flops_window_started_at = window_started_at
             self._window_attention_flops = attention_flops
             self._window_flops_tokens = flops_tokens
             self.metrics_processor.num_flops_per_token = flops_per_token
@@ -357,6 +360,10 @@ class TrainerEx(Trainer):
         batches: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
         estimate_attention: Callable[[list[int]], int],
     ) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
+        # Validation also starts a new throughput window between training logs.
+        if self._flops_window_started_at != self.metrics_processor.time_last_log:
+            self._window_attention_flops = self._window_flops_tokens = 0
+            self._flops_window_started_at = self.metrics_processor.time_last_log
         num_batches = self.gradient_accumulation_steps * self.num_pipeline_parallel_microbatches
         should_log = self.metrics_processor.should_log(self.step)
         for batch_index, (inputs, labels) in enumerate(batches, start=1):

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -60,6 +61,18 @@ if TYPE_CHECKING:
 
     from .attention import Attention
     from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
+
+
+def _causal_pairs(document_lengths: list[int], ratio: int, *, limit: int | None = None) -> int:
+    """Sum capped, causally complete KV blocks over the queries of each document."""
+    pairs = 0
+    for length in document_lengths:
+        blocks = length // ratio
+        if limit is not None:
+            blocks = min(blocks, limit)
+        # Block j first becomes visible at query position ratio * j (one-based).
+        pairs += blocks * (length + 1) - ratio * blocks * (blocks + 1) // 2
+    return pairs
 
 
 @dataclass(kw_only=True, slots=True)
@@ -408,6 +421,52 @@ class DeepSeekV41Model(Decoder):
                     "torchtitan_npu/override/README.md#deepseek-v41."
                 )
 
+        def attention_flops_for_documents(self, document_lengths: list[int]) -> int:
+            """Count logical attention and Indexer FLOPs for a packed token sequence."""
+
+            @cache
+            def count_pairs(ratio: int, limit: int | None) -> int:
+                return _causal_pairs(document_lengths, ratio, limit=limit)
+
+            flops = 0
+            sparse_flops_per_pair = 0
+            scores_need_grad = False
+            # Attribute each Reuse layer's sparse attention and score-gradient
+            # demand to the preceding Full or Reindex layer that selected its KV.
+            for layer in reversed(self.layers):
+                attention = layer.attention
+                inner = attention.inner_attention
+                attention_flops_per_pair = 12 * attention.n_heads * attention.head_dim
+                flops += attention_flops_per_pair * count_pairs(1, inner.window_size)
+                ratio = attention.compress_ratio
+                if ratio == 0:
+                    continue
+
+                sparse_flops_per_pair += attention_flops_per_pair
+                scores_need_grad |= inner.aux_loss is not None
+                indexer = attention.indexer
+                if indexer.mode is IndexerMode.REUSE:
+                    continue
+
+                # Count the configured logical candidate pool, including for
+                # backends that score a wider prefix before applying the mask.
+                inner_indexer = indexer.inner_indexer
+                candidate_limit = None
+                topk = indexer.index_topk
+                if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
+                    candidate_limit = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
+                    topk = min(topk, candidate_limit)
+
+                topk_pairs = count_pairs(ratio, topk)
+                flops += sparse_flops_per_pair * topk_pairs
+                index_dim = indexer.num_index_heads * indexer.index_head_dim
+                flops += 2 * index_dim * count_pairs(ratio, candidate_limit)
+                if scores_need_grad:
+                    flops += 4 * index_dim * topk_pairs
+                sparse_flops_per_pair = 0
+                scores_need_grad = False
+            return flops
+
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             """Estimate V4.1 model FLOPs per token using TorchTitan's MFU convention.
 
@@ -415,8 +474,6 @@ class DeepSeekV41Model(Decoder):
             dense ``6P`` term. Hierarchical Reindex is charged for logical candidate
             work rather than eager-reference overcompute.
             """
-            from typing import cast
-
             from torchtitan.models.utils import get_moe_model_nparams_and_flops
 
             deepseek_v4_1_model = cast("DeepSeekV41Model", model)
@@ -438,40 +495,7 @@ class DeepSeekV41Model(Decoder):
             num_flops_per_token -= 6 * engram_table_nparams
 
             num_flops_per_token -= 6 * len(self.layers) * first_attention.n_heads * head_dims * seq_len
-            for layer in self.layers:
-                attention = layer.attention
-                num_flops_per_token += (
-                    6
-                    * attention.n_heads
-                    * (2 * attention.head_dim)
-                    * min(seq_len, attention.inner_attention.window_size)
-                )
-
-                if attention.compress_ratio > 0:
-                    compressed_seq_len = seq_len // attention.compress_ratio
-                    num_flops_per_token += (
-                        6
-                        * attention.n_heads
-                        * (2 * attention.head_dim)
-                        * min(attention.indexer.index_topk, compressed_seq_len)
-                    )
-
-                    indexer = attention.indexer
-                    if indexer.mode is not IndexerMode.REUSE:
-                        indexer_seq_len = compressed_seq_len
-                        # The pool's geometry lives on the selector -- the one node that
-                        # builds or searches it -- so the estimate is read off the same
-                        # config the layers read it from and cannot drift from it.  The
-                        # positivity test is the kernels' own, matching the module's
-                        # ``InnerIndexer.has_candidate_pool``.
-                        selector = indexer.inner_indexer
-                        if indexer.mode is IndexerMode.REINDEX and selector.candidate_topk_blocks > 0:
-                            # MFU counts the model's bounded candidate search, not
-                            # wider eager-reference scoring that is masked afterwards.
-                            candidate_seq_len = selector.candidate_topk_blocks * selector.candidate_block_size
-                            indexer_seq_len = min(indexer_seq_len, candidate_seq_len)
-
-                        num_flops_per_token += 6 * indexer.num_index_heads * indexer.index_head_dim * indexer_seq_len
+            num_flops_per_token += self.attention_flops_for_documents([seq_len]) // seq_len
             return nparams, num_flops_per_token
 
     def __init__(self, config: Config):

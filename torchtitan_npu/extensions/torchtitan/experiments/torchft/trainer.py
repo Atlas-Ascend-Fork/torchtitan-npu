@@ -93,7 +93,6 @@ class FaultTolerantTrainerEx(TrainerEx, FaultTolerantTrainer):
         manager = ft_manager.manager
         if not isinstance(manager, ManagerEx):
             raise TypeError("FaultTolerantTrainerEx requires ManagerEx")
-        self._flops_window_started_at: float | None = None
         self.recovery = StepRecovery(
             ft_manager.process_group.recovery,
             manager=manager,
