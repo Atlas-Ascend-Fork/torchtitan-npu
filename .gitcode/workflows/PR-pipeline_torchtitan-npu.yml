@@ -83,7 +83,7 @@ stages:
         with:
           ut_type: 'torchtitan-npu'
           ut_package: 'ut_cov_torchtitan-npu.tar.gz'
-          image_version: ${{ jobs.JOB_image.outputs.UT_Test }}
+          image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:x86_64-ubuntu22.04-cann9.3.0-beta.1-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src-quay
       PreSmoke_A3_part1:
         name: PreSmoke_A3_part1
         steps:
@@ -121,12 +121,12 @@ stages:
               export AK=${{secrets.AK}}
               export SK=${{secrets.SK}}
               bash ${{ steps.process_checkout.outputs.path }}/torchtitan-npu_smoke.sh
-        if: env.TARGET_BRANCH == 'master'
+        if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'dev_0.4.0'
         runs-on: ['self-hosted','npu=4','smoke=301']
         container:
           # Temporary: run the rebuilt CI image directly instead of the tag
           # revise-img returns, so this pipeline exercises the image itself.
-          image: swr.cn-north-4.myhuaweicloud.com/ci_cann/ubuntu24.04_arm:cann_920_0929
+          image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:arm64-ubuntu22.04-cann9.3.0.20261201-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src
       PreSmoke_A3_part2:
         name: PreSmoke_A3_part2
         steps:
@@ -164,12 +164,12 @@ stages:
               export AK=${{secrets.AK}}
               export SK=${{secrets.SK}}
               bash ${{ steps.process_checkout.outputs.path }}/.ci/integration_test.sh
-        if: env.TARGET_BRANCH == 'master'
+        if: env.TARGET_BRANCH == 'master' || env.TARGET_BRANCH == 'dev_0.4.0'
         runs-on: ['self-hosted','npu=4','smoke=301']
         container:
           # Temporary: run the rebuilt CI image directly instead of the tag
           # revise-img returns, so this pipeline exercises the image itself.
-          image: swr.cn-north-4.myhuaweicloud.com/ci_cann/ubuntu24.04_arm:cann_920_0929
+          image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:arm64-ubuntu22.04-cann9.3.0.20261201-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src
     pre:
     - type: auto
     fail-fast: true
