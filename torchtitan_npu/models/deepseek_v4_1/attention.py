@@ -212,7 +212,7 @@ class CompressedSparseInnerAttention2(Module):
             cmp_k.squeeze(0),
             topk_indices.squeeze(0),
             topk_scores.squeeze(0),
-            gathered.lse.squeeze(0).transpose(0, 1),
+            gathered.lse.squeeze(0).transpose(0, 1),  # pyrefly: ignore [missing-attribute]
             cu_seqlens,
             cu_seqlens_k,
             softmax_scale=self.softmax_scale,

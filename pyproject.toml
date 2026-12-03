@@ -36,7 +36,14 @@ markers = [
 ]
 
 [tool.pyrefly]
-project-excludes = ["**/tests/**", "CI", "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/triton", "scripts"]
+project-excludes = [
+    "**/tests/**", "CI", "scripts",
+    # torch.compile debug dumps written by the rope-compile unit tests.
+    "torch_compile_debug",
+    # Kernel DSL tensor annotations are not Python type annotations.
+    "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/pypto_pro",
+    "torchtitan_npu/ops/triton", "torchtitan_npu/ops/tilelang",
+]
 ignore-missing-imports = [
     "attn_gym",
     "attn_gym.*",

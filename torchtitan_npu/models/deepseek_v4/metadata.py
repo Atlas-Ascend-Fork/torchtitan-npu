@@ -36,10 +36,11 @@ def _xchg_metadata(token_locations, requested_tokens, *, rank):
     outgoing = [tokens[owners[tokens] == rank] for tokens in requested_tokens]
     wanted = requested_tokens[rank]
     incoming = [wanted[owners[wanted] == peer] for peer in range(len(requested_tokens))]
+    # Tensor counts keep the split values symbolic inside the compiled exchange.
     return (
         token_locations[torch.cat(outgoing)] % local_length,
-        [tokens.numel() for tokens in outgoing],
-        [tokens.numel() for tokens in incoming],
+        torch.tensor([tokens.numel() for tokens in outgoing], dtype=torch.int64, device="cpu"),
+        torch.tensor([tokens.numel() for tokens in incoming], dtype=torch.int64, device="cpu"),
         torch.cat(incoming),
     )
 
@@ -48,9 +49,9 @@ def _xchg_metadata(token_locations, requested_tokens, *, rank):
 class FlattenMetadata:
     """Restore the compressor's contiguous global token interval."""
 
+    send_counts: torch.Tensor
+    recv_counts: torch.Tensor
     send_index: torch.Tensor | None
-    send_split: list[int]
-    recv_split: list[int]
     recv_index: torch.Tensor
 
     @classmethod
@@ -58,13 +59,13 @@ class FlattenMetadata:
         token_locations = torch.argsort(permutation.flatten())
         local_length = permutation.numel() // cp_size
         requested = list(torch.arange(permutation.numel(), device=permutation.device).split(local_length))
-        send_index, send_split, recv_split, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
+        send_index, send_counts, recv_counts, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
         if torch.equal(send_index, torch.arange(local_length, device=permutation.device)):
             send_index = None
         return cls(
             send_index=send_index,
-            send_split=send_split,
-            recv_split=recv_split,
+            send_counts=send_counts,
+            recv_counts=recv_counts,
             recv_index=torch.argsort(received_tokens),
         )
 
@@ -73,9 +74,9 @@ class FlattenMetadata:
 class WindowMetadata:
     """Fetch missing window tokens; head/tail index [local keys, received keys]."""
 
+    send_counts: torch.Tensor
+    recv_counts: torch.Tensor
     send_index: torch.Tensor
-    send_split: list[int]
-    recv_split: list[int]
     head_index: torch.Tensor
     tail_index: torch.Tensor | None
 
@@ -96,16 +97,20 @@ class WindowMetadata:
             if tail_prefix is not None:
                 tokens = torch.cat((tokens, tail_prefix.token_ids(peer)))
             tokens = tokens.unique(sorted=True)
-            requested.append(tokens[token_locations[tokens] // local_length != peer])
-        send_index, send_split, recv_split, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
+            remote = tokens[token_locations[tokens] // local_length != peer]
+            # Route one actual local key through the collective as well. Even a rank
+            # with no remote halo must participate when checkpointing replays it.
+            local_key = permutation.reshape(cp_size, local_length)[peer, :1]
+            requested.append(torch.cat((remote, local_key)))
+        send_index, send_counts, recv_counts, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
         token_to_buffer = token_locations % local_length
         token_to_buffer[received_tokens] = (
             torch.arange(received_tokens.numel(), device=permutation.device) + local_length
         )
         return cls(
             send_index=send_index,
-            send_split=send_split,
-            recv_split=recv_split,
+            send_counts=send_counts,
+            recv_counts=recv_counts,
             head_index=token_to_buffer[head_window.token_ids(cp_rank)],
             tail_index=None if tail_window is None else token_to_buffer[tail_window.token_ids(cp_rank)],
         )

@@ -44,11 +44,10 @@ class CPAttention(_CPKernel):
         local = win_k.squeeze(0)
         received = all_to_all_single(
             local.index_select(0, metadata.send_index),
-            output_split_sizes=metadata.recv_split,
-            input_split_sizes=metadata.send_split,
+            output_split_sizes=metadata.recv_counts.tolist(),
+            input_split_sizes=metadata.send_counts.tolist(),
             group=self.group,
         )
-        # Empty receives must remain in autograd; repeated keys accumulate at their owner.
         available = torch.cat((local, received))
         head = available.index_select(0, metadata.head_index).unsqueeze(0)
         tail = None if metadata.tail_index is None else available.index_select(0, metadata.tail_index).unsqueeze(0)
@@ -153,7 +152,10 @@ class ContextParallelCompressorMixin:
         if metadata.send_index is not None:
             tokens = tokens.index_select(0, metadata.send_index)
         received = all_to_all_single(
-            tokens, output_split_sizes=metadata.recv_split, input_split_sizes=metadata.send_split, group=self.group
+            tokens,
+            output_split_sizes=metadata.recv_counts.tolist(),
+            input_split_sizes=metadata.send_counts.tolist(),
+            group=self.group,
         )
         return received.index_select(0, metadata.recv_index).unsqueeze(0)
 

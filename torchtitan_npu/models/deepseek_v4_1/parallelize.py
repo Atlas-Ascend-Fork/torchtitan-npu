@@ -68,8 +68,7 @@ def _apply_compile_v4_1(model, *, compile_config: CompileConfig) -> None:
     this collapses back to a plain call.  The regional-inductor helper is
     intentionally not used: V4.1's sparse core is the gather_attn
     reference implementation (no FlexAttention), for which it is the
-    identity.  The shared per-block code object plus role-level graphs keep
-    the recompile count within the stock recompile_limit.
+    identity.
 
     V4.1-specific pieces beyond the shared semantics:
     - dynamic=False: shapes are static for a fixed seq_len; dynamic
@@ -137,7 +136,13 @@ def _apply_compile_v4_1(model, *, compile_config: CompileConfig) -> None:
             )
 
     for layer_id, transformer_block in model.layers.named_children():
-        transformer_block.compile(backend=compile_config.backend, fullgraph=fullgraph, dynamic=False)
+        transformer_block.compile(
+            backend=compile_config.backend,
+            fullgraph=fullgraph,
+            dynamic=False,
+            # Heterogeneous blocks share CheckpointWrapper.forward and its Dynamo cache.
+            isolate_recompiles=compile_config.backend == "inductor" and force_balanced_moe,
+        )
 
     logger.info(
         f"Compiling each V4.1 TransformerBlock with torch.compile "

@@ -166,8 +166,8 @@ def test_the_plan_matches_the_row(cu, cp_size):
     matrix = _oracle_splits(cu, cp_size, seq_len)
     assert matrix.sum().item() == cu[-1], "the splits must partition the row"
     for rank, plan in enumerate(_plans(cu, cp_size)):
-        assert list(plan.send_split) == matrix[:, rank].tolist()
-        assert list(plan.recv_split) == matrix[rank].tolist()
+        assert plan.send_counts.tolist() == matrix[:, rank].tolist()
+        assert plan.recv_counts.tolist() == matrix[rank].tolist()
 
 
 @pytest.mark.parametrize("cu, cp_size", _CASES)
@@ -200,8 +200,8 @@ def test_the_movement_is_a_permutation_of_the_slab(cu, cp_size):
     chunk = (torch.tensor(cu[1:]) - torch.tensor(cu[:-1])) // cp_size
     for rank, plan in enumerate(_plans(cu, cp_size)):
         assert sorted(plan.recv_index.tolist()) == list(range(seq_len))
-        assert sum(plan.send_split) == seq_len
-        assert sum(plan.recv_split) == seq_len
+        assert plan.send_counts.sum().item() == seq_len
+        assert plan.recv_counts.sum().item() == seq_len
         # A document's chunk is one interval and spans at most two slabs; the closed form
         # leans on that, so the property is pinned rather than assumed.
         start = torch.tensor(cu[:-1]) + rank * chunk
@@ -243,11 +243,11 @@ def _emulate(tensors: list[torch.Tensor], plans: list[FlattenMetadata], *, inver
         t if inverse and p.send_index is None else t[p.send_index] if inverse else t[torch.argsort(p.recv_index)]
         for t, p in zip(tensors, plans, strict=True)
     ]
-    splits = [(p.send_split, p.recv_split) if inverse else (p.recv_split, p.send_split) for p in plans]
+    counts = [p.send_counts if inverse else p.recv_counts for p in plans]
     offsets = []
-    for send, _ in splits:
+    for send_counts in counts:
         running, rows = [0], 0
-        for value in send:
+        for value in send_counts.tolist():
             rows += value
             running.append(rows)
         offsets.append(running)
@@ -331,8 +331,8 @@ def test_the_cp_transform_carries_the_plan_and_recuts_the_frames():
             masks = _masks(row, cp_size, cp_rank)
             plan = masks.xchg.cmp
             assert plan is not None
-            assert list(plan.recv_split) == _oracle_splits([0, 8, 24], cp_size, slab)[cp_rank].tolist()
-            assert sum(plan.recv_split) == slab
+            assert plan.recv_counts.tolist() == _oracle_splits([0, 8, 24], cp_size, slab)[cp_rank].tolist()
+            assert plan.recv_counts.sum().item() == slab
             assert sorted(plan.recv_index.tolist()) == list(range(slab))
             # The key stream's positions are this rank's window, counted row by row.
             assert masks.position_k.reshape(-1).tolist() == _oracle_flatten_positions([0, 8, 24], cp_size, cp_rank)

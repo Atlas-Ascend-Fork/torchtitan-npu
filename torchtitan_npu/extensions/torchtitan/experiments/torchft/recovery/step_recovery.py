@@ -32,7 +32,7 @@ def reset_failed_iteration(model_parts):
         # FSDP sets the root flag on its first forward, before initializing
         # communication state. Untouched model parts have no work to reset.
         if isinstance(model, FSDPModule) and model._get_fsdp_state()._is_root is not None:
-            model.reset_iter_state()
+            model.reset_iter_state()  # pyrefly: ignore [missing-attribute]
         for parameter in model.parameters():
             parameter.grad = None
         for module in model.modules():
@@ -42,7 +42,7 @@ def reset_failed_iteration(model_parts):
                         unsharded = getattr(fsdp_param, "_unsharded_param", None)
                         if unsharded is not None:
                             unsharded.grad = None
-                        fsdp_param.unsharded_accumulated_grad = None
+                        fsdp_param.unsharded_accumulated_grad = None  # pyrefly: ignore [read-only]
     reset_rejected_moe_state(model_parts)
 
 

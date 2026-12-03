@@ -199,7 +199,7 @@ class CompressedSparseInnerAttention(Module):
         # Bound to a local so the guard below can narrow it.
         aux_loss = self.aux_loss
         aux = AuxRequest(lse=True) if aux_loss is not None and self.training else None
-        result = gather_attn(
+        result = gather_attn(  # pyrefly: ignore [no-matching-overload]
             q.transpose(1, 2),
             swa_k.reshape(bsz, 1, seqlen, head_dim),
             sparse_kv,

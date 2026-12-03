@@ -58,7 +58,7 @@ def _exchange(tensors: list[torch.Tensor], plans) -> list[torch.Tensor]:
     for rank, plan in enumerate(plans):
         ordered = tensors[rank][torch.argsort(plan.recv_index)]
         offset = 0
-        for peer, count in enumerate(plan.recv_split):
+        for peer, count in enumerate(plan.recv_counts.tolist()):
             sent[rank, peer] = ordered[offset : offset + count]
             offset += count
     outputs = []
@@ -74,7 +74,7 @@ def _restore(tensors: list[torch.Tensor], plans) -> list[torch.Tensor]:
     for rank, plan in enumerate(plans):
         ordered = tensors[rank] if plan.send_index is None else tensors[rank][plan.send_index]
         offset = 0
-        for peer, count in enumerate(plan.send_split):
+        for peer, count in enumerate(plan.send_counts.tolist()):
             sent[rank, peer] = ordered[offset : offset + count]
             offset += count
     return [torch.cat([sent[source, rank] for source in range(len(plans))])[plan.recv_index]
@@ -88,12 +88,12 @@ def test_the_plan_splits_the_slab_and_the_peers_agree(cp_size):
         # Every row of this rank's slab is addressed to exactly one peer.
         assert int(plan.recv_index.numel()) == slab
         assert sorted(plan.recv_index.tolist()) == list(range(slab))
-        assert sum(plan.send_split) == slab
-        assert sum(plan.recv_split) == slab
+        assert plan.send_counts.sum().item() == slab
+        assert plan.recv_counts.sum().item() == slab
     # What one rank sends is what its peer expects: the two sides of the same table.
     for sender in range(cp_size):
         for receiver in range(cp_size):
-            assert plans[sender].send_split[receiver] == plans[receiver].recv_split[sender]
+            assert plans[sender].send_counts[receiver] == plans[receiver].recv_counts[sender]
 
 
 @pytest.mark.parametrize("cp_size", [2, 4])
@@ -171,4 +171,4 @@ def test_the_movement_keeps_the_container_grid(monkeypatch):
     assert out.shape == tensor.shape
     # Split vectors describe this forward: input is sent, output is received.
     plan = plans[0]
-    assert seen == [((slab, 3), tuple(plan.send_split), tuple(plan.recv_split))]
+    assert seen == [((slab, 3), tuple(plan.send_counts.tolist()), tuple(plan.recv_counts.tolist()))]
