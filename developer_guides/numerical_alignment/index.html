@@ -54,9 +54,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
@@ -98,6 +98,8 @@
     </li>
     </ul>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../python_recipes/">Python 训练配置</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
               </ul>
@@ -107,11 +109,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -123,11 +127,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -135,23 +137,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -312,7 +308,7 @@ Routed expert 在 <code>w2</code> 投影前乘 router score，并回到 BF16；�
 <li>判断两种实现的 <code>logits</code> 和 <code>loss</code> 是否满足对应的精度要求，若被测实现为对小算子路径的修改，需满足 <code>比特一致</code>。</li>
 </ul>
 <p>示例：<a href="../../scripts/numerical_alignment/README.md#数值近似对比">DeepSeek-V4 小算子基线与被测实现训练指标对齐方法</a>，通过 runner 的 <code>USE_GOLDEN</code> 比较参考实现（模型默认 attention）和融合实现的 <code>loss</code>、<code>grad_norm</code>。</p>
-<p>注意：参考组合（模型默认 attention）不训练 <code>r=4</code> 层的 indexer——TopK 选择不可导，KL 蒸馏目标只在融合组合（<code>sparse_attn.asc</code> + <code>lightning_indexer.asc</code>，SMLAG → SLIKG）中——对比 <code>indexer</code> 相关参数或依赖其梯度的 <code>grad_norm</code> 时不要把参考组合当作训练对照。参考组合因此只能配 AdamW；<code>DistMuon</code> 要求所有参数都有梯度，会报 <code>missing gradients</code>。</p>
+<p>V4 和 V4.1 的参考与融合路径都使用 <code>SparseIndexerLoss</code> 的质量加权 KL。比较 indexer 梯度或 <code>grad_norm</code> 时，固定辅助损失的系数、全局有效 routing token 分母和参与更新的参数，并核对两侧实际选中的槽位。参考路径从前向 LSE 构造 teacher，融合路径在 SMLAG backward 取得 teacher。</p>
 <p>训练对比默认使用 <code>seq_len=4096</code>；其他长度通过 <code>--seq-len</code> 统一指定。</p>
 <h3 id="34">3.4 修改前后训练精度对比</h3>
 <p>目的：发现单步指标无法暴露的误差累积、梯度偏移和 optimizer update 异常等。</p>
@@ -322,7 +318,7 @@ Routed expert 在 <code>w2</code> 投影前乘 router score，并回到 BF16；�
 <li>至少运行 <code>100</code> 个训练 step；</li>
 <li>声明不改变计算结果时，<code>loss</code> 和 <code>grad_norm</code> 必须 <code>比特一致</code>；涉及计算变化时，需满足 <code>数值近似</code>。</li>
 </ul>
-<p>示例：<a href="../../scripts/numerical_alignment/README.md#步骤四训练-loss-和-grad_norm-对比">修改前后训练精度对齐方法</a>，通过两个 Git ref 指定比较对象，使用 <code>--steps 100</code> 运行两侧训练。</p>
+<p>当前 0.4.0 在两侧 Python recipe 中设置 <code>config.training.steps = 100</code>，分别运行后比较 TensorBoard 完整精度指标。<a href="../../scripts/numerical_alignment/README.md#步骤四训练-loss-和-grad_norm-对比">训练精度对齐工具</a>的自动启动仍使用旧字段 CLI，仅用于支持该接口的历史版本，不能直接对当前 HEAD 执行。</p>
 <h2 id="4">4. 验证范围</h2>
 <p>以 PR 的文件变更列表确定验证范围。</p>
 <table>
@@ -368,7 +364,7 @@ Routed expert 在 <code>w2</code> 投影前乘 router score，并回到 BF16；�
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
         <a href="../metrics_and_debugging/" class="btn btn-neutral float-left" title="调试支持特性"><span class="icon icon-circle-arrow-left"></span> Previous</a>
-        <a href="../unit-test-architecture/" class="btn btn-neutral float-right" title="Unit Test 架构与迁移方案">Next <span class="icon icon-circle-arrow-right"></span></a>
+        <a href="../python_recipes/" class="btn btn-neutral float-right" title="Python 训练配置">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
   <hr/>
@@ -394,7 +390,7 @@ Routed expert 在 <code>w2</code> 投影前乘 router score，并回到 BF16；�
       <span><a href="../metrics_and_debugging/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
-      <span><a href="../unit-test-architecture/" style="color: #fcfcfc">Next &raquo;</a></span>
+      <span><a href="../python_recipes/" style="color: #fcfcfc">Next &raquo;</a></span>
     
   </span>
 </div>

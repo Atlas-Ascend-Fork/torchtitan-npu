@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -85,11 +87,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -101,11 +105,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -113,23 +115,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -174,7 +170,7 @@
 <h2 id="_1">适用范围</h2>
 <p>启用激活卸载时必须同时满足以下条件：</p>
 <ul>
-<li>使用 FullAC（CLI 子命令 <code>activation-checkpoint:full</code>）；</li>
+<li>使用 完整重计算策略 <code>FullActivationRematConfig</code>；</li>
 <li>使用 eager 执行，不能启用 <code>compile</code>；</li>
 <li>不使用 pipeline parallelism；</li>
 <li>运行环境提供 <code>torch_npu</code>、CANN 和可用的 Ascend NPU。</li>
@@ -202,15 +198,16 @@
 </table>
 <h2 id="_2">启用方式</h2>
 <p>以 DeepSeek-V4 的 FullAC 配置为例：</p>
-<pre><code class="language-bash">torchrun ... \
-  --training.enable-activation-offload \
-  --training.activation-offload-min-bytes=1048576 \
-  activation-checkpoint:full
+<pre><code class="language-python">from torchtitan.distributed.activation_remat import FullActivationRematConfig
+
+config.activation_remat = FullActivationRematConfig()
+config.training.enable_activation_offload = True
+config.training.activation_offload_min_bytes = 1 &lt;&lt; 20
 </code></pre>
 <p><code>activation-offload-min-bytes</code> 用于过滤小 Tensor；调大该值可以缩小卸载范围。配置字段定义在 <code>torchtitan_npu/config/configs.py</code>，Trainer 接入和约束检查位于 <code>torchtitan_npu/extensions/torchtitan/trainer.py</code>。</p>
 <h2 id="_3">工作方式</h2>
-<p><code>ActivationBoundaryOffload</code> 在已有 FullAC <code>CheckpointWrapper</code> 上安装 hook，不改变模型层级。每个 wrapper 的前向执行期间，saved-tensor hook 收集候选 Tensor；前向返回后选择最大的安全候选，并提交一次 NovaSwap <code>D2H</code>。复制使用 NovaSwap 的 pinned memory、copy stream、事件和存储回收机制。</p>
-<p>反向重计算由 autograd 触发 <code>unpack</code>。<code>unpack</code> 对当前 token 提交 <code>H2D</code>，同时尝试预取前一层已经卸载的 token；在读取前提交 <code>WAIT_DEVICE</code>，随后从 NovaSwap 取回 Tensor。预取失败时退回当前 token 的按需 H2D。激活被消费后释放其 swap 注册，避免把所有重载 Tensor 保留到整个 backward 结束。</p>
+<p><code>ActivationBoundaryOffload</code> 在上游 FullAC 的 transformer block 上安装 hook，不改变模型层级。每个 block 的前向执行期间，saved-tensor hook 收集候选 Tensor；前向返回后选择最大的安全候选，并提交一次 NovaSwap <code>D2H</code>。复制使用 NovaSwap 的 pinned memory、copy stream、事件和存储回收机制。</p>
+<p>反向重计算由 autograd 触发 <code>unpack</code>。<code>unpack</code> 对当前 token 提交 <code>H2D</code>，同时尝试预取前一层已经卸载的 token；在读取前提交 <code>WAIT_DEVICE</code>，随后从 NovaSwap 取回 Tensor。未预取的 token 在使用时按需提交 H2D。传输错误会向上传播。激活被消费后释放其 swap 注册，避免把所有重载 Tensor 保留到整个 backward 结束。</p>
 <h2 id="_4">限制</h2>
 <ul>
 <li>当前策略每个 FullAC 层最多选择一个最大的安全候选；它不是通用的“保存了什么就全部卸载”。参数、非连续或部分 storage view、内部 overlap、无梯度和低于阈值的 Tensor 会被跳过。</li>
@@ -229,6 +226,9 @@
 <p>在仓库根目录运行：</p>
 <pre><code class="language-bash">python -m pytest tests/unit_tests/extensions/cpu_offload/test_activation_offload.py
 </code></pre>
+<p>A3 64K 配方依赖 #1389 中的 packed LoRA 和 NovaSwap FP32 AdamW。
+<code>owner</code> 和 <code>five_replicas</code> 可传入训练数据加载器；使用默认加载器时通过 <code>TRAIN_DATA_FILES</code> 指定数据。
+两个入口默认只读取检查点，传入 <code>load_only=False</code> 即可按配置保存适配器和训练状态。</p>
               
             </div>
           </div><footer>

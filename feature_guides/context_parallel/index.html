@@ -5,15 +5,15 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <link rel="shortcut icon" href="../../img/favicon.ico" />
-    <title>辅助损失框架（AuxLoss） - torchtitan-npu</title>
+    <title>DeepSeek-V4 系列上下文并行 - torchtitan-npu</title>
     <link rel="stylesheet" href="../../css/theme.css" />
     <link rel="stylesheet" href="../../css/theme_extra.css" />
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
     
       <script>
         // Current page data
-        var mkdocs_page_name = "\u8f85\u52a9\u635f\u5931\u6846\u67b6\uff08AuxLoss\uff09";
-        var mkdocs_page_input_path = "feature_guides/aux_loss.md";
+        var mkdocs_page_name = "DeepSeek-V4 \u7cfb\u5217\u4e0a\u4e0b\u6587\u5e76\u884c";
+        var mkdocs_page_input_path = "feature_guides/context_parallel.md";
         var mkdocs_page_url = null;
       </script>
     
@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,17 +75,21 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1 current"><a class="reference internal current" href="#">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepSeek-V4 系列上下文并行</a>
     <ul class="current">
-    <li class="toctree-l2"><a class="reference internal" href="#deepseek-v4v41-indexer">DeepSeek-V4/V4.1 的 indexer 蒸馏损失</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_1">配置</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_1">指标口径与已知限制</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">切分与通信</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">双卡集成用例</a>
     </li>
     </ul>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -95,11 +101,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -107,23 +111,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -154,7 +152,7 @@
   <ul class="wy-breadcrumbs">
     <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
           <li class="breadcrumb-item">Feature guides</li>
-      <li class="breadcrumb-item active">辅助损失框架（AuxLoss）</li>
+      <li class="breadcrumb-item active">DeepSeek-V4 系列上下文并行</li>
     <li class="wy-breadcrumbs-aside">
     </li>
   </ul>
@@ -163,62 +161,68 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
             <div class="section" itemprop="articleBody">
               
-                <h1 id="auxloss">辅助损失框架（AuxLoss）</h1>
-<p>torchtitan-npu 通过 <code>torchtitan_npu/patches/torchtitan/models/common/aux_loss.py</code> backport 上游 torchtitan 的 <code>AuxLoss</code>（对应上游 PR <a href="https://github.com/pytorch/torchtitan/pull/3864">#3864</a>）。辅助损失的梯度按 carrier 注入前向图，归一化分母取本步全局有效 token 数，与主 loss 同一分母，使各并行度下的贡献可比。使用者是 DeepSeek-V3.2 的稀疏 indexer 损失，以及 DeepSeek-V4/V4.1 的 indexer 蒸馏损失。</p>
-<h2 id="deepseek-v4v41-indexer">DeepSeek-V4/V4.1 的 indexer 蒸馏损失</h2>
-<p><code>torchtitan_npu/models/deepseek_v4/indexer_loss.py</code> 的 <code>IndexerLoss</code> 让稀疏 indexer 学会预测主
-注意力在选中压缩槽上的质量。逐层、逐 query 行，记 <code>p</code> 为主注意力在选中槽上的 head 平均概率、
-<code>y = softmax(I)</code> 为 indexer 在同一批槽上的分布，则</p>
-<pre><code>L = Σ_j p_j · (log(p_j / Z) − log y_j),   Z = Σ_j p_j  (&lt; 1：窗口与 sink 占走了其余质量)
-</code></pre>
-<p>即 <code>Z · D_KL(t ‖ y)</code>（<code>t = p / Z</code>）。这个形式由算子固定：<code>sparse_flash_mla_grad</code> 输出未归一化的
-<code>p</code>，<code>sparse_lightning_indexer_kl_loss_grad</code> 求导 <code>dI = Z·y − p</code>；若把 <code>p</code> 在 Python 里先归一化，
-训的就是 <code>D_KL(t ‖ y)</code> 这个不同的目标，所以去往算子的 <code>p</code> 不做归一化。</p>
-<p>两条路径共用一个目标函数，区别只在 teacher 的来源与梯度到达 indexer 的方式：</p>
+                <h1 id="deepseek-v4">DeepSeek-V4 系列上下文并行</h1>
+<p>DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓扑使用 <code>TP=PP=1</code>。配方需同时启用对应模型的 AscendC <code>sparse_attn.asc</code> 和 <code>lightning_indexer.asc</code>，保证 teacher 的生产端和消费端配套。</p>
+<h2 id="_1">配置</h2>
+<p>在 Python recipe 中设置 <code>ParallelismConfig.context_parallel_degree</code> 和 <code>context_parallel_load_balancer</code>。默认使用逐文档连续切分。设置 <code>DocumentCPLoadBalancer.Config(head_tail=True)</code> 后，每个 rank 持有每篇文档的首尾配对片段。该配置来自 <code>torchtitan_npu.override.deepseek_v4.cp_metadata</code>。</p>
 <table>
 <thead>
 <tr>
-<th>路径</th>
-<th>teacher 来源</th>
-<th>梯度如何到 indexer</th>
+<th>布局</th>
+<th>CP rank <code>r</code> 持有的 token</th>
+<th>每篇文档的对齐倍数</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>参考（<code>CompressedSparseInnerAttention</code>、<code>CompressedSparseInnerAttention2</code>）</td>
-<td>算子自己的 log-sum-exp（已含 window、选中槽与 sink）反推</td>
-<td><code>AuxLoss.inject</code>，挂在注意力输出这个 carrier 上</td>
+<td>连续切分</td>
+<td>第 <code>r</code> 个片段</td>
+<td><code>CP × lcm(compress_ratios)</code></td>
 </tr>
 <tr>
-<td>融合（<code>sparse_attn.asc</code>）</td>
-<td><code>sparse_flash_mla_grad</code> 反向旁路产出的 <code>p</code></td>
-<td>注意力反向里把 <code>p</code> 按 <code>coeff / 本步 token 数</code> 写到 <code>topk_scores</code> 的梯度，由 indexer 的 kernel 求参数梯度</td>
+<td>HeadTail</td>
+<td>第 <code>r</code> 个片段及其镜像片段</td>
+<td><code>2 × CP × lcm(compress_ratios)</code></td>
 </tr>
 </tbody>
 </table>
-<p><code>coeff</code> 只乘梯度、不进日志，与 <code>AuxLoss</code> 的其它使用者一致。V4.1 的 Reuse Mode 让同一次选择服务
-多层注意力：每层贡献自己的 <code>p</code> 与值，共享的 student logits 收到逐消费者之和，日志仍按层平均。</p>
-<h2 id="_1">指标口径与已知限制</h2>
-<p>两条路径的累加时机不同：参考路径在前向的 <code>_accumulate_and_inject</code> 里累加，融合路径在反向、
-kernel 出值后累加。因此</p>
+<p>文本配方根据布局和压缩比设置 <code>AlignedTextProcessor.Config.per_doc_alignment</code>。手动设置该字段时，取表中对应值的整数倍。融合 override 和模型版本需要匹配。参考、量化和多模态配方使用 CP=1。</p>
+<table>
+<thead>
+<tr>
+<th>1M 文本配方</th>
+<th>默认 CP</th>
+<th>默认每篇文档对齐</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>deepseek_v4_flash_cpt_1024k_a5</code></td>
+<td>128</td>
+<td>16,384</td>
+</tr>
+<tr>
+<td><code>deepseek_v4_1_flash_cpt_1m_a5</code></td>
+<td>128</td>
+<td>256</td>
+</tr>
+</tbody>
+</table>
+<p>V4.1 的 1M 配方使用 <code>FullActivationRematConfig</code>。配方选择和启动参数见 <a href="../../developer_guides/python_recipes/">Python 配置指南</a>。</p>
+<h2 id="_2">切分与通信</h2>
+<p><code>DeepSeekContextParallelTransform</code> 在构造训练配置时替换 <code>Compressor</code>、<code>inner_attention</code> 和 <code>inner_indexer</code>。<code>shard_tensors</code> 按同一置换切分输入、标签、位置和 padding mask。V4 的 MTP 深度输入和 V4.1 的 Engram 前序 token 使用同一置换。</p>
 <ul>
-<li>激活检查点策略对日志值的影响不同：<code>FullAC</code> 在反向重放所属 block 的前向时，参考路径的累加会
-  重复执行，其指标高于融合路径，两条路径的指标不能直接比较；本仓 backport 未引入上游用的保留
-  区域（<code>torch_remat</code>，<code>recompute=False</code>），重复累加只在 <code>FullAC</code> 下确认过，不能推广到其它 AC
-  配置。跨 AC 策略比较日志时应说明两侧策略。</li>
-<li>一致性判据用 <code>loss</code> 与 <code>grad_norm</code>：两者不受 AC 重放影响；indexer 指标只在相同 AC 策略下比较。</li>
+<li>滑窗 KV 通过 all-to-all 取回本 rank 缺少的历史 token。</li>
+<li>各 <code>Compressor</code> 通过 all-to-all 恢复自己的连续输入区间。V4 的 ratio-4 压缩器额外交换前一个四 token 块用于重叠池化，并丢弃该块对应的压缩输出。</li>
+<li>压缩 KV 和 indexer key 通过 <code>cp_all_gather_tensors</code> 收集。默认使用 FP32 执行反向的 reduce-scatter。</li>
+<li>AscendC 后端直接根据本 rank 的 <code>q</code>、<code>swa_k</code> 和 <code>cmp_k</code> frame 构建 AI_CPU 记录。arch22 使用 <code>A3KeyWorkaround</code> 压实 key。</li>
 </ul>
-<p>graph_trainer 图捕获路径另有一条限制：</p>
-<ul>
-<li>每步归一化分母保存在类级状态上，模型内部读它。<code>set_step_denominator</code> 把新值<strong>写进同一个张量</strong>
-  而不是换绑新张量：换绑会让被捕获的区域要么每步重编译、要么把首步的值当成常量；同一张量下
-  重放的图每步读到更新后的内容，因此这条路径的梯度注入是有效的。</li>
-<li>指标的累加是前向的原地写副作用，读取它的却是模型之外的优化器 step pre-hook 与
-  <code>MetricsProcessor.log</code>；整步被捕获后这条写没有被带出图，指标因此不可用。上游没有这个问题，
-  差别在两处：上游把累加包在 <code>torch_remat</code> 的保留区里（重算跳过、也不被当死代码丢弃），分母也
-  走显式前向入参而非类级状态。要修就照这两条走，属于后续工作。</li>
-<li>因此该路径上用 <code>loss</code> 与 <code>grad_norm</code> 判断收敛，不要用 indexer 指标。</li>
-</ul>
+<h2 id="_3">双卡集成用例</h2>
+<p><code>deepseek_cp</code> 套件包含 V4 和 V4.1 的 CP=2 连续切分用例，各执行两步。<code>check_loss=False</code> 表示用例检查训练流程能否完成。HeadTail 的置换和 frame 由 CPU 单测覆盖。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/deepseek-cp \
+  --test_suite deepseek_cp --ngpu 2 --no-parallel
+</code></pre>
+<p>精度验证需要固定初始权重、输入和全局有效 token 计数。比较方法见 <a href="../../developer_guides/numerical_alignment/">数值对齐指南</a>。</p>
               
             </div>
           </div><footer>

@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -125,11 +129,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -137,23 +139,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -194,6 +190,9 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="deepseek-v4-graphtrainer">DeepSeek-V4 GraphTrainer 激活重计算</h1>
+<blockquote>
+<p><strong>0.4.0 配置迁移说明：</strong> 下文保留历史实现说明与字段 CLI 示例，不能直接作为当前启动命令。训练工厂已迁至 <code>torchtitan_npu_recipes</code>；当前启动方式见<a href="../../user-guides/quickstart/">快速上手</a>，专用配置与 golden 应按 <a href="../../developer_guides/python_recipes/">Python 配置组合指南</a>定义工厂。功能支持以 0.4.0 升级计划为准。</p>
+</blockquote>
 <p>本文说明 <code>torchtitan-npu</code> 中 DeepSeek-V4 GraphTrainer 的激活重计算设计，包括默认 <code>full</code> 策略、可选 <code>dsv4-mhc</code> / <code>dsv4-mhc-moe-save</code> 策略、使用方式和已知限制。</p>
 <h2 id="1">1. 特性概述</h2>
 <p>DeepSeek-V4 同时包含 attention、压缩 attention、MoE、SimpleFSDP 通信和 Ascend 融合算子。若前向激活全部保存，显存峰值较高；若只在 module 边界统一 checkpoint，又会重算昂贵的 attention/MoE 子图。GraphTrainer 先将前向、loss 和 <code>torch.autograd.grad</code> 反向捕获为联合 FX 图，再按节点决定保存或重算，从而用计算换取显存。</p>
@@ -207,29 +206,16 @@
 </ul>
 <h2 id="2">2. 配置接口</h2>
 <h3 id="21">2.1 默认配置</h3>
-<p>DSV4 GraphTrainer 工厂默认配置如下：</p>
-<pre><code class="language-text">enable = true
-mode = &quot;aot_fx_trace&quot;
-memory_policy = &quot;full&quot;
-pass_pipeline = &quot;mutation-functionalization&quot;
-disable_passes = [&quot;cudagraph_pass&quot;]
-</code></pre>
-<p>配置位置：</p>
-<pre><code class="language-text">torchtitan_npu/models/deepseek_v4/config_registry.py
-</code></pre>
-<p>各 GraphTrainer recipe 均使用 <code>num_mtp_layers=0</code> 和 <code>memory_policy="full"</code>。</p>
+<p>三个 DSV4 示例位于 <code>torchtitan_npu_recipes/examples/deepseek_v4.py</code>，使用 <code>mutation-functionalization+npu_auto_overlap</code>，并禁用 <code>cudagraph_pass</code>。A5 八卡示例使用 <code>dsv4-mhc-moe-save</code>，A3 八卡和 A5 多机示例使用 <code>full</code>。</p>
 <h3 id="22-dsv4">2.2 切换 DSV4 专用策略</h3>
-<pre><code class="language-bash">--compile.memory-policy dsv4-mhc
+<pre><code class="language-python">config.compile.memory_policy = &quot;dsv4-mhc&quot;
 </code></pre>
 <p><code>dsv4-mhc</code> 不是默认策略。建议先用 <code>full</code> 完成数值和编译验证，再在相同模型、batch、并行度和 step 数下对比显存与吞吐。</p>
 <p>如需额外保存 MoE expert 激活、减少反向 W13 或 W1/W3 GEMM replay，可使用：</p>
-<pre><code class="language-bash">--compile.memory-policy dsv4-mhc-moe-save
+<pre><code class="language-python">config.compile.memory_policy = &quot;dsv4-mhc-moe-save&quot;
 </code></pre>
 <h3 id="23">2.3 配置类型要求</h3>
-<p>NPU ConfigManager 会跳过 <code>GraphTrainer.Config</code> 的普通包装，相关代码位于：</p>
-<pre><code class="language-text">torchtitan_npu/config/manager.py
-</code></pre>
-<p>如果误转成普通 <code>TrainerConfig</code>，训练会退回 <code>TrainerEx</code>，GraphTrainer 的联合图和重计算策略不会生效。</p>
+<p>DSV4 图训练 recipe 返回 <code>GraphTrainerEx.Config</code>。自定义 recipe 可复用该配置，并在返回前设置 <code>config.compile.memory_policy</code>。</p>
 <h2 id="3">3. 执行流程</h2>
 <pre><code class="language-mermaid">flowchart LR
     A[&quot;DSV4 recipe&quot;] --&gt; B[&quot;TP / EP&quot;] --&gt; C[&quot;SimpleFSDP&quot;] --&gt; D[&quot;首个 batch make_fx&quot;]
@@ -244,10 +230,10 @@ disable_passes = [&quot;cudagraph_pass&quot;]
 - dtype、device 和未标记的静态 shape 保持不变；
 - ratio 集合、metadata 字段结构和模块结构保持不变；
 - 只有预先标记为 dynamic 且满足约束的维度可以变化。
-当前 replay 路径不会因为输入契约变化而自动重新 trace。契约变化会导致 guard/replay 失效，必须显式重新捕获和编译。</p>
+当前 replay 路径不会因为输入契约变化而自动重新 trace。契约变化会导致 guard/replay 失效，必须显式重新捕获和编译；</p>
 <h2 id="4">4. 重计算实现</h2>
 <h3 id="41-full">4.1 上游 <code>full</code> 策略</h3>
-<p>上游 <code>full</code> policy 默认使用一层一保存输出的策略，其余节点默认使用重计算方式。</p>
+<p>上游 full policy 默认使用一层一保存输出的策略，其余节点默认使用重计算方式。</p>
 <p>代码位置：</p>
 <pre><code class="language-text">torchtitan/experiments/graph_trainer/memory_policy.py
 </code></pre>
@@ -284,7 +270,15 @@ disable_passes = [&quot;cudagraph_pass&quot;]
 </ul>
 <p>保存点在 remat 和 EP chunk pass 之前识别。该策略以更多激活显存换取更少的 expert GEMM replay。</p>
 <h3 id="45">4.5 前向变异算子的重算保真</h3>
-<p>原生 SAR 按数据流回放重算节点，无数据输出的前向变异算子（如 partial-RoPE 对 clone 的原地旋转）不会进入回放链，反向会读到未旋转的值（上游 issue <a href="https://github.com/pytorch/torchtitan/issues/4688">#4688</a>）。DSV4 GraphTrainer 默认启用上游 PR <a href="https://github.com/pytorch/torchtitan/pull/4708">#4708</a> 的 <code>functionalize_recompute_mutations_pass</code>（见 2.1）：在 memory-policy 打标之后、CPU offload 与 SAR 之前把变异写入显式化为数据流，原生 SAR 随之自然重算；对无可重算变异的图是 no-op。已验证 A3（CANN w0902，backward 走临时 shim）2p/8p 精度对齐；A5 原生反向未验证。待固定 TorchTitan 依赖自带等价 pass 后，删除本 backport 与 <code>pass_pipeline</code> 设置即可。</p>
+<p>原生 SAR 按数据流回放重算节点，无数据输出的前向变异算子（如 partial-RoPE 对
+clone 的原地旋转）不会进入回放链，反向会读到未旋转的值（上游 issue
+<a href="https://github.com/pytorch/torchtitan/issues/4688">#4688</a>）。DSV4 GraphTrainer 默认
+启用上游 PR <a href="https://github.com/pytorch/torchtitan/pull/4708">#4708</a> 的
+<code>functionalize_recompute_mutations_pass</code>（见 2.1）：在 memory-policy 打标之后、
+CPU offload 与 SAR 之前把变异写入显式化为数据流，原生 SAR 随之自然重算；对无可
+重算变异的图是 no-op。已验证 A3（CANN w0902，backward 走临时 shim）2p/8p 精度
+对齐；A5 原生反向未验证。固定 TorchTitan 依赖自带等价 pass 后，删除本 backport
+与 <code>pass_pipeline</code> 设置即可。</p>
 <h2 id="5">5. 支持边界与风险</h2>
 <ul>
 <li><code>dsv4-mhc</code> 依赖 FQN、FX target 和 occurrence，模型或编译器升级后必须检查规则命中数。</li>
@@ -305,7 +299,7 @@ disable_passes = [&quot;cudagraph_pass&quot;]
 <tbody>
 <tr>
 <td>DSV4 GraphTrainer 配置</td>
-<td><code>torchtitan_npu/models/deepseek_v4/config_registry.py</code></td>
+<td><code>torchtitan_npu_recipes/examples/deepseek_v4.py</code></td>
 </tr>
 <tr>
 <td>通用 full policy</td>

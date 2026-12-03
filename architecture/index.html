@@ -50,6 +50,8 @@
         <ul>
     <li class="toctree-l3"><a class="reference internal" href="#_3">两阶段时序语义</a>
     </li>
+    <li class="toctree-l3"><a class="reference internal" href="#torchft-engine">TorchFT engine</a>
+    </li>
         </ul>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_4">目标子层</a>
@@ -78,15 +80,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -97,11 +101,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -113,11 +119,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -125,23 +129,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -184,9 +182,9 @@
 <p>本文区分当前实现、禁止新增的依赖与后续目标。当前行为以源码为准；迁移状态和历史债务记录在<a href="../.agents/notes/proposed/architecture/2026-09-02-plugin-layout-and-injection-boundaries.md">目录与注入边界提案</a>。</p>
 <h2 id="repository-layout">Repository layout</h2>
 <pre><code class="language-text">torchtitan_npu/  Ascend NPU 插件主体
+torchtitan_npu_recipes/  完整训练配置与 recipe 组合
 experiments/     独立实验包；当前包含 torchao-npu distribution
 docs/            架构、开发者、功能和用户文档
-examples/        可运行 recipe、模型配置与示例 launcher
 scripts/         训练、转换、合规检查与辅助脚本
 tests/           CPU UT、NPU ST 与 tooling 自测
 .agents/         Agent Notes 与可复用 skills
@@ -206,7 +204,7 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 <tr>
 <td><code>config/</code></td>
 <td>NPU config schema、纯转换器和显式注册 API</td>
-<td>当前包导入会安装 ConfigManager loader wrapper；目标是移至 extension 激活入口且不反向导入具体 extension</td>
+<td>当前包导入会安装 ConfigLoader loader wrapper；目标是移至 extension 激活入口且不反向导入具体 extension</td>
 </tr>
 <tr>
 <td><code>patches/</code></td>
@@ -245,13 +243,15 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 </tr>
 </tbody>
 </table>
+<p>完整训练配置位于 <a href="../torchtitan_npu_recipes/README.md"><code>torchtitan_npu_recipes/</code></a>，通过完整模块路径和配置名选择。Muon 参数匹配、compute layout 和 bucket 配置在模型对应的 recipe 中生成。模型 flavor registry、Engram 优化器 schema、数据转换函数和模型专属 trainer/engine 保留在插件中；插件实现不得反向导入 recipe。图训练组合单独放在 <code>torchtitan_npu_recipes/graph_trainer/</code>，不会因 eager recipe 的导入而自动启用。</p>
+<p><code>torchtitan_npu_recipes/examples/</code> 保存与每个示例脚本同名的完整配置工厂，组合基础模型工厂以及数据、优化器、并行、checkpoint 和 override 选择。<code>examples/</code> shell 只设置启动资源并调用共用 launcher，原生 CLI 参数原样传递。</p>
 <p>模型无关能力放在最通用的适用位置。完整的开发约束见 <a href="../torchtitan_npu/AGENTS.md">主包规则</a> 及其目录级规则。</p>
 <h2 id="_2">导入与启用</h2>
 <p>当前 <code>torchtitan_npu/__init__.py</code> 的自动导入顺序是：</p>
 <pre><code class="language-text">patches → config → extensions → ops
 </code></pre>
 <p>这是当前运行时行为，不是目标顺序。<code>patches</code> 先替换上游实现；<code>extensions</code> 可从 <code>torchtitan_npu.patches.*</code> 复用 patch 提供的定义，也可经 <code>torchtitan.*</code>、<code>torch.*</code> 或 <code>torch_npu.*</code> 使用已替换结果。反向的 <code>patches → extensions</code> 依赖不得新增。</p>
-<p><code>config</code> 当前导入 <code>manager</code> 时会安装 <code>ConfigManager._load_config</code> 的转换 wrapper；该副作用是现有配置转换链的一部分。将其改为仅由 extension 激活入口安装是后续目标，不是当前行为。</p>
+<p><code>config</code> 当前导入 <code>manager</code> 时会安装 <code>ConfigLoader._load_config</code> 的转换 wrapper；该副作用是现有配置转换链的一部分。将其改为仅由 extension 激活入口安装是后续目标，不是当前行为。</p>
 <p><code>override</code> 不自动加载；一次训练由 <code>override.imports</code> 显式选择。将自动导入收敛为下列顺序是后续目标，不能据此描述当前行为：</p>
 <pre><code class="language-text">patches → extensions → selected override
 </code></pre>
@@ -262,16 +262,16 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 <h3 id="_3">两阶段时序语义</h3>
 <p><code>patches</code> 与 <code>extensions</code> 是不同的注入阶段。<code>patches</code> 承载尚未合入上游的替身，能够在显式激活顺序中替换类、函数和 <code>.Config</code> schema；影响 dataclass schema 或默认工厂的替换必须早于依赖该符号的模块。<code>patches/torchtitan/__init__.py</code> 的现有导入顺序是运行时契约，必须通过显式列表和测试维护，不以「trainer 必须最后导入」这类与当前实现不符的绝对规则约束。</p>
 <p>patch 替换后必须刷新或说明上游 <code>from ... import ...</code> 已捕获的绑定；无法穷尽捕获点时，改用公开注册机制或 extension。extensions 默认上游模块和 dataclass 都已存在，因此不依赖早期导入，也不替换被上游 dataclass 捕获的 <code>.Config</code>。它只使用配置外包装、运行期方法 seam、单目标 hook 注册组件或公开注册 API（例如 <code>torch.library</code>、graph-pass registry）。不属于 patches 且无法通过这些机制实现的能力，不以 monkey-patch 落地，而应提出稳定扩展点或扩展本仓配置外包装。</p>
+<h3 id="torchft-engine">TorchFT engine</h3>
+<p>TorchFT 通过现有 FT recipe 按需导入 <code>torchtitan_npu.extensions.torchtitan.experiments.torchft</code>，不加入根包自动导入链。<a href="../torchtitan_npu/extensions/torchtitan/experiments/torchft/__init__.py">该包入口</a> 是上游 <code>FaultTolerantTrainingEngine.__new__</code> 的唯一 owner（sole owner）：先检查可选 <code>torchft</code> 依赖，再加载 TorchFT 设备补丁与上游兼容补丁入口，最后由 <code>apply()</code> 安装配置分派的实例分配 hook，在构造 FT trainer 前完成。直接构造上游 engine 且配置为 <code>FaultTolerantTrainerEx.Config</code> 时，分配 <code>FaultTolerantTrainingEngineEx</code> 实例；原生配置和显式子类保留原来的类型。hook 不调用初始化，Python 仍只执行一次 <code>__init__</code>。上游类符号保持不变，重复激活不会叠加包装。</p>
+<p>该绑定针对上游 FT 构造函数运行时读取的 engine 符号；上游 FT 构造函数不使用普通 Trainer 的 <code>engine_cls</code>。它不替换已被 dataclass 捕获的 <code>.Config</code>，其他模块不得再次直接替换该目标。现有 recipe 名称和模块路径不变。</p>
 <h2 id="_4">目标子层</h2>
 <h3 id="patches">patches</h3>
 <p><code>patches/torchtitan/</code> 镜像上游模块路径。新增实际 patch 模块在许可证头后的固定头部区域使用 <code>Upstream-PR:</code> 记录上游依据；<code>__init__.py</code> 与 <code>patches/torch_npu/</code> runtime compatibility patch 不适用该要求。当前 architecture ratchet 同时兼容历史 <code>Pending upstream PR</code>/<code>Upstream PR</code> 标记，并允许基线中已登记的缺失项，因此它只阻止新增元数据债务。上游合入并升级 pinned 依赖后删除该 patch 和激活入口。强制 eager 的上游行为兼容放 <code>extensions/torchtitan/</code>。</p>
 <p>带副作用的 monkey-patch 模块把变更收敛至 <code>apply()</code> 并在模块末尾调用，由所属 <code>__init__.py</code> 显式导入激活。其他模块不得导入带 <code>apply()</code> 的模块；定义型无副作用模块可按需复用。替换必须使用完整点路径赋值。</p>
 <h3 id="extensions">extensions</h3>
-<p><code>extensions/torchtitan/</code> 放镜像上游结构的 monkey-patch 激活模块；新增替换必须声明 owner 和顺序。现有 <code>MetricsProcessor.log</code>、<code>CheckpointManager</code> 与 <code>ConfigManager._load_config</code> 的多层包装保留为历史例外，包装顺序由对应测试保护，本轮不合并其业务行为。<code>extensions/components/</code> 放带声明名称的自包含集成；当前 TrainerEx、checkpoint extension 和 DeepSeek-V4.1 配置仍存在组件顶层接线或反向使用，这是迁移债务，不是新组件约束。<code>extensions/compile/</code> 放 graph-pass 注册基础设施和具体 pattern。</p>
+<p><code>extensions/torchtitan/</code> 放镜像上游结构的 monkey-patch 激活模块；新增替换必须声明 owner 和顺序。现有 <code>MetricsProcessor.log</code>、<code>CheckpointManager</code> 与 <code>ConfigLoader._load_config</code> 的多层包装保留为历史例外，包装顺序由对应测试保护，本轮不合并其业务行为。<code>extensions/components/</code> 放带声明名称的自包含集成；当前 TrainerEx、checkpoint extension 和 DeepSeek-V4.1 配置仍存在组件顶层接线或反向使用，这是迁移债务，不是新组件约束。<code>extensions/compile/</code> 放 graph-pass 注册基础设施和具体 pattern。</p>
 <p><code>extensions/</code> 当前还包含 <code>adaptor/</code>、<code>cpu_offload/</code>、<code>distributed/</code>、<code>mx_storage_reader/</code>、<code>novaswap/</code> 与 <code>experiment/</code>。其中仅包入口显式列出的模块自动加载；其余目录由调用路径按需导入。各目录的职责和加载方式见 <a href="../torchtitan_npu/extensions/AGENTS.md">extensions 规则</a>。</p>
-<p>TorchFT 遗言协调 service 只维护保存状态与授权，独立网络端点采用双向 TLS；单机可使用 loopback HTTP。训练由各节点的普通 torchrun 启动，作业生命周期由用户或外部调度平台管理。service 不使用 SSH、不启动或重新拉起进程；一次故障只授权一个完整健康 replica 保存，writer 失败后结束会话，不再重选。</p>
-<p>TorchFT 遗言 service、worker 和配套 checkpoint 实现随 <code>extensions/torchtitan/experiments/torchft/last_words/</code> 分发。service 通过文件入口和同目录轻量加载启动，避免触发训练包的初始化；worker 在训练进程内维护心跳和安全边界。<code>tests/integration_tests/</code> 保留标准 runner 所需的测试定义、训练辅助和模型配置，验证机专用 Docker/NPU 审计工具不随仓库分发。</p>
-<p><code>extensions/torchtitan/config/override.py</code> 是 <code>apply_overrides</code> 配置观察包装的唯一 owner，在 EP process-group 扩展之后、trainer 扩展之前激活，并刷新已加载的 config、trainer、TorchFT 同名捕获绑定。它委托 <code>patches/torchtitan/config/override.py</code> 中的 TorchTitan v0.3.0 补丁执行替换并合并 <code>[Override]</code> 成功日志，在扩展里保留零命中候选、解析失败/冲突分类以及最终 Config owner、量化和几何汇总。<code>[Override configured]</code> 仅表示构建前选定实现，不表示设备 kernel 已执行；不修改工厂执行次数或张量计算。</p>
 <h3 id="overridemodels-ops">override、models 与 ops</h3>
 <p>override 使用 <code>@override</code> 注册并由完整 <code>module.function</code> 选择；它保持输入输出、DTensor、sharding、checkpoint 与 <code>torch.compile</code> 语义。依赖 extension 的 override 显式声明此前提；extension 禁用时 warn-once 是禁用开关落地后的目标行为。</p>
 <p>目标上 models 保持对 NPU 实现细节的零直接依赖，需要 kernel 时经上游或 override 注入。当前 DeepSeek-V4/V4.1 与 Qwen3.5 仍有 extension 或 override 的直接导入，属于已登记的迁移债务；新增模型代码不得复制这种模式。ops 按后端或语言组织，后端目录声明 token，算子命名为 <code>torchtitan_npu::{backend}_{kernel}</code>。ops 不放上游替换或组件封装，反向通过 <code>register_autograd</code> 注册，且 <code>ops/__init__.py</code> 不批量导入子模块。</p>

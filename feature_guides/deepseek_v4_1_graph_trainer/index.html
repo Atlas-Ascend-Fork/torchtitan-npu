@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <link rel="shortcut icon" href="../../img/favicon.ico" />
+    <title>DeepSeek-V4.1 GraphTrainer 编译路径适配 - torchtitan-npu</title>
+    <link rel="stylesheet" href="../../css/theme.css" />
+    <link rel="stylesheet" href="../../css/theme_extra.css" />
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
+    
+      <script>
+        // Current page data
+        var mkdocs_page_name = "DeepSeek-V4.1 GraphTrainer \u7f16\u8bd1\u8def\u5f84\u9002\u914d";
+        var mkdocs_page_input_path = "feature_guides/deepseek_v4_1_graph_trainer.md";
+        var mkdocs_page_url = null;
+      </script>
+    
+    <!--[if lt IE 9]>
+      <script src="../../js/html5shiv.min.js"></script>
+    <![endif]-->
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+      <script>hljs.highlightAll();</script> 
+</head>
+
+<body class="wy-body-for-nav" role="document">
+
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side stickynav">
+    <div class="wy-side-scroll">
+      <div class="wy-side-nav-search">
+          <a href="../.." class="icon icon-home"> torchtitan-npu
+        </a>
+      </div>
+
+      <div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../AGENTS/">文档规则</a>
+                </li>
+              </ul>
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../architecture/">torchtitan-npu 架构边界</a>
+                </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Community</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../community/governance/">社区治理</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Developer guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/checkpoint/">Checkpoint 使用指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Feature guides</span></p>
+              <ul class="current">
+                  <li class="toctree-l1"><a class="reference internal" href="../activation_offload/">FullAC 激活卸载</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
+    <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_1">启动训练</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#launcher">公共 launcher</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#_2">三种图执行模式</a>
+    </li>
+        </ul>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#graphtrainer">上游 GraphTrainer 能力</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#dsv41">DSV4.1 支持</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">支持范围与限制</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">相关文档</a>
+    </li>
+    </ul>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer_recompute/">DeepSeek-V4 GraphTrainer 激活重计算</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_lora/">DeepSeek-V4 LoRA 微调</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fused_ops/">融合算子接入指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">User guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/installation/">软件安装</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/quickstart/">快速上手</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+              </ul>
+      </div>
+    </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap">
+      <nav class="wy-nav-top" role="navigation" aria-label="Mobile navigation menu">
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../..">torchtitan-npu</a>
+        
+      </nav>
+      <div class="wy-nav-content">
+        <div class="rst-content"><div role="navigation" aria-label="breadcrumbs navigation">
+  <ul class="wy-breadcrumbs">
+    <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
+          <li class="breadcrumb-item">Feature guides</li>
+      <li class="breadcrumb-item active">DeepSeek-V4.1 GraphTrainer 编译路径适配</li>
+    <li class="wy-breadcrumbs-aside">
+    </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+            <div class="section" itemprop="articleBody">
+              
+                <h1 id="deepseek-v41-graphtrainer">DeepSeek-V4.1 GraphTrainer 编译路径适配</h1>
+<p>GraphTrainer 将模型前向、loss 和反向捕获为联合 FX 图，使分片通信、激活重计算与 MoE 通信重叠能够在图内优化。本仓基于 TorchTitan v0.4.0，为 DeepSeek-V4.1（DSV4.1）的纯文本与单图多模态模型提供 GraphTrainer recipe。</p>
+<h2 id="_1">启动训练</h2>
+<h3 id="launcher">公共 launcher</h3>
+<p>安装配套依赖并准备 tokenizer 后，从仓库根目录启动 A3 八卡纯文本配置：</p>
+<pre><code class="language-bash">export ASCEND_SET_ENV_PATH=/path/to/cann/set_env.sh
+export HF_ASSETS_PATH=/path/to/DeepSeekV41_tokenizer
+export TORCHTITAN_DIR=/path/to/torchtitan
+export PYTHONPATH=&quot;${TORCHTITAN_DIR}:${PYTHONPATH:-}&quot;
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+
+MODULE=torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1 \
+CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3 \
+bash scripts/run_train.sh
+</code></pre>
+<p><code>ASCEND_SET_ENV_PATH</code> 用于指定 CANN 环境脚本，需导出给 launcher；未设置时优先查找 <code>/usr/local/Ascend/cann/set_env.sh</code>，再尝试其他标准安装路径。<code>HF_ASSETS_PATH</code> 用于 tokenizer 等模型资产，其压缩词表必须与 Host Engram 配置匹配；设置该路径本身不等于加载模型权重。</p>
+<p>调试 recipe 位于 <a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4_1.py">tests/graph_trainer/deepseek_v4_1.py</a>，共用同一个工厂：</p>
+<table>
+<thead>
+<tr>
+<th>配置函数</th>
+<th>模态</th>
+<th>默认量化训练</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3</code></td>
+<td>纯文本</td>
+<td>关闭</td>
+</tr>
+<tr>
+<td><code>graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal</code></td>
+<td>单图多模态</td>
+<td>关闭</td>
+</tr>
+<tr>
+<td><code>graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5</code></td>
+<td>纯文本</td>
+<td><code>all_block_fp8</code></td>
+</tr>
+<tr>
+<td><code>graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal</code></td>
+<td>单图多模态</td>
+<td><code>all_block_fp8</code></td>
+</tr>
+</tbody>
+</table>
+<p>默认 8 卡、4K、40 步、FSDP8/EP8，A3 使用 40 层 / 16 experts，A5 使用 40 层 / 24 experts。<code>num_tokens_per_train_step=-1</code> 由框架推导 token budget，保持每步一个 microbatch。层数、步数和其他训练字段在 Python recipe 中修改，配置组织见 <a href="../../torchtitan_npu_recipes/README.md">recipe 指南</a>。</p>
+<p>多模态使用同一模块，更换 <code>CONFIG</code> 和数据目录：</p>
+<pre><code class="language-bash">DATASET=cc12m-test \
+DATASET_PATH=tests/assets/cc12m_test \
+PACKING_BUFFER_SIZE=0 \
+MODULE=torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1 \
+CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal \
+bash scripts/run_train.sh
+</code></pre>
+<h3 id="_2">三种图执行模式</h3>
+<p>在返回配置前修改 <code>config.compile</code>：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th><code>ep_overlap.enabled</code></th>
+<th><code>pass_pipeline</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>基础 GraphTrainer</td>
+<td><code>False</code></td>
+<td><code>mutation-functionalization</code></td>
+</tr>
+<tr>
+<td>EP overlap</td>
+<td><code>True</code></td>
+<td><code>mutation-functionalization</code></td>
+</tr>
+<tr>
+<td>Auto Overlap（默认）</td>
+<td><code>True</code></td>
+<td><code>mutation-functionalization+npu_auto_overlap</code></td>
+</tr>
+</tbody>
+</table>
+<p>三种模式保留相同的模型、Host Engram 和优化器配置。Auto Overlap 在正式训练前执行候选图校准，首步耗时包含抓图、校准及编译。</p>
+<h2 id="graphtrainer">上游 GraphTrainer 能力</h2>
+<p>DSV4.1 复用上游图训练设施，而不是另建训练循环：</p>
+<ul>
+<li><strong>联合图捕获</strong>：在 FakeTensor 模式下捕获前向、loss 与反向，反向计算显式进入 FX 图。</li>
+<li><strong>SimpleFSDP</strong>：以可追踪的 DTensor 操作表达参数 AllGather 与梯度 ReduceScatter，集合通信参与 graph pass 调度。</li>
+<li><strong>图级激活重计算</strong>：由 memory policy 决定激活保存和重算；本仓 DSV4.1 recipe 选择 <code>memory_policy="full"</code>。</li>
+<li><strong>EP overlap 与 pass pipeline</strong>：通过 MoE chunk 边界标注识别通信和计算区域，本仓 Auto Overlap 在此基础上测量候选图并调整调度。</li>
+</ul>
+<p>NPU recipe 显式设置 <code>disable_passes=["cudagraph_pass"]</code>，不启用上游 CUDA Graph capture。DSV4.1 的并行支持范围不等同于上游 GraphTrainer 的所有组合。</p>
+<h2 id="dsv41">DSV4.1 支持</h2>
+<p>图训练 recipe 复用 DSV4.1 的模型和优化器配置，接入上游 GraphTrainingEngine，并提供以下能力：</p>
+<ul>
+<li><strong>文本与单图多模态</strong>：保留跨层稀疏注意力和 Lightning Indexer 训练逻辑，多模态路径支持视觉编码、图像特征对齐和图像 token 路由。</li>
+<li><strong>MoE 通信重叠</strong>：支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap；多模态的图像 mask 与 token 一起切分。</li>
+<li><strong>Torch Host Engram</strong>：与 FSDP2 一样默认开启，CPU 表使用独立 SparseAdam，稠密参数使用 Muon / AdamW。候选图校准与正式训练的稀疏梯度状态隔离。</li>
+</ul>
+<p>调试配置默认将每个 hash head 的目标表行数缩为 <code>100000</code>，可通过 <code>TORCHTITAN_ENGRAM_TABLE_ROWS</code> 调整。该设置保留 N-gram、head 数、embedding width 和 tokenizer compression 规则；完整表及优化器状态需要另行评估主机内存。</p>
+<p>配置入口见 <a href="../../torchtitan_npu_recipes/graph_trainer/deepseek_v4_1.py">GraphTrainer recipe</a>。通信重叠原理见 <a href="../graph_trainer_ep_overlap/">EP overlap</a> 和 <a href="../graph_trainer_auto_overlap/">Auto Overlap</a>。</p>
+<h2 id="_3">支持范围与限制</h2>
+<table>
+<thead>
+<tr>
+<th>能力</th>
+<th>当前范围与限制</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>并行拓扑</td>
+<td>当前仅验证 <code>FSDP = EP</code>、<code>TP = CP = PP = 1</code>。<code>CP</code> 场景未适配。</td>
+</tr>
+<tr>
+<td>梯度累积</td>
+<td>默认只使用一个 microbatch，TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合使用。</td>
+</tr>
+<tr>
+<td>多模态</td>
+<td>每个 microbatch 仅一张图。符号 patch 维已有实现，不代表所有分辨率组合与连续变分辨率回放都已验证。</td>
+</tr>
+<tr>
+<td>Host Engram</td>
+<td>默认开启原生 Torch Host lookup，CPU 表使用 SparseAdam；暂不支持 ElasticBuffer 后端，发布规模表及图路径 checkpoint 保存恢复尚未验证。</td>
+</tr>
+</tbody>
+</table>
+<p>当前已验证 A3 八卡裁层模型的短步功能；A5 FP8、完整模型精度和长期稳定性仍需分别验收。</p>
+<h2 id="_4">相关文档</h2>
+<ul>
+<li><a href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap</a>。</li>
+<li><a href="../graph_trainer_auto_overlap/">GraphTrainer Auto Overlap</a>。</li>
+<li><a href="../../torchtitan_npu_recipes/README.md">Recipe 组织与公共 launcher</a>。</li>
+</ul>
+              
+            </div>
+          </div><footer>
+    <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
+        <a href="../deepseek_sft/" class="btn btn-neutral float-left" title="DeepSeek V4 系列 SFT"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../deepseek_v4_1_lora/" class="btn btn-neutral float-right" title="DeepSeek-V4.1 LoRA">Next <span class="icon icon-circle-arrow-right"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <!-- Copyright etc -->
+  </div>
+
+  Built with <a href="https://www.mkdocs.org/">MkDocs</a> using a <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+</footer>
+          
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <div class="rst-versions" role="note" aria-label="Versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    
+    
+      <span><a href="../deepseek_sft/" style="color: #fcfcfc">&laquo; Previous</a></span>
+    
+    
+      <span><a href="../deepseek_v4_1_lora/" style="color: #fcfcfc">Next &raquo;</a></span>
+    
+  </span>
+</div>
+    <script src="../../js/jquery-3.6.0.min.js"></script>
+    <script>var base_url = "../..";</script>
+    <script src="../../js/theme_extra.js"></script>
+    <script src="../../js/theme.js"></script>
+    <script>
+        jQuery(function () {
+            SphinxRtdTheme.Navigation.enable(true);
+        });
+    </script>
+
+</body>
+</html>

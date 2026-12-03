@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -153,23 +155,17 @@
     </li>
     </ul>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -211,27 +207,27 @@
               
                 <h1 id="graphtrainer-npu-auto-overlap">GraphTrainer NPU Auto Overlap</h1>
 <p>NPU Auto Overlap 用于 TorchTitan GraphTrainer 的双 chunk MoE 通信掩盖自动调度。它在 NPU 上测量计算和通信耗时，再以依赖安全、跨 rank 一致为约束重排图，使双 chunk 的计算和通信互相掩盖。</p>
-<p>该特性复用原生 EP overlap 的切图、process-group 隔离、结构校验和符号 shape 处理，将 <code>ep_overlap_schedule_pass</code> 的固定调度替换为基于实测 cost 的自动调度。使用时需要：</p>
+<p>该特性复用原生 EP overlap 的 eager chunking、process-group 隔离和结构校验，将 <code>ep_overlap_schedule_pass</code> 的固定调度替换为基于实测 cost 的自动调度。使用条件如下。</p>
 <ol>
 <li>设置 <code>TORCHINDUCTOR_USE_TORCH_PROFILER_BENCHMARKER=1</code>；</li>
 <li>设置 <code>TORCHINDUCTOR_USE_EXPERIMENTAL_BENCHMARKER=0</code>；</li>
 <li>开启 EP overlap，并选择对应的 Auto Overlap pipeline。</li>
 </ol>
-<p>完整配置参考 <a href="../../examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3_graphtrainer.sh"><code>deepseek_v4_flash_8p_cpt_4k_a3_graphtrainer.sh</code></a>：该脚本同时设置 EP overlap、两个 Inductor benchmark 环境变量和 NPU auto overlap pipeline。</p>
+<p><a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L103">A3 八卡 GraphTrainer 配方</a> 在图配置中启用 EP overlap 和 NPU Auto Overlap pipeline。两个 Inductor benchmark 环境变量需在进程启动前设置。</p>
 <h2 id="1">1. 整体流程</h2>
 <h3 id="11-ep-overlap">1.1 与原生 EP overlap 的关系</h3>
-<p>原生 EP overlap 将目标 MoE 区域切成两个 chunk，并以固定规则重排节点。NPU Auto Overlap 保留切图结果，等动态 shape 具体化后再根据 NPU 实测 cost 调度：</p>
+<p>TorchTitan v0.4.0 在 FX 捕获之前包装 MoE forward，将输入分成两个 chunk。捕获联合图后，<code>populate_eager_chunk_metadata_pass</code> 读取切分标注并生成调度所需的 chunk metadata。</p>
 <pre><code class="language-text">原生 EP overlap
-  chunk metadata -&gt; EP chunk -&gt; 固定调度 -&gt; shape 具体化 -&gt; 后续编译
+  eager chunking -&gt; FX 捕获 -&gt; chunk metadata -&gt; 固定调度 -&gt; 后续编译
 
 NPU Auto Overlap
-  chunk metadata -&gt; EP chunk -&gt; EP 结构校验 -&gt; shape 具体化 -&gt; 自动调度 -&gt; 后续编译
+  eager chunking -&gt; FX 捕获 -&gt; chunk metadata -&gt; EP 结构校验 -&gt; 自动调度 -&gt; 后续编译
 </code></pre>
 <p>启用时，pipeline 组合逻辑执行以下操作：</p>
 <ol>
 <li>从完整的原生 GraphTrainer pipeline 开始。</li>
 <li>将原生 EP 调度 pass 替换为结构校验的 <code>ep_overlap_validate_pass</code>，不应用原生固定调度。</li>
-<li>在 EP chunk shape 具体化之后插入 NPU Auto Overlap pass。</li>
+<li>在结构校验后运行 <code>npu_moe_auto_overlap_pass</code>。这两个 pass 占用原固定调度的位置，均在 chunk metadata 生成之后。</li>
 <li>保持其他 pass 的内容和相对顺序不变。</li>
 </ol>
 <p>如果必要的 EP pass 缺失、目标 pass 重复，或者当前正在加载预编译产物，则不改写 pipeline。</p>
@@ -260,7 +256,6 @@ NPU Auto Overlap
 <li>使用统一的符号 fallback 值，会使 dispatch、combine、GMM 和 permutation 的 workload 彼此不匹配。</li>
 </ul>
 <p>Auto Overlap 采用负载均衡假设：保留可确定的总 token 数，并将 routed tokens 尽量均匀分配给 experts 和 EP ranks，使同一 chunk 内的通信和计算看到一致、合法的 workload。</p>
-<p>这里的负载均衡只是 benchmark 输入的构造假设，不等于 <code>--debug.moe-force-load-balance</code> 调试开关；仓内 GraphTrainer 脚本默认不配置该开关，需要均衡路由时在命令行显式追加。</p>
 <h3 id="22">2.2 计算算子</h3>
 <p>普通计算节点从 FakeTensor metadata 恢复 shape、stride、dtype、device 和非 tensor 参数，并生成相同布局的随机 tensor。只有纯函数、输入 metadata 完整且 tensor 值不决定算子合法性的节点才使用通用物化；包含 index、mask、offset 或 split 信息的整数/布尔 tensor 不会被任意随机化。</p>
 <p>MoE 中两类动态算子使用专门输入构造：</p>
@@ -296,7 +291,7 @@ NPU Auto Overlap
 <p>同一 chunk 的 dispatch token 总量也用于 GMM 和 permutation，避免各算子独立固化动态 shape 后得到互相矛盾的 workload。</p>
 <p>CANN 路径会先按 workload 去重和查询缓存，再逐个测量缺失的通信签名。每次样本取通信组内最慢 rank，最后对多次样本取中位数，从而表示一次通信的全局完成时间。</p>
 <h3 id="24-cost-rank">2.4 单算子 cost 的跨 rank 对齐</h3>
-<p>首轮 benchmark 基于尚未调度的 MoE 区域。非均匀切分可能引入 rank 独有的节点，为此，每个本地节点使用不依赖本地编号的语义 key，信息包含：</p>
+<p>首轮 benchmark 基于尚未调度的 MoE 区域。因为非均匀切分可能引入 rank 独有的节点，为此，每个本地节点使用不依赖本地编号的语义 key，信息包含：</p>
 <ul>
 <li>计算节点使用所在 MoE region、前向/反向、chunk、module scope、算子类型、输入/输出 tensor metadata，以及相同签名的出现次序；</li>
 <li>通信节点额外使用逻辑通信组序号、通信类型和 count/dispatch/combine 角色。</li>
@@ -314,7 +309,7 @@ NPU Auto Overlap
 <p>这些 cost 不是单算子的硬件延迟，而是当前训练 schedule 中的设备侧测量，更适合用来校准下一轮调度。</p>
 <h3 id="32">3.2 校准执行</h3>
 <p>每轮校准复用模型和首个 batch，不额外消耗 dataloader 数据。执行前复制输入 tensor，执行后恢复模型 buffer 和 CPU/NPU RNG 状态；不修改 parameter 或 gradient。</p>
-<p>在整图 profiling 采集前，各卡会进行同步并 warmup，之后再执行被测整图。</p>
+<p>在整图 profiling 采集前，各卡会对进行同步并 warmup，之后再执行被测整图。</p>
 <h3 id="33-cann-cost">3.3 CANN cost 获取</h3>
 <p>整图 profiling 不向 FX 图插入逐节点 marker，而是：</p>
 <ol>
@@ -324,7 +319,7 @@ NPU Auto Overlap
 <li>通信节点使用对应 HCOM 活动的完成耗时。</li>
 </ol>
 <h3 id="34-cost-rank">3.4 cost 跨 rank 对齐</h3>
-<p>每个本地节点使用与 <a href="#24-单算子-cost-的跨-rank-对齐">2.4 节</a>相同的语义信息作为 key，各 rank 交换“语义 key → cost”映射。只有所有 ranks 都存在的 key 才采用本轮整图 cost，并取各 rank 的最小值；仅部分 ranks 测得的节点统一回退到上一轮，避免下一轮调度因 cost 来源不同而分叉。通信执行前还会校验每个逻辑通信组中的通信类型和数量，防止不一致的通信图进入校准执行。</p>
+<p>每个本地节点使用同 <a href="#24-单算子-cost-的跨-rank-对齐">2.4 节</a>的语义信息作为 key，各 rank 交换“语义 key -&gt; cost”映射。只有所有 ranks 都存在的 key 才采用本轮整图 cost，并取各 rank 的最小值；仅部分 ranks 测得的节点统一回退到上一轮，避免下一轮调度因 cost 来源不同而分叉。通信执行前还会校验每个逻辑通信组中的通信类型和数量，防止不一致的通信图进入校准执行。</p>
 <h2 id="4">4. 自动调度</h2>
 <h3 id="41-cost-model">4.1 调度范围与 cost model</h3>
 <p>调度仅针对双 chunk MoE 区域。调度范围包括两个 chunk body，以及同一 MoE 内会影响 overlap 的共享计算，例如未归入任一 chunk 的权重转换。</p>
@@ -366,7 +361,7 @@ chunk 1: count1 -&gt; D2H2 async -&gt; D2H3 sync -&gt; dispatch1
 <li>第一段通信完成后会解锁多少后续计算；</li>
 <li>避免重复计算两个候选共同的准备工作。</li>
 </ul>
-<p>只有所有 ranks 都认为交换合法，且跨 rank 平均收益为正，才接受交换，保证通信顺序相同。</p>
+<p>只有所有 ranks 都认为交换合法、且跨 rank 平均收益为正，才接受交换，保证通信顺序相同。</p>
 <p>确定好下个通信后，按如下优先级下发算子：</p>
 <table>
 <thead>
@@ -436,12 +431,13 @@ chunk 1: count1 -&gt; D2H2 async -&gt; D2H3 sync -&gt; dispatch1
 </ul>
 <p>非均匀切分可以使计算节点和 wait 的具体位置不同，但同一通信组内的通信 launch 顺序必须一致。</p>
 <h2 id="5">5. 调试与实现索引</h2>
-<p>设置 <code>--compile.debug-graph-passes</code> 后，除原生 graph pass 调试信息外，auto overlap 还会：</p>
+<p>在 Python recipe 返回的 NPU GraphTrainer 配置上设置 <code>config.npu_auto_overlap_debug = True</code> 可开启以下诊断。该字段默认关闭。</p>
 <ul>
 <li>保留内部 CANN profiling 目录，位于 <code>$TMPDIR</code> 或系统临时目录；</li>
-<li>保存自动调度前后的可读 FX 图，位于 <code>./fx_graphs/</code> 目录；</li>
+<li>在 <code>./fx_graphs/</code> 下为每个 rank 保存 <code>auto_overlap_before_rank&lt;N&gt;.py</code> 和 <code>auto_overlap_after_rank&lt;N&gt;.py</code>；</li>
 <li>日志打印单算子本地/对齐 cost、整图应用 cost 和逐步调度决策。</li>
 </ul>
+<p>需要查看整个 pass pipeline 时，可用 <code>TORCH_TRACE</code> 采集并使用 <code>tlparse</code> 查看上游记录的各 pass 前后 FX 图。</p>
 <p>相关代码：</p>
 <table>
 <thead>
@@ -487,7 +483,7 @@ chunk 1: count1 -&gt; D2H2 async -&gt; D2H3 sync -&gt; dispatch1
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
         <a href="../fused_ops/" class="btn btn-neutral float-left" title="融合算子接入指南"><span class="icon icon-circle-arrow-left"></span> Previous</a>
-        <a href="../graph_trainer_cv_parallel/" class="btn btn-neutral float-right" title="DeepSeek-V4 batch 双流调度">Next <span class="icon icon-circle-arrow-right"></span></a>
+        <a href="../graph_trainer_ep_overlap/" class="btn btn-neutral float-right" title="GraphTrainer EP overlap 适配">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
   <hr/>
@@ -513,7 +509,7 @@ chunk 1: count1 -&gt; D2H2 async -&gt; D2H3 sync -&gt; dispatch1
       <span><a href="../fused_ops/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
-      <span><a href="../graph_trainer_cv_parallel/" style="color: #fcfcfc">Next &raquo;</a></span>
+      <span><a href="../graph_trainer_ep_overlap/" style="color: #fcfcfc">Next &raquo;</a></span>
     
   </span>
 </div>

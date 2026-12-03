@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -101,23 +103,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -130,23 +126,17 @@
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">快速上手</a>
     <ul class="current">
-    <li class="toctree-l2"><a class="reference internal" href="#_2">数据准备</a>
-    </li>
-    <li class="toctree-l2"><a class="reference internal" href="#cann">配置 CANN 环境变量</a>
-    </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_3">启动训练任务</a>
+    <li class="toctree-l2"><a class="reference internal" href="#deepseek-v4-flash">DeepSeek-V4-Flash 单卡训练</a>
         <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#_4">单卡训练任务</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#8-ep8">单机 8 卡 EP8 训练任务</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#deepseek-v4-torchao-npu">DeepSeek-V4 TorchAO-NPU 低精度训练</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#deepseek-v41-torchao-npu">DeepSeek-V4.1 TorchAO-NPU 低精度训练</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#rank">排查启动报错：查看更多 rank 日志</a>
+    <li class="toctree-l3"><a class="reference internal" href="#_2">验证训练结果</a>
     </li>
         </ul>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#qwen-27b-sft">Qwen 27B 文本 SFT</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#deepseek-v41-flash">查看 DeepSeek-V4.1-Flash 多模态配置</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">集成和数值验证</a>
     </li>
     </ul>
                   </li>
@@ -178,203 +168,40 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="_1">快速上手</h1>
-<p>参考 <a href="../installation/">软件安装</a> 准备环境后，进入 <code>torchtitan-npu</code> 仓库根目录。除另有说明外，本文中的相对路径和命令均以仓库根目录为基准。本文先以 DeepSeek V3 说明通用启动方式，再给出 DeepSeek-V4/V4.1 多卡训练和 TorchAO-NPU 低精度训练入口。</p>
-<h2 id="_2">数据准备</h2>
-<ol>
-<li>使用仓库预置的 DeepSeek V3 Tokenizer，目录为 <code>tests/assets/deepseek_v3/</code>，单卡默认命令会直接使用该目录，无需额外下载。</li>
-</ol>
-<pre><code class="language-text">tests/assets/deepseek_v3/
-├── tokenizer.json
-└── tokenizer_config.json
+<p>先按<a href="../installation/">安装指南</a>准备 TorchTitan 0.4.0 环境并加载 CANN。从仓库根目录选择以下示例。如需指定 CANN 环境脚本，设置 <code>ASCEND_SET_ENV_PATH</code>。</p>
+<p><a id="deepseek-v4-flash"></a></p>
+<h2 id="deepseek-v4-flash">DeepSeek-V4-Flash 单卡训练</h2>
+<p>单卡训练默认使用仓内的 <code>tests/assets/c4_test/data.json</code>。运行前，在<a href="../../torchtitan_npu_recipes/tests/models/deepseek_v4.py">配置函数 <code>deepseek_v4_flash_1p_2k</code></a> 中，将 <code>hf_assets_path</code> 设为实际的 DeepSeek-V4-Flash tokenizer 目录。首次短测可将 <code>steps</code> 从默认的 100 调为 2。</p>
+<p>从仓库根目录打印配置，确认 <code>hf_assets_path</code> 指向已准备好的 tokenizer，<code>training.max_context_length</code> 为 2048，<code>training.steps</code> 与预期一致，再启动训练。</p>
+<pre><code class="language-bash">(
+  export MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4
+  export CONFIG=deepseek_v4_flash_1p_2k NGPU=1
+  bash scripts/run_train.sh --print-config &amp;&amp; bash scripts/run_train.sh
+)
 </code></pre>
-<p>如需使用其他 Tokenizer，修改单卡命令中的 <code>--hf-assets-path</code>。</p>
-<ol>
-<li>准备数据集。</li>
-</ol>
-<p>已在 <code>tests/assets/c4_test/</code> 中预置 <code>c4_test</code> 测试数据集，单卡命令直接使用该目录，无需额外下载。</p>
-<p>使用其他数据集时，需同时修改单卡命令中的 <code>--dataloader.dataset</code> 和 <code>--dataloader.dataset-path</code>。</p>
-<h2 id="cann">配置 CANN 环境变量</h2>
-<p>当 CANN 安装在其他目录时，推荐通过 <code>ASCEND_SET_ENV_PATH</code> 指定 <code>set_env.sh</code> 的路径，并将其传给脚本：</p>
-<pre><code class="language-bash">ASCEND_SET_ENV_PATH=/path/to/ascend-toolkit/set_env.sh \
-  bash scripts/run_train.sh
+<h3 id="_2">验证训练结果</h3>
+<p>首次运行会编译算子扩展，随后在终端和 <code>logs/</code> 中的本次训练日志输出每步的 <code>loss</code> 和 <code>grad_norm</code>。确认第 1、2 步均出现，两项指标均为有限值，训练命令以状态码 0 退出。自定义训练配置见<a href="../../developer_guides/python_recipes/">配置组合指南</a>。</p>
+<p><a id="qwen-27b-sft"></a></p>
+<h2 id="qwen-27b-sft">Qwen 27B 文本 SFT</h2>
+<p>以 Qwen3.5-27B 为例，默认使用 16 张 NPU。按<a href="../../torchtitan_npu/models/qwen3_5/README.md#1-安装训练环境">Qwen 训练环境说明</a>准备依赖和编译器。将 <code>/models/Qwen3.5-27B</code> 替换为包含官方权重、tokenizer 和 chat template 的本地 HF 目录。以下命令使用<a href="../../tests/assets/qwen3_5/alpaca.jsonl">仓内对话样本</a>，输出目录请选择本次短测的新目录。</p>
+<pre><code class="language-bash">bash examples/qwen3_5/run_qwen_sft.sh \
+  --hf-assets-path /models/Qwen3.5-27B \
+  --dataset-path tests/assets/qwen3_5/alpaca.jsonl \
+  --output-dir ./outputs/qwen-alpaca-smoke \
+  --smoke-test
 </code></pre>
-<p>未设置该变量时，<code>scripts/run_train.sh</code> 会自动按以下顺序查找可用的 <code>set_env.sh</code>：</p>
-<pre><code class="language-text">/usr/local/Ascend/cann/set_env.sh
-/usr/local/Ascend/ascend-toolkit/set_env.sh
-/home/developer/Ascend/ascend-toolkit/set_env.sh
+<p><code>--smoke-test</code> 执行一个优化步。确认日志中第 1 步的 loss 为有限值，且命令以状态码 0 退出。Qwen3.6 和 Qwen3.8 的模板、loss mask 及长上下文配置见 <a href="../../torchtitan_npu/models/qwen3_5/README.md">Qwen 模型指南</a>。</p>
+<p><a id="deepseek-v41-config"></a></p>
+<h2 id="deepseek-v41-flash">查看 DeepSeek-V4.1-Flash 多模态配置</h2>
+<p>将 <code>HF_ASSETS_PATH</code> 指向实际的 DeepSeek-V4.1-Flash 模型资产目录。</p>
+<pre><code class="language-bash">HF_ASSETS_PATH=/path/to/deepseek-v4.1-tokenizer \
+MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
+CONFIG=deepseek_v4_1_debugmodel_multimodal NGPU=1 \
+  bash scripts/run_train.sh --print-config
 </code></pre>
-<p>无需在当前 shell 中重复执行 <code>source</code>。</p>
-<h2 id="_3">启动训练任务</h2>
-<p>DeepSeek V3 单卡训练任务可直接使用 <code>scripts/run_train.sh</code> 启动。<code>scripts/run_train.sh</code> 默认使用 1 张 NPU 和 <code>deepseek_v3_debugmodel</code> 配置，并把额外命令行参数原样透传给训练入口。</p>
-<p>使用 DeepSeek-V4 Flash TorchFT 遗言功能时，先独立启动 Lighthouse 与遗言 service，再为各 replica 配置凭据及 <code>--fault-tolerance.last-words.enable</code>。训练入口仍使用普通 torchrun，<code>NGPU</code> 表示当前节点为该 replica 启动的进程数；配置见 <a href="../../feature_guides/torchft_last_words/#启动方式">TorchFT 遗言指南</a>。</p>
-<p>每个 replica 的 FSDP/EP 分片跨机器时，在该 replica 的每个节点分别启动 <code>run_train_multinodes.sh</code>，在各节点设置相同的 <code>NODE_IPS</code>（仅列出该 replica 的节点 IP，按节点顺序排列）和 <code>MASTER_PORT</code>。脚本按本机 IP 在列表中的位置计算 <code>NODE_RANK</code>，默认以首节点为 <code>MASTER_ADDR</code>。遗言 service 只协调一次保存，不托管节点进程、不重新拉起训练或替换失败的 writer；拓扑示例见同一指南。</p>
-<h3 id="_4">单卡训练任务</h3>
-<p>以下示例在默认配置上显式启用实数 RoPE 兼容实现，避免对复数 RoPE cache 进行位置索引：</p>
-<pre><code class="language-bash">NGPU=1 \
-bash scripts/run_train.sh \
-  --hf-assets-path tests/assets/deepseek_v3 \
-  --dataloader.dataset c4_test \
-  --dataloader.dataset-path tests/assets/c4_test \
-  --training.local-batch-size 1 \
-  --training.seq-len 2048 \
-  --training.steps 5 \
-  --override.imports torchtitan_npu.override.common.rope.workaround
-</code></pre>
-<p>该 override 使用预展开的实数 cos/sin cache 和 PyTorch 算子完成 RoPE，适用于复数位置索引受限的 NPU 环境。它与 <code>torchtitan_npu.override.common.rope.asc_complex</code> 不能同时启用；切换到其他模型或已有 override 组合时，需先核对匹配的配置类型与冲突条件，见 <a href="../../torchtitan_npu/override/README.md#common">RoPE override 说明</a>。</p>
-<blockquote>
-<p>[!NOTE]
-通用 launcher 配置项说明：
-- <code>ASCEND_SET_ENV_PATH</code>：可选，自定义 CANN <code>set_env.sh</code> 路径；设置后优先加载该文件。
-- <code>MODULE</code>：模型 Python 模块，默认为 <code>torchtitan.models.deepseek_v3</code>。
-- <code>CONFIG</code>：<code>torchtitan/models/deepseek_v3/config_registry.py</code> 中注册的配置函数，默认为 <code>deepseek_v3_debugmodel</code>。
-- <code>NGPU</code>：当前节点参与训练的 NPU 数量，默认为 <code>1</code>。
-- Tokenizer 和数据集由上述命令中的 CLI 参数指定；<code>scripts/run_train.sh</code> 不读取 <code>HF_ASSETS_PATH</code>、<code>DATASET</code> 或 <code>DATASET_PATH</code> 环境变量。
-- 脚本后的其他参数会原样传给 <code>torchtitan_npu.train</code>，可用于覆盖配置函数中的训练和并行参数。</p>
-</blockquote>
-<h3 id="8-ep8">单机 8 卡 EP8 训练任务</h3>
-<p>直接复用 DeepSeek-V4 单机 8 卡示例脚本。该脚本默认使用 8 卡、EP8/DP8 并行配置和 <code>deepseek_v4_flash_43layers_16experts</code> 模型配置，并读取仓库预置的 <code>tests/assets/c4_test</code> 数据集。</p>
-<p>运行前需准备与 DeepSeek-V4 配套的 Tokenizer。<a href="https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/commit/a7aaed80dd2df27620eb534454253ea25eb11c7a">DeepSeek-V4-Flash 官方发布版本</a> 提供了该入口所需的 <code>tokenizer.json</code> 和 <code>tokenizer_config.json</code>。先按 <a href="https://huggingface.co/docs/huggingface_hub/guides/cli#getting-started">Hugging Face CLI 安装说明</a> 准备 <code>hf</code> 命令，再从仓库根目录执行以下命令，仅下载这两个文件，不下载模型权重：</p>
-<pre><code class="language-bash">export HF_ASSETS_PATH=&quot;$PWD/downloads/DeepSeek-V4-Flash-tokenizer&quot;
-hf download deepseek-ai/DeepSeek-V4-Flash \
-  tokenizer.json tokenizer_config.json \
-  --revision a7aaed80dd2df27620eb534454253ea25eb11c7a \
-  --local-dir &quot;$HF_ASSETS_PATH&quot;
-</code></pre>
-<p><code>HF_ASSETS_PATH</code> 指向直接包含这两个文件的目录；使用已有下载时，将其设为实际目录。目录路径不要包含空格。保持该环境变量已导出，在同一 shell 中启动：</p>
-<pre><code class="language-bash">bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
-  --training.steps 5
-</code></pre>
-<p>如仅需检查启动流程，可从仓库根目录使用预置的测试 Tokenizer，无需下载：</p>
-<pre><code class="language-bash">HF_ASSETS_PATH=tests/assets/deepseek_v3 \
-bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
-  --training.steps 5
-</code></pre>
-<blockquote>
-<p>[!WARNING]
-此替代命令仅用于 smoke 检查。<code>tests/assets/deepseek_v3</code> 是测试用 Tokenizer，其词表和文本编码不代表 DeepSeek-V4，不能用于正式训练。即使 8 张设备可见、进程退出码为 <code>0</code>，或 rank 0 输出 <code>aux_loss</code>，也不能据此证明 V4 资产兼容、训练有效、模型质量或 checkpoint 有效性。</p>
-</blockquote>
-<p>DeepSeek-V4 的 SMLA 融合路径和 TND 数据约定见 <a href="../../feature_guides/deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>。</p>
-<h3 id="deepseek-v4-torchao-npu">DeepSeek-V4 TorchAO-NPU 低精度训练</h3>
-<p>先按<a href="../installation/#4-安装-torchao-npu可选">软件安装</a>安装仓内适配包，或将
-<code>torchao_npu</code> 源码的父目录加入 <code>PYTHONPATH</code>。随后在普通训练命令后显式增加量化 CLI：</p>
-<blockquote>
-<p>[!NOTE]
-当前低精度训练仅支持 A5（Ascend 950）硬件。</p>
-</blockquote>
-<pre><code class="language-bash">HF_ASSETS_PATH=/path/to/DeepSeek-V4-Flash \
-bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
-  --training.steps 5 \
-  --extension.quantization.enable-quantized-training \
-  --extension.quantization.recipe all_block_fp8
-</code></pre>
-<p>源码方式示例：</p>
-<pre><code class="language-bash">python3 -m pip install torchao==0.17.0
-export PYTHONPATH=&quot;/path/to/custom/parent${PYTHONPATH:+:${PYTHONPATH}}&quot;
-</code></pre>
-<p>自定义目录必须直接包含 <code>torchao_npu/__init__.py</code>；使用仓内源码时，对应目录为
-<code>&lt;torchtitan-npu&gt;/experiments/torchao-npu</code>。单机和多机示例分别调用
-<code>scripts/run_train.sh</code> 和 <code>scripts/run_train_multinodes.sh</code>，脚本只透传量化 CLI。
-未设置
-<code>--extension.quantization.enable-quantized-training</code> 时，仍使用高精度训练。</p>
-<p>该入口复用 torchtitan 的预训练/续训练循环，并不表示已经提供 SFT 专用数据处理或训练入口。</p>
-<p>启用低精度训练时，每个节点需使用
-A5（Ascend 950）硬件，安装相同版本的 <code>torchao_npu</code> 及其依赖，并执行相同命令；
-<code>NODE_IPS</code> 的顺序决定节点 rank：</p>
-<pre><code class="language-bash">NODE_IPS=your_ip1,your_ip2,... \
-HF_ASSETS_PATH=/path/to/DeepSeekV4_tokenizer \
-CKPT_SAVE_LOAD_PATH=/path/to/save_ckpt \
-CKPT_INIT_LOAD_PATH=/path/to/init_load_ckpt \
-bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a3.sh \
-  --extension.quantization.enable-quantized-training \
-  --extension.quantization.recipe all_block_fp8 \
-  --training.steps 5
-</code></pre>
-<p>常用低精度配置如下，均位于 <code>--extension.quantization</code> 下；表中参数和布尔开关省略该公共前缀：</p>
-<table>
-<thead>
-<tr>
-<th>参数</th>
-<th>选项</th>
-<th>用途</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>enable-quantized-training</code></td>
-<td><code>--enable-quantized-training</code> / <code>--no-enable-quantized-training</code></td>
-<td>启用或关闭低精度训练，默认关闭。</td>
-</tr>
-<tr>
-<td><code>recipe</code></td>
-<td>DeepSeek: <code>all_mxfp8</code>、<code>mix</code>、<code>all_block_fp8</code>、<code>all_hif8</code>；Qwen3.5: <code>W4A8_MXFP</code>、<code>W8A8_MXFP8</code></td>
-<td>DeepSeek 选择 MXFP8/Block FP8/HiF8 recipe；Qwen3.5 两个 recipe 仅支持 dense 模型，不支持 MoE 模型或 shared experts，也不量化视觉编码器；激活为 MXFP8，<code>W4A8_MXFP</code> 权重带 MXFP4 fake quant，<code>W8A8_MXFP8</code> 权重为 Block FP8。</td>
-</tr>
-<tr>
-<td><code>all-to-all-quant-format</code></td>
-<td><code>--all-to-all-quant-format mxfp8</code></td>
-<td>默认未设置。指定 <code>mxfp8</code> 时，对 EP dispatcher 的正向 dispatch 和 combine 反向启用 MXFP8 token 通信。要求低精度训练和 MX 兼容 recipe，支持 DeepEP 和 standard 两种通信方式，启用该配置时自动跟随高精度的通信方式。开启示例及限制见<a href="../../feature_guides/low_precision_training/#moe-all-to-all-低精度通信">MoE all-to-all 低精度通信</a>。</td>
-</tr>
-<tr>
-<td><code>enable-mxfp4-qat</code></td>
-<td><code>--enable-mxfp4-qat</code> / <code>--no-enable-mxfp4-qat</code></td>
-<td>为 DeepSeek routed expert 启用或关闭 MXFP4 QAT 约束，默认关闭；Qwen3.5 <code>W4A8_MXFP</code> 的 dense 权重不依赖该开关。</td>
-</tr>
-<tr>
-<td><code>li-quantization</code></td>
-<td><code>fp8</code>、<code>mxfp8</code>、<code>mxfp4</code>、<code>hif8</code></td>
-<td>选择 LI Q/K 的量化类型，默认不启用；DeepSeek-V4.1 仅支持 <code>mxfp4</code>。</td>
-</tr>
-<tr>
-<td><code>kv-norm-quantization.format</code></td>
-<td><code>mxfp8</code></td>
-<td>启用 DeepSeek-V4 KV Cache 的 MXFP8 量化。</td>
-</tr>
-<tr>
-<td><code>enable-fsdp-prequantize</code></td>
-<td><code>--enable-fsdp-prequantize</code> / <code>--no-enable-fsdp-prequantize</code></td>
-<td>在 FSDP all-gather 前预量化 Block FP8 权重，减少通信量，默认关闭。</td>
-</tr>
-<tr>
-<td><code>fsdp-prequantize-fqns</code></td>
-<td>FQN 后缀模式列表（默认 <code>None</code>）</td>
-<td>仅在 <code>enable-fsdp-prequantize</code> 下生效。白名单内的权重保留预量化、其余显式关闭；<code>None</code> 用 recipe 默认白名单，显式空表与开关开启冲突会报 <code>ValueError</code>。多个模式写在同一参数内并以英文逗号分隔（如 <code>.attention.wq_b,.attention.wo_a</code>）。命中权重的分片若不满足对齐约束，运行时立即报错终止（不静默回退）。</td>
-</tr>
-<tr>
-<td><code>enable-save-quant-codes</code></td>
-<td><code>--enable-save-quant-codes</code> / <code>--no-enable-save-quant-codes</code></td>
-<td>把量化矩乘算子（如 HiF8 路径上的 <code>npu_grouped_matmul</code>）的结果保留在 selective activation checkpointing 的保存边界内，backward 不再重新推导；具体算子列表见 <code>torchtitan_npu/extensions/adaptor/torchao/param_swaps.py</code> 的 <code>_QUANT_CODE_SAVE_OPS</code>。默认关闭，目前仅 <code>recipe=all_hif8</code> 接入了该开关。</td>
-</tr>
-<tr>
-<td><code>save-block-ops-level</code></td>
-<td><code>0</code>-<code>3</code>（默认 <code>0</code>）</td>
-<td>按等级把 NPU 自定义算子逐层加入 selective activation checkpointing 的 MUST_SAVE 列表，用显存换取 backward 更少重复计算；等级累加：<code>1</code> 为 MoE-routing，<code>2</code> 再加 attention，<code>3</code> 再加 mHC。</td>
-</tr>
-</tbody>
-</table>
-<h3 id="deepseek-v41-torchao-npu">DeepSeek-V4.1 TorchAO-NPU 低精度训练</h3>
-<p>DeepSeek-V4.1 复用上述 TorchAO-NPU 低精度入口，当前面向 A5（Ascend 950）硬件。Lightning Indexer 与稀疏 attention 量化的配置、组合、依赖和限制见<a href="../../feature_guides/low_precision_training/#deepseek-v41-li-与稀疏-attention-量化">低精度训练特性指南</a>。</p>
-<p>DeepSeek-V4.1 使用 <code>li-quantization=mxfp4</code> 启用 Lightning Indexer 量化，使用
-<code>enable-sparse-attention-quantization</code> 启用 KV source Compressor 与稀疏 attention 量化。
-稀疏 attention 量化可单独启用；启用 Lightning Indexer 量化时必须同时启用稀疏 attention
-量化。标准 A5 融合路径提供 BF16 fallback，<code>USE_GOLDEN=1</code> 不提供这些 fallback。启动日志中出现
-<code>Applied TorchAO-NPU quantization summary: {...}</code> 表示 recipe 已应用（<code>recipe</code> 字段为实际 recipe）。</p>
-<p>DeepSeek-V4.1 模型做 Block FP8 低精度预训练可运行以下脚本：</p>
-<pre><code class="language-bash">HF_ASSETS_PATH=/path/to/DeepSeek-V41_tokenizer \
-bash examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_cpt_4k_a5.sh
-</code></pre>
-<p>DeepSeek-V4.1 模型做 QAT 训练可运行以下脚本。该入口同时启用 routed expert MXFP4
-fake quant、Lightning Indexer 和稀疏 attention/KV source Compressor 量化：</p>
-<pre><code class="language-bash">HF_ASSETS_PATH=/path/to/DeepSeek-V41_tokenizer \
-bash examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_qat_4k_a5.sh
-</code></pre>
-<h3 id="rank">排查启动报错：查看更多 rank 日志</h3>
-<blockquote>
-<p>[!TIP]
-<code>scripts/run_train.sh</code> 默认只在控制台打印 <code>LOG_RANK=0</code>，即 rank 0 的日志。多卡任务异常退出但控制台没有具体 Python 报错时，可指定需要打印的 rank 后重新运行：</p>
-<p><code>bash
-export LOG_RANK=0,1,2,3</code></p>
-<p>排查完成后，可执行 <code>unset LOG_RANK</code> 恢复默认设置。</p>
-</blockquote>
+<p>命令打印配置后退出。检查 <code>hf_assets_path</code> 指向所选资产目录；需要启动训练时，去掉 <code>--print-config</code>。</p>
+<h2 id="_3">集成和数值验证</h2>
+<p>集成测试入口及用例定义见<a href="../../tests/integration_tests/README.md">集成测试指南</a>。训练组合的验证状态以实际执行结果为准；按<a href="../../developer_guides/numerical_alignment/">数值验证要求</a>比较固定 checkpoint 下未截断的 loss 与 grad_norm。</p>
               
             </div>
           </div><footer>

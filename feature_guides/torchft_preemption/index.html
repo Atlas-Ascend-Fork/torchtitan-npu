@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -101,23 +103,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">TorchFT 计划抢占</a>
     <ul class="current">
@@ -175,7 +171,7 @@
               
                 <h1 id="torchft">TorchFT 计划抢占</h1>
 <p>Ascend 上的同步 TorchFT 训练可以在运行中释放整个副本的 NPU，供其他任务使用。Lighthouse 根据申请的卡数和节点选择副本，在下一次 quorum 成员决策中移出目标实例并终止其 Manager。节点上的 launcher 负责清理该实例的本地进程，资源归还后重新拉起副本。幸存副本继续训练。</p>
-<p>以下以双机双副本为例。节点 <code>node-a</code> 运行 Lighthouse 和副本 0，节点 <code>node-b</code> 运行副本 1，每个副本使用本机的 0、1 号卡。将节点名替换为实际主机名，确认训练节点之间的 Manager、checkpoint 和 HCCL 通信可达。以下命令使用 Bash，从各自的 torchtitan-npu 仓库根目录执行。</p>
+<p>以下以双机双副本为例。节点 <code>node-a</code> 运行 Lighthouse 和副本 0，节点 <code>node-b</code> 运行副本 1，每个副本使用本机的 0、1、2、3 号卡。将节点名替换为实际主机名，确认训练节点之间的 Manager、checkpoint 和 HCCL 通信可达。以下命令使用 Bash，从各自的 torchtitan-npu 仓库根目录执行。</p>
 <h2 id="wheel">安装配套 wheel</h2>
 <p>在各节点激活可运行 DeepSeek-V4 Flash TorchFT 训练的 Python 和 CANN 环境，再安装与该环境匹配、包含 Lighthouse <code>POST /preemption</code> 接口的配套 torchft wheel。控制端和 Lighthouse 使用相同构建。<a href="https://github.com/chango9543/torchft/pull/1">配套 torchft 实现</a></p>
 <p>当前仓内补丁构建版本为 <code>0.2.0+preempt.2</code>，包含准备抢占期间的故障恢复修复。旧版 <code>0.2.0+preempt.1</code> 不包含此修复；仅更新 torchtitan-npu 源码不会更新已安装 wheel 中的 Rust 实现。按下一节构建新 wheel，分发到各节点安装，并重新启动 Lighthouse 和训练作业。</p>
@@ -216,57 +212,62 @@ mkdir -p &quot;$JOB_DIR&quot;
 <pre><code class="language-bash">export TORCHFT_PREEMPT_LAYOUT=&quot;$JOB_DIR/layout.json&quot;
 cat &gt; &quot;$TORCHFT_PREEMPT_LAYOUT&quot; &lt;&lt;'JSON'
 {
-  &quot;torchtitan_ft_0&quot;: {&quot;node-a&quot;: [0, 1]},
-  &quot;torchtitan_ft_1&quot;: {&quot;node-b&quot;: [0, 1]}
+  &quot;torchtitan_ft_0&quot;: {&quot;node-a&quot;: [0, 1, 2, 3]},
+  &quot;torchtitan_ft_1&quot;: {&quot;node-b&quot;: [0, 1, 2, 3]}
 }
 JSON
 torchft_lighthouse --bind node-a:29920 --min_replicas 1 --join_timeout_ms 5000
 </code></pre>
 <p>保持 Lighthouse 运行，在另一终端执行 <code>python "$CONTROL" status</code>。返回的 <code>layout</code> 应与文件内容一致。此时 <code>quorum</code> 可以为空。连接失败时检查监听地址和端口；HTTP 401 时核对 token；HTTP 404 时核对运行 Lighthouse 的 wheel 以及启动进程时是否设置了 <code>TORCHFT_PREEMPT_LAYOUT</code>。</p>
 <h2 id="_2">启动训练</h2>
+<p>TorchTitan 0.4.0 通过 Python recipe 构造训练配置，不使用旧版 <code>--fault-tolerance.*</code>、<code>--training.steps</code> 或 <code>--dump-folder</code> 参数。使用已有的 TorchFT recipe，在其返回 <code>config</code> 前设置抢占配置。以下示例使用 <a href="../../torchtitan_npu_recipes/tests/torchft/deepseek_v4.py">deepseek_v4_flash_8p_torchft</a>，需要先在该函数的 <code>return config</code> 前加入下列设置；该文件已导入 <code>os</code>：</p>
+<pre><code class="language-python">config.fault_tolerance.enable_preemption = True
+config.fault_tolerance.replica_id = int(os.environ[&quot;TORCHFT_REPLICA_ID&quot;])
+config.fault_tolerance.group_size = 2
+config.fault_tolerance.min_replica_size = 1
+config.fault_tolerance.quorum_timeout_seconds = 60
+config.fault_tolerance.process_group_timeout_ms = 120000
+config.fault_tolerance.quorum_warmup_timeout_ms = 600000
+config.training.steps = 200
+config.metrics.log_freq = 1
+config.checkpointer.load_only = True
+</code></pre>
+<p><code>TORCHFT_REPLICA_ID</code> 必须与 launcher 的 <code>--replica</code> 一致。训练步数、资产路径和超时均在 recipe 中配置；其他模型沿用各自的 TorchFT recipe，并设置同名抢占开关。此处展示配置方法，不修改现有 recipe 的默认行为。</p>
 <p>两个训练节点各运行一个 launcher。将下面头两行在 <code>node-a</code> 设为 <code>REPLICA=0</code>、<code>NODE=node-a</code>，在 <code>node-b</code> 设为 <code>REPLICA=1</code>、<code>NODE=node-b</code>。每个副本都在一台机器内组成独立的 torchrun 作业。训练开关 <code>fault_tolerance.enable_preemption</code> 默认关闭；启用时，由 launcher 给每次拉起的训练进程注入本地登记目录 <code>TT_PREEMPT_LOCAL</code> 和逻辑副本名 <code>TT_PREEMPT_SLOT</code>。</p>
 <pre><code class="language-bash">REPLICA=0
 NODE=node-a
-export ASCEND_RT_VISIBLE_DEVICES=0,1
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export TORCHFT_REPLICA_ID=&quot;$REPLICA&quot;
 export TRITON_NPU_COMPILER_PATH=&quot;${TRITON_NPU_COMPILER_PATH:-$ASCEND_HOME_PATH/tools/bisheng_compiler/bin}&quot;
 python &quot;$LAUNCHER&quot; launch --replica &quot;$REPLICA&quot; --node &quot;$NODE&quot; --state-dir &quot;$JOB_DIR/workers&quot; -- \
-  torchrun --nnodes=1 --node-rank=0 --nproc-per-node=2 --max-restarts=0 \
+  torchrun --nnodes=1 --node-rank=0 --nproc-per-node=4 --max-restarts=0 \
   --rdzv-backend=static --master-addr=&quot;${NODE_IP:-$NODE}&quot; --master-port=&quot;$((29921 + REPLICA))&quot; \
   -m torchtitan_npu.train \
-  --module torchtitan_npu.models.deepseek_v4 --config deepseek_v4_flash_8p_torchft \
-  --dump-folder &quot;$JOB_DIR/replica$REPLICA&quot; --training.steps 200 --training.seq-len 256 \
-  --debug.seed 42 --metrics.log-freq 1 \
-  --hf-assets-path &quot;$PWD/tests/assets/deepseek_v3&quot; \
-  --dataloader.dataset c4_test --dataloader.dataset-path &quot;$PWD/tests/assets/c4_test&quot; \
-  --checkpoint.folder &quot;$JOB_DIR/replica$REPLICA/checkpoints&quot; --checkpoint.load-only \
-  --fault-tolerance.enable-preemption --fault-tolerance.replica-id &quot;$REPLICA&quot; \
-  --fault-tolerance.group-size 2 --fault-tolerance.min-replica-size 1 \
-  --fault-tolerance.process-group-timeout-ms 120000 --fault-tolerance.quorum-warmup-timeout-ms 600000 \
-  --parallelism.data-parallel-shard-degree 2 --parallelism.expert-parallel-degree 2 \
-  --override.imports torchtitan_npu.override.common.rope.workaround
+  --module torchtitan_npu_recipes.tests.torchft.deepseek_v4 --config deepseek_v4_flash_8p_torchft \
+  --output-dir &quot;$JOB_DIR/replica$REPLICA&quot;
 </code></pre>
-<p><code>group-size</code> 统计 TorchFT 副本数，<code>nproc-per-node</code> 统计当前 torchrun 作业在本节点的 rank 数。TorchFT 会向对端公布本副本的 TCPStore 地址；如果主机名解析到回环地址或管理网卡，设置 <code>NODE_IP</code> 为对端可访问的本机训练网卡 IP。双副本释放一个后还要继续提交训练步，Lighthouse 的 <code>--min_replicas</code> 和训练端的 <code>--fault-tolerance.min-replica-size</code> 均设为 1。保持 launcher 运行，由它负责计划内重新拉起。</p>
+<p><code>fault_tolerance.group_size</code> 统计 TorchFT 副本数，<code>nproc-per-node</code> 统计当前 torchrun 作业在本节点的 rank 数。TorchFT 会向对端公布本副本的 TCPStore 地址；如果主机名解析到回环地址或管理网卡，设置 <code>NODE_IP</code> 为对端可访问的本机训练网卡 IP。双副本释放一个后还要继续提交训练步，Lighthouse 的 <code>--min_replicas</code> 和训练端的 <code>fault_tolerance.min_replica_size</code> 均设为 1。保持 launcher 运行，由它负责计划内重新拉起。</p>
 <p>单机运行两个副本时，把两个布局条目都指向同一节点，分配互不重叠的设备列表，并为两个 launcher 分配互不重叠的 <code>HCCL_NPU_SOCKET_PORT_RANGE</code>。一个副本跨多台机器时，在该副本的布局条目中列出所有参与节点，每节点运行一个相同 <code>--replica</code> 的 launcher，并沿用该副本原有的多机 torchrun rendezvous 参数。</p>
 <h2 id="_3">抢占与恢复</h2>
-<p>外部调度器通过 Lighthouse 的 <code>POST /preemption</code> 接口申请和归还资源。请求头使用 <code>Authorization: Bearer &lt;作业 token&gt;</code> 和 <code>Content-Type: application/json</code>。抢占请求示例为 <code>{"action":"suspend","request":"inference-1","cards":2,"node":"node-b"}</code>，归还资源时发送 <code>{"action":"resume","request":"inference-1"}</code>。同一次操作使用相同的请求 ID。</p>
+<p>外部调度器通过 Lighthouse 的 <code>POST /preemption</code> 接口申请和归还资源。请求头使用 <code>Authorization: Bearer &lt;作业 token&gt;</code> 和 <code>Content-Type: application/json</code>。抢占请求示例为 <code>{"action":"suspend","request":"inference-1","cards":4,"node":"node-b"}</code>，归还资源时发送 <code>{"action":"resume","request":"inference-1"}</code>。同一次操作使用相同的请求 ID。</p>
 <p>以下命令使用仓内集成测试工具模拟调度器。节点 launcher 继续通过 <code>preempt.py launch</code> 运行。</p>
 <ol>
 <li>执行 <code>python "$CONTROL" status</code>，等待 <code>quorum</code> 同时包含 <code>torchtitan_ft_0:&lt;实例 ID&gt;</code> 和 <code>torchtitan_ft_1:&lt;实例 ID&gt;</code>。记录副本 1 的实例 ID。</li>
-<li>执行 <code>python "$CONTROL" suspend --request inference-1 --cards 2 --node node-b</code>。此例要求在 <code>node-b</code> 释放两张卡，Lighthouse 会选中副本 1。省略 <code>--node</code> 时按整个作业的可释放卡数选择。资源以整个副本为单位释放，实际卡数可能大于申请值。</li>
+<li>执行 <code>python "$CONTROL" suspend --request inference-1 --cards 4 --node node-b</code>。此例要求在 <code>node-b</code> 释放四张卡，Lighthouse 会选中副本 1。省略 <code>--node</code> 时按整个作业的可释放卡数选择。资源以整个副本为单位释放，实际卡数可能大于申请值。</li>
 <li>用 <code>status</code> 检查 <code>lease.targets</code>。当 <code>lease.phase</code> 变为 <code>released</code>，目标副本各节点均已确认释放，此时可将对应设备交给抢占任务。训练日志应显示副本 0 继续提交。</li>
 <li>抢占任务归还设备后，执行 <code>python "$CONTROL" resume --request inference-1</code>。目标 launcher 使用原命令重启训练。用 <code>status</code> 确认 <code>lease.phase</code> 为 <code>restored</code>、副本 1 以新的实例 ID 加入 quorum，再从训练日志确认两个副本均已提交新的训练步。</li>
 </ol>
 <p>同一作业一次处理一个成员变更，下一次抢占使用新的请求 ID。若请求返回 <code>insufficient releasable cards</code>，检查指定节点的设备数，以及保留最少副本后可释放的卡数。</p>
 <p>在 <code>preparing</code> 阶段，原成员仍健康但尚未全部请求本轮 quorum 时，Lighthouse 继续等待。若原实例心跳失效，或本轮 quorum 请求出现不属于原成员集合的实例，Lighthouse 将本次抢占置为 <code>cancelled</code>，通过 <code>lease.reason</code> 返回原因，并恢复原生 quorum 计算。该取消发生在计划内剔除和 Kill 之前，不代表资源已经释放；调度器应等待作业成员恢复稳定后，以新的请求 ID 重新申请资源。后续训练能否继续仍由原生心跳、加入超时和最少副本数规则决定。</p>
 <p>要自动验证两个单节点副本（可在同一台机器上）的完整流程，可在申请释放设备的节点上执行下列命令。先启动 Lighthouse 和两个 launcher，并预留足够训练步数供副本重新加入。将卡数改为本次申请值，布局中的节点名使用本机主机名。</p>
-<pre><code class="language-bash">python &quot;$CONTROL&quot; verify --cards 2 --after-step 3 --timeout 900 --probe
+<pre><code class="language-bash">python &quot;$CONTROL&quot; verify --cards 4 --after-step 3 --timeout 900 --probe
 </code></pre>
 <p>验证依次检查双副本训练、目标实例退出及节点释放回执、幸存副本单独推进。加上 <code>--probe</code> 后，独立进程会在每张释放的 NPU 上执行计算。工具随后发送 <code>resume</code>，等待新实例加入，并确认两个副本的进度都超过重入时的最高步数。</p>
               
             </div>
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
-        <a href="../torchft_last_words/" class="btn btn-neutral float-left" title="TorchFT 遗言保存"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../torch_compile/" class="btn btn-neutral float-left" title="torch.compile 与 AscendC AutoFuse 特性"><span class="icon icon-circle-arrow-left"></span> Previous</a>
         <a href="../virtual_optimizer/" class="btn btn-neutral float-right" title="Virtual Optimizer - 优化器显存虚拟化特性">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
@@ -290,7 +291,7 @@ python &quot;$LAUNCHER&quot; launch --replica &quot;$REPLICA&quot; --node &quot;
   <span class="rst-current-version" data-toggle="rst-current-version">
     
     
-      <span><a href="../torchft_last_words/" style="color: #fcfcfc">&laquo; Previous</a></span>
+      <span><a href="../torch_compile/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
       <span><a href="../virtual_optimizer/" style="color: #fcfcfc">Next &raquo;</a></span>

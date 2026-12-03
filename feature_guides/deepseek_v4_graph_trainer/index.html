@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,37 +75,35 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepSeek-V4 GraphTrainer 编译路径适配</a>
     <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_1">启动训练</a>
+    </li>
     <li class="toctree-l2"><a class="reference internal" href="#graphtrainer">上游 GraphTrainer 特性</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_1">本仓实现</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">本仓实现</a>
         <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#_2">配置入口</a>
+    <li class="toctree-l3"><a class="reference internal" href="#_3">配置入口</a>
     </li>
-    <li class="toctree-l3"><a class="reference internal" href="#deepep-moe-backend">DeepEP MoE backend</a>
+    <li class="toctree-l3"><a class="reference internal" href="#_4">模型变体</a>
     </li>
-    <li class="toctree-l3"><a class="reference internal" href="#_3">模型变体</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#_4">并行化</a>
+    <li class="toctree-l3"><a class="reference internal" href="#_5">并行化</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#graph-safe">Graph-safe 改造</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#full-inductor-chunk-loss">Full Inductor 与 chunk loss</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#inductor-runtime-estimation-patch">Inductor runtime estimation patch</a>
     </li>
         </ul>
-    </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_5">激活方式</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_6">支持范围与限制</a>
     </li>
@@ -117,11 +117,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -129,23 +127,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -186,7 +178,36 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="deepseek-v4-graphtrainer">DeepSeek-V4 GraphTrainer 编译路径适配</h1>
-<p>GraphTrainer 是 torchtitan 上游 <code>experiments/graph_trainer/</code> 中的编译式分布式训练实验：用 <code>minimal_fx_tracer</code> 把 forward、loss、backward（可选 optimizer.step）整体捕获为单个 FX 图，所有优化都以 graph pass 的形式作用于同一张图。本适配让 DeepSeek-V4（DSV4）可在 Ascend NPU 上经该编译路径运行，与现有 eager 路径并行存在、互不影响。默认不启用：需要显式选择 <code>graph_trainer_*</code> 配置名。</p>
+<p>GraphTrainer 使用 <code>minimal_fx_tracer</code> 将前向、loss 和反向捕获为联合 FX 图，再通过 graph pass 优化。本仓提供配套 TorchTitan v0.4.0 的 DeepSeek-V4（DSV4）A3 和 A5 GraphTrainer recipe。</p>
+<h2 id="_1">启动训练</h2>
+<p>TorchTitan v0.4.0 的配置基类存在实例布局冲突，当前无法启动以下三个 DeepSeek-V4 GraphTrainer 配方。表中列出各配方的定义和默认训练步数。</p>
+<table>
+<thead>
+<tr>
+<th>设备</th>
+<th>Python 配方</th>
+<th style="text-align: right;">默认步数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A3 八卡</td>
+<td><a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L103"><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3</code></a></td>
+<td style="text-align: right;">100</td>
+</tr>
+<tr>
+<td>A5 八卡</td>
+<td><a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L119"><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5</code></a></td>
+<td style="text-align: right;">20</td>
+</tr>
+<tr>
+<td>A5 多机（128 卡）</td>
+<td><a href="../../torchtitan_npu_recipes/graph_trainer/deepseek_v4.py#L49"><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code></a></td>
+<td style="text-align: right;">20</td>
+</tr>
+</tbody>
+</table>
+<p>训练步数由 Python 配方中的 <code>training.steps</code> 设置，配置方法见 <a href="../../torchtitan_npu_recipes/README.md">recipe 指南</a>。TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合。</p>
 <h2 id="graphtrainer">上游 GraphTrainer 特性</h2>
 <p>设计动机见上游 <a href="https://github.com/pytorch/torchtitan/blob/main/torchtitan/experiments/graph_trainer/MANIFESTO.md">MANIFESTO</a>：CPU 侧 kernel 启动开销随算力增长成为瓶颈，分布式训练需要编译器提供对性能、数值和可调试性的显式控制。核心能力：</p>
 <ul>
@@ -196,91 +217,24 @@
 <li><strong>Graph pass 流水线</strong>：默认（保数值）pass 与 opt-in 性能 pass 分层，包括 bucketing 通信重叠、异步 TP、regional/full Inductor 编译、CUDA graph、CPU offload、选择性激活重算等。</li>
 <li><strong>可组合并行</strong>：FSDP、TP、EP 均在图内表达；EP overlap（MoE chunk 级通信重叠）为实验性 pass。</li>
 </ul>
-<p>编译模式固定为 <code>aot_fx_trace</code>（上游已弃用 <code>aot</code> 与 <code>jit</code> 两种旧模式）。NPU 上必须禁用 <code>cudagraph_pass</code>（CUDA graph capture 在npu上无意义且不兼容），本适配的编译配置已内置该禁用项。</p>
-<h2 id="_1">本仓实现</h2>
-<h3 id="_2">配置入口</h3>
-<p><code>torchtitan_npu/models/deepseek_v4/config_registry.py</code> 新增 7 个配置工厂，均复用对应 eager 配置，经 <code>to_graph_trainer_config</code> 包装为 <code>GraphTrainer.Config</code>：</p>
-<table>
-<thead>
-<tr>
-<th>配置名</th>
-<th>对应 eager 配置</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>graph_trainer_deepseek_v4_debugmodel</code></td>
-<td><code>deepseek_v4_debugmodel</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_flash</code></td>
-<td><code>deepseek_v4_flash</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_flash_deepep</code></td>
-<td><code>deepseek_v4_flash_deepep</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_flash_43layers_16experts</code></td>
-<td><code>deepseek_v4_flash_43layers_16experts</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_flash_43layers_16experts_deepep</code></td>
-<td><code>deepseek_v4_flash_43layers_16experts_deepep</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_pro</code></td>
-<td><code>deepseek_v4_pro</code></td>
-</tr>
-<tr>
-<td><code>graph_trainer_deepseek_v4_pro_61layers_32experts</code></td>
-<td><code>deepseek_v4_pro_61layers_32experts</code></td>
-</tr>
-</tbody>
-</table>
-<p>编译配置统一为 <code>mode="aot_fx_trace"</code>、<code>memory_policy="full"</code>、<code>disable_passes=["cudagraph_pass"]</code>。模型通过 <code>_graph_trainer_model_registry</code> 包装为 <code>GraphTrainerDeepSeekV4Model.Config</code>，并行化函数指向 <code>parallelize_graph_trainer_deepseek_v4</code>。</p>
-<h3 id="deepep-moe-backend">DeepEP MoE backend</h3>
-<p>GraphTrainer 的 EP overlap pass 以 <code>_c10d_functional.all_to_all_single</code> token 交换为切分和调度依据，DeepEP 的 <code>deepep::dispatch/combine</code> 不产生该结构。<code>extensions/torchtitan/experiments/graph_trainer/ep_overlap_deepep_guard.py</code> 在 GraphTrainer 初始化、runtime context patch 与首次 trace 之前检测 DeepEP dispatcher，关闭 <code>compile.ep_overlap.enabled</code> 并输出 warning，同时把 <code>npu_auto_overlap</code> 组合管线回退到基础管线。因此 A5 GraphTrainer 入口仍会传入 <code>--compile.ep_overlap.*</code>，DeepEP 路径下这些参数不生效，通信重叠由 DeepEP 融合 kernel 内部完成。</p>
-<h3 id="_3">模型变体</h3>
+<p>NPU recipe 通过 <code>disable_passes=["cudagraph_pass"]</code> 禁用 CUDA Graph capture。</p>
+<h2 id="_2">本仓实现</h2>
+<h3 id="_3">配置入口</h3>
+<p>图训练 recipe 复用对应的 Flash 配置，经 <code>to_graph_trainer_config</code> 转换后返回 <code>GraphTrainerEx.Config</code>，模型配置使用 <code>GraphTrainerDeepSeekV4Model.Config</code>。三个示例均选择 <code>mutation-functionalization+npu_auto_overlap</code>。A5 八卡示例默认使用 <code>dsv4-mhc-moe-save</code> 选重策略，其余两个使用 <code>full</code>。</p>
+<h3 id="_4">模型变体</h3>
 <p><code>GraphTrainerDeepSeekV4Model</code>（<code>model.py</code>）继承 eager 模型，仅在 <code>init_states</code> 外包一层 <code>disable_active_parametrization()</code>：懒初始化 parametrization（如 RoPE 频率缓冲）必须在 FX tracer 记录图之前物化，否则录制到的图不完整。</p>
-<h3 id="_4">并行化</h3>
-<p><code>parallelize_graph_trainer_deepseek_v4</code>（<code>parallelize.py</code>）是 DSV4 专属路径——eager 路径复用 DeepSeek-V3 并行化（DSV4 稀疏注意力分片基于它），而编译路径不能在 FSDP 下重排稀疏注意力计算，故单独实现：</p>
+<h3 id="_5">并行化</h3>
+<p><code>parallelize_graph_trainer_deepseek_v4</code>（<code>parallelize.py</code>）是 DSV4 专属路径——eager 路径复用 DeepSeek-V3 并行化（DSV4 稀疏注意力分片基于它），而编译路径不能把稀疏注意力计算在 FSDP 下重排，故单独实现：</p>
 <ol>
-<li>对 MoE 的 dispatch / combine / compute 区域与各子模块 FQN 附加图节点标注（<code>annotate_moe_ep_regions</code> + <code>annotate_module_fqns</code>），供 bucketing、区域编译等下游 pass 消费。</li>
-<li>TP / EP 启用时调用 <code>model.parallelize(parallel_dims)</code>。</li>
-<li>无条件应用 <code>apply_simple_fsdp</code>：fsdp mesh 在 degree 1 时也存在（<code>ParallelDims._mesh_exist</code>），因此单卡下 MixedPrecisionPolicy 的 param_dtype cast 仍然生效。</li>
-<li>按模式应用 <code>apply_graph_trainer_compile</code>。</li>
+<li>为 MoE dispatch、combine、compute 和模块 FQN 添加图节点标注。</li>
+<li>在 SPMD 上下文中调用 <code>model._parallelize</code>，再应用 SimpleFSDP。</li>
+<li>配置启用 EP overlap 时，在 FX 捕获前包装 MoE forward，详见 <a href="../graph_trainer_ep_overlap/">EP overlap 适配</a>。</li>
 </ol>
-<p>入口处有两条硬约束：<code>spmd_types</code> backend 不支持（simple_fsdp 构建于 raw DTensor 操作之上，该 backend 会报错）；TP 启用时 <code>seq_len</code> 必须整除 <code>parallel_dims.seq_len_divisor</code>（TP degree × 2 × CP degree，<code>use_local_output=True</code> 使用 plain tensor）。</p>
+<p>SimpleFSDP 使用 DTensor 存储参数，模型计算侧使用本地 tensor 与 SPMD 类型。启用 sequence parallel 时，每个 DP rank 的 microbatch token 数须能被 TP degree 整除。</p>
 <h3 id="graph-safe">Graph-safe 改造</h3>
-<p>GraphTrainer 的 trace 约束与 eager 有本质差异：<code>minimal_fx_tracer</code> 在 FakeTensor 下联合 trace，数据相关控制流与形状推断无法静态化，aot_autograd recompute 会丢弃 forward 中的 in-place 写。DSV4 稀疏注意力路径中依赖 in-place 写或数据相关形状推断的写法，在编译路径均改为函数式等价实现；注意力元数据 dataclass 注册为 pytree node，使 <code>minimal_fx_tracer</code> 能够识别其结构。</p>
-<h3 id="full-inductor-chunk-loss">Full Inductor 与 chunk loss</h3>
-<p><a href="../../torchtitan_npu/patches/torchtitan/experiments/graph_trainer/inductor_passes.py">兼容补丁</a>
-在导入 <code>torchtitan_npu</code> 时自动启用。设置 <code>--compile.inductor-compilation full</code> 时，模型主干仍使用 Inductor 编译；带有
-<code>loss</code> / <code>lm_head</code> 注解的执行区间保留为独立 FX 子图。该区间包含 chunk 间未标注的梯度累加，按捕获时的逐 chunk 前向、反向顺序执行，避免整图编译将多个 chunk 的大中间张量同时保留。此兼容行为也适用于普通 loss；<code>regional</code> 模式及不含 loss 注解的 full 图沿用上游路径。</p>
-<p>分区之间通过可消费的参数列表传递张量：父图先打包参数并清除最后使用的局部引用，FX loss 入口清空列表，主干编译区域通过 Inductor 原生 <code>steal_arg</code> 路径消费列表。这样可以避免父图或调用包装器把已消费的激活一直持有到整个反向子图返回。</p>
-<p>该兼容路径适用于固定的 torchtitan 0.3.0，不改变 loss 公式和重计算策略。CPU 回归检查执行顺序、loss、输入和参数梯度，并在子图尚未返回时检查已消费输入的存储是否释放；真实 NPU 的峰值显存与吞吐仍需在相同配置下比较。</p>
+<p>GraphTrainer 的 trace 约束与 eager 有本质差异：<code>minimal_fx_tracer</code> 在 FakeTensor 下联合 trace，数据相关控制流与形状推导无法静态化，aot_autograd recompute 会丢弃 forward 中的 in-place 写。DSV4 稀疏注意力路径中依赖 in-place 写或数据相关形状推断的写法，在编译路径均改为函数式等价实现；注意力元数据 dataclass 注册为 pytree node，使 <code>minimal_fx_tracer</code> 能够识别其结构。</p>
 <h3 id="inductor-runtime-estimation-patch">Inductor runtime estimation patch</h3>
-<p><code>torchtitan_npu/patches/torch_npu/inductor_runtime_estimation.py</code>（新增，包导入时按需生效）：NPU 上以常量 1200 GB/s 代替 Triton CUDA-driver 探测 DRAM 带宽——该值只进入 graph 调度 roofline 估计，不改变生成算子；同时默认开启 <code>standalone_compile(donate_graph_module=True)</code>，避免图模块深拷贝开销。仅在 <code>torch.npu.is_available()</code> 时应用。</p>
-<h2 id="_5">激活方式</h2>
-<p>以 flash 43layers 模型、8 卡 EP=8 为例（对应 0825 验证脚本 <code>acc_align_smoke_ep_overlap.sh</code>）：</p>
-<pre><code class="language-bash">torchrun --nproc_per_node=8 -m torchtitan.train \
-  --module torchtitan_npu.models.deepseek_v4 \
-  --config graph_trainer_deepseek_v4_flash_43layers_16experts \
-  --parallelism.expert-parallel-degree 8 \
-  --parallelism.data-parallel-shard-degree 8 \
-  --parallelism.spmd-backend default \
-  --override.imports \
-    torchtitan_npu.override.common.rms_norm.asc \
-    torchtitan_npu.override.common.rope.asc_complex \
-    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={&quot;num_heads&quot;:16,&quot;index_num_heads&quot;:8}' \
-    torchtitan_npu.override.deepseek_v4.lightning_indexer.asc \
-    torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre \
-    torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post \
-    torchtitan_npu.override.common.token_dispatcher.asc \
-    torchtitan_npu.override.common.optimizer.virtual
-</code></pre>
-<p>编译配置（<code>aot_fx_trace</code>、禁用 <code>cudagraph_pass</code>）由配置工厂内置，无需 CLI 传入；<code>--compile.disable_passes cudagraph_pass</code> 仅对 eager 配置的默认编译路径必需。</p>
+<p><code>patches/torch_npu/inductor_runtime_estimation.py</code>（新增，包导入时按需生效）：NPU 上以常量 1200 GB/s 代替 Triton CUDA-driver 探测 DRAM 带宽——该值只进入 graph 调度 roofline 估计，不改变生成算子；同时默认开启 <code>standalone_compile(donate_graph_module=True)</code>，避免图模块深拷贝开销。仅在 <code>torch.npu.is_available()</code> 时应用。</p>
 <h2 id="_6">支持范围与限制</h2>
 <table>
 <thead>
@@ -291,32 +245,20 @@
 </thead>
 <tbody>
 <tr>
-<td>编译模式</td>
-<td><code>aot_fx_trace</code>；NPU 上禁用 <code>cudagraph_pass</code></td>
+<td>图捕获</td>
+<td>SPMD 联合 FX 图</td>
 </tr>
 <tr>
 <td>并行组合</td>
-<td>FSDP（含 degree 1）、EP 已验证；TP 要求 <code>seq_len</code> 整除 <code>seq_len_divisor</code></td>
-</tr>
-<tr>
-<td><code>spmd_types</code> backend</td>
-<td>不支持（simple_fsdp 依赖 raw DTensor 操作）</td>
+<td>使用 SimpleFSDP 和 EP，TP 受 microbatch token 对齐约束</td>
 </tr>
 <tr>
 <td>Context Parallel</td>
 <td>不支持（DSV4 稀疏注意力编译路径未适配 CP）</td>
 </tr>
 <tr>
-<td>EP overlap（上游实验性 pass）</td>
-<td>已通过 patch 适配；标准 all-to-all dispatcher 路径生效</td>
-</tr>
-<tr>
-<td>DeepEP MoE backend</td>
-<td>有限支持：<code>graph_trainer_*_deepep</code> 配置与 <code>asc_deepep</code> override 可用，但 EP overlap pass 在该组合下自动关闭</td>
-</tr>
-<tr>
-<td>ACLGraph 分段入图</td>
-<td>通过 <code>mutation-functionalization+aclgraph</code> pipeline 启用；要求 <code>aot_fx_trace</code>、<code>inductor_compilation=regional</code>、关闭 EP overlap、PP=1、CP=1、MTP=0，不与 Auto Overlap 叠加。实现及 A3 验证记录见 <a href="../dsv4_aclgraph_implementation/">ACLGraph 指南</a></td>
+<td>EP overlap</td>
+<td>在 MoE forward 中切分序列，见 <a href="../graph_trainer_ep_overlap/">EP overlap 适配</a></td>
 </tr>
 </tbody>
 </table>
@@ -324,7 +266,6 @@
 <ul>
 <li>上游 GraphTrainer 说明与 EP overlap 用法：<a href="https://github.com/pytorch/torchtitan/blob/main/torchtitan/experiments/graph_trainer/README.md"><code>torchtitan/experiments/graph_trainer/README.md</code></a></li>
 <li>EP overlap 适配：<a href="../graph_trainer_ep_overlap/"><code>graph_trainer_ep_overlap.md</code></a></li>
-<li>ACLGraph 分段入图、启用限制与 A3 验证：<a href="../dsv4_aclgraph_implementation/"><code>dsv4_aclgraph_implementation.md</code></a></li>
 <li>DSV4 稀疏注意力与 TND 融合路径：<a href="../deepseek_v4_tnd/"><code>deepseek_v4_tnd.md</code></a></li>
 </ul>
               

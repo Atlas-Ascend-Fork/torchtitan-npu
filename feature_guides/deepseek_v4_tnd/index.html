@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -101,15 +105,15 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#ascendc">AscendC 融合路径</a>
     </li>
+    <li class="toctree-l2"><a class="reference internal" href="#grain-sft">Grain SFT 集成验证</a>
+    </li>
     <li class="toctree-l2"><a class="reference internal" href="#_5">当前边界</a>
     </li>
     </ul>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -117,23 +121,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -177,39 +175,26 @@
 <p>DeepSeek-V4（DSV4）在模型层使用文档打包（varlen）的 <code>[B, S, ...]</code> 接口；压缩 KV 在非 CP 下是 <code>[B, S//r, D]</code> 整行，CP 下是本地 chunk（内核边界 all-gather 成整行），仅在进入 AscendC 融合内核时转换为 TND。本文说明当前实现、启用方式和已知边界。</p>
 <h2 id="_1">启用方式</h2>
 <p>融合路径要求完整的 Ascend NPU 运行环境，以及与 CANN 版本匹配的 <code>cann_ops_transformer</code>。推荐使用仓内脚本：</p>
-<pre><code class="language-bash">bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh
+<pre><code class="language-bash">MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 CONFIG=deepseek_v4_flash_1p_2k NGPU=1 bash scripts/run_train.sh
 </code></pre>
-<p>DeepSeek-V4 的示例 wrapper 有两种可切换的 recipe（<code>USE_GOLDEN</code> 选择；<code>--override.imports</code> 是显式覆盖入口）。<code>scripts/run_train.sh</code> 只负责通用启动和参数透传，不定义这些 recipe：</p>
-<pre><code class="language-text">USE_GOLDEN=1  # wrapper 里的参考组合（模型默认内核 = attn-gym gather_attn）：
-              #   override.common.rope.workaround
-              #   (the MoE is the normal clamped bf16 path on both sides)
-USE_GOLDEN=0  # wrapper 里的默认测试组合：
-              #   override.common.rms_norm.asc
-              #   override.common.rope.asc_complex
-              #   override.deepseek_v4.sparse_attn.asc（并带 geometry，见 fused_ops 指南）
-              #   override.deepseek_v4.lightning_indexer.asc（与 sparse_attn.asc 成对；
-              #   PyPTO 侧 selector 对应 lightning_indexer.pypto）
-</code></pre>
-<p>参考路径（模型默认内核：Attention Gym 的 <code>gather_attn</code>，eager 逐文档、FP32）用于数值校验：
-参考路径与 patched transformers 做逐 step 容差对比，AscendC 融合内核与参考路径在容差内一致
-这些组合定义在 <code>examples/deepseek_v4/*.sh</code> 中；通用 launcher <code>scripts/run_train.sh</code> 只接收并透传 <code>--override.imports</code>，不会自动注入 DeepSeek-V4 override 组。</p>
+<p>DeepSeek-V4 配方通过 <code>config.override.imports</code> 显式选择算子，不读取 <code>USE_GOLDEN</code>。<code>scripts/run_train.sh</code> 只负责通用启动和原生参数透传；参考算子组合需在 Python 配方中定义。融合配置及 selector 选择以对应 recipe 为准，见<a href="../../torchtitan_npu_recipes/README.md">配方说明</a>。</p>
 <h2 id="_2">数据流</h2>
 <pre><code class="language-text">模型张量 [B, S, ...]
         │
         ├─ positions
-        │      └─ DeepSeekV4Metadata（attention backend 的 config 每 microbatch 构建一次公共契约；
-        │         AscendC 记录由 AscCompressedSparseInnerAttention.Config 一并注入）
+        │      └─ 文档边界。融合后端按压缩比构建 AscV4Metadata
         │
-        ├─ Compressor：扁平 ratio 折叠 + softmax gate → 池化键流；CP 下由 CP compressor 补 carry
-        │     负责「前一块 carry + prepend + 压缩 + 裁掉多出块」，输出本地压缩 chunk，由内核边界 all-gather 成整行
+        ├─ Compressor：扁平 ratio 折叠 + softmax gate → 池化键流（上游 `Compressor`）
+        │     按整行文档边界池化、不跨文档；CP 下本 rank 只持有本地压缩 chunk，由 CP wrapper 在文档边界 all-gather 成整行
         │
-        ├─ 默认内核（CompressedSparseInnerAttention）
-        │     gather_attn(q, swa_k, cmp_k, topk_indices) + sink；选择由 InnerIndexer 给出
+        ├─ CSA 的 indexer.inner_indexer → (topk_indices, topk_scores)
+        │
+        ├─ 参考 inner_attention（CompressedSparseAttention）
+        │     按 topk_indices 调用 gather_attn，配置辅助损失时读取 topk_scores
         │
         └─ AscendC 融合内核（AscCompressedSparseInnerAttention）
              q/swa_k flatten → [T, N, D] / [T, 1, D]
              cmp_k 整行 / 本地 chunk（CP 由 S(1) -&gt; R 声明式 all-gather）→ TND
-             LI（独立 override：fwd lightning_indexer / bwd SLIKG）
              SMLA / SMLAG（SMLAG 反向把 teacher 写到 topk_scores 梯度）
              output [T, N, D] → [B, S, N, D]
 </code></pre>
@@ -253,18 +238,22 @@ USE_GOLDEN=0  # wrapper 里的默认测试组合：
 </tbody>
 </table>
 <h2 id="deepseekv4metadata">压缩布局：DeepSeekV4Metadata</h2>
-<p><a href="../../torchtitan_npu/models/deepseek_v4/metadata.py"><code>metadata.py</code></a> 定义公共注意力契约 <code>DeepSeekV4Metadata</code>（V4.1 形状：一个类、一组字段，CP / 非 CP 只有数值不同）。每个 microbatch 由 attention backend 自己的 config 构建一次（upstream PR #4897 的接缝）：<code>CompressedSparseInnerAttention.Config.build_attention_metadata</code> 从 <code>positions</code> 用 <code>DeepSeekV4Metadata.from_positions</code> 生成这个几何的行与折叠网格；融合路径的 <code>AscCompressedSparseInnerAttention.Config</code> 在其上按 <code>AicpuGeometry</code> 生成 AscendC 记录（LI record 也由它在同一入口构建）。参考契约的 <code>prepare_cp_metadata</code> 直接拒绝 CP；融合路径的 hook 用 <code>rebuild_cp_metadata</code> 重建本 rank 的 <code>q</code> / <code>swa_k</code> / <code>cmp_k</code> frame 与 <code>xchg.cmp</code> 交换表，细节见 <a href="../../developer_guides/context_parallel/">CP 切分原理</a>。<code>Decoder</code> 每个 microbatch 为每个几何构建一次，供所有同几何 DSA 层共享：</p>
+<p>参考配方沿用 TorchTitan 的文档边界。融合配方的 <code>AscCompressedSparseInnerAttention.Config</code>
+根据 <code>positions</code> 和 padding mask 构建 <code>AscV4Metadata</code>。其中 <code>documents</code> 保留投影需要的完整边界，
+<code>q</code>、<code>swa_k</code>、<code>cmp_k</code> 是供 CANN 内核使用的 frame。相同压缩比的层共享每个 microbatch 的这份记录。
+文档布局和 frame 定义见 <a href="../../torchtitan_npu/models/deepseek_v4/metadata.py">metadata.py</a>。CP 的 rank-local 传输计划与 kernel frame 见 <a href="../../torchtitan_npu/override/deepseek_v4/cp_metadata.py">cp_metadata.py</a>。</p>
 <ul>
-<li><code>ratio</code>：这个 entry 的压缩比（0、1、2、4、128 之一；0 表示只有滑窗、没有压缩轴）；每个 consumer 都按它寻址。</li>
-<li><code>cu_seqlens</code> 保存全局文档边界；<code>q</code> / <code>swa_k</code> / <code>cmp_k</code> 各自描述实际操作数。CP 下 query 按文档切分，SWA 使用局部窗口，压缩 KV 保持整行并由 <code>seqused</code> 表达可见前缀，详见 <a href="../../developer_guides/context_parallel/">CP 切分原理</a>。</li>
-<li><code>position_k</code>：key 流自己的文档内位置（纯算术，零通信）。degree=1 时就是输入的 <code>positions</code>，CP 下是本 rank slab 的——消费者的 RoPE 读它，不自己推、也不需要知道流被搬过。</li>
-<li><code>xchg.cmp</code>（<code>FlattenMetadata</code>）：只有 CP 下存在，带 <code>send_index</code> / <code>send_split</code> / <code>recv_split</code>，即 KV 侧恢复回 flatten 段的移动（<code>apply</code>）；恢复后流自己的位置由 entry 的 <code>position_k</code> 承载。
-融合注意力在 CP=1 时支持 <code>local_batch_size &gt; 1</code>，输入布局按批展平、输出保留 <code>[B, S]</code>；CP&gt;1 暂不支持多 batch。参考选择器仍仅支持 MBS1。</li>
-<li><code>aicpu_metadata</code>（<code>AscV4Metadata</code>）：只有融合 entry 才有，按 kernel 分组保存 <code>sparse_attn.fwd/bwd</code> 与 <code>lightning_indexer.fwd/bwd</code>（arch22 上 <code>lightning_indexer.fwd</code> 为 <code>None</code>：该 SoC 的 selector 自己算调度、按 <code>metadata=None</code> 调用；其余三条照建）；模型目录的 <code>DeepSeekV4Metadata</code> 不携带这些张量。</li>
+<li><code>ratio</code>：这个 entry 的压缩比（1、4、128 之一）；每个 consumer 都按它寻址。</li>
+<li><code>q</code> / <code>swa_k</code> / <code>cmp_k</code>：V4.1 形态的三个 frame（<code>cu_seqlens</code> / <code>seqused</code> / <code>residual</code>）。CP 下 <code>q</code> 是本 rank 的文档 chunk；<code>swa_k</code> 是本 rank 查询的滑窗（<code>cu_seqlens</code> 为逐文档窗口长度、<code>seqused</code> 为窗口长度）；<code>cmp_k</code> 保留整行压缩网格，<code>seqused</code> 是本 rank 的 reach。非 CP 下三者都退化为边界差。没有 <code>cu_seq_q</code> / <code>cu_seq_k</code> 别名：用哪个 frame 就读哪个网格——查询网格 <code>q.cu_seqlens</code>、行压缩网格 <code>cmp_k.cu_seqlens</code>，<code>ratio == 1</code> 的 key 网格就是 <code>swa_k.cu_seqlens</code>。</li>
+<li><code>slots</code>：无选择器几何（ratio 128）的参考选择，构建 entry 时按整行一次算好；融合路径不读它。</li>
+<li><code>position_k</code>：key 流自己的文档内位置（纯算术，零通信）。degree=1 时就是输入的 <code>positions</code>；CP 下 entry 由本 rank 的 frame 重建，压缩器从 <code>DocumentCPMetadata.position_k</code> 读本 rank slab 的位置，消费者的 RoPE 读它，不自己推。</li>
+<li>CP 使用 <code>DocumentCPMetadata</code> 表达本 rank 的通信计划和 frame。AscendC 从本 rank 的 frame 直接构建记录。</li>
+<li><code>batch_size</code>：查询 container 的真实 batch 维（构建 entry 时按 <code>positions.size(0)</code> 记一次，各 degree 不变；frame 只描述文档，carry 不了行数）。融合注意力在 CP=1 时支持 <code>local_batch_size &gt; 1</code>，输入布局按批展平、输出保留 <code>[B, S]</code>；CP&gt;1 暂不支持多 batch。参考选择器仍仅支持 MBS1。</li>
+<li><code>aicpu_metadata</code>（<code>AscV4Metadata</code>）：只有融合 entry 才有，按 kernel 分组保存 <code>sparse_attn.fwd/bwd</code> 与 <code>lightning_indexer.fwd/bwd</code>；模型目录的 <code>DeepSeekV4Metadata</code> 不携带这些张量。</li>
 <li><code>a3_workaround</code>（<code>AscV4Metadata</code>，<code>override/a3_workaround.py</code>）：arch22 的融合内核按 key frame 的<strong>末端</strong>对齐 mask 且不读 key 侧 <code>seqused</code>，所以 reach 只是文档前缀的 rank 要把两路 key 换成 reach 自己写成的帧并压行；两个流各带一个可微 <code>index_select</code>。arch35 不建这个字段。</li>
 </ul>
-<p>压缩器没有自己的 metadata 字段：输入为 <code>[B, L, D]</code>，每行 token 数必须是 <code>ratio</code> 的整数倍。公共入口把整批展平成一条 <code>[1, B * L, D]</code> 打包流，完成压缩和 RoPE 后还原为 <code>[B, L // ratio, D]</code>。每行 positions 从 0 开始，<code>DeepSeekV4Metadata.from_positions</code> 据此把行首加入整批 <code>cu_seq_q</code>，使 ratio-4 的重叠不会跨行借 token。</p>
-<p>CP 的重叠 carry 在 <code>models/deepseek_v4/context_parallel.ContextParallelCompressor</code> 的 <code>_prepare_input</code> 中：CP compressor 得到增强流（<code>CompressorInput</code>：<code>x</code> / <code>positions</code> / <code>cu_seqlens</code> / <code>trim</code>），以 keyword 参数 <code>cu_seqlens</code> 传给同一个压缩器实例的实现，最后按 <code>trim</code> 裁掉 carry 输出块；调用方看不到这一步。融合实现的 <code>_state_inputs</code> 在内部按流的形状符号构造 kernel 的零 tiling 表。<code>varlen</code> / <code>plan</code> / <code>CompressedBlockLayout</code> / <code>CompressorFrames</code> / <code>window</code> 字段都已删除。</p>
+<p>压缩器没有自己的 metadata 字段：输入为 <code>[B, L, D]</code>，每行 token 数必须是 <code>ratio</code> 的整数倍。公共入口把整批展平成一条 <code>[1, B * L, D]</code> 打包流，完成压缩和 RoPE 后还原为 <code>[B, L // ratio, D]</code>。每行 positions 从 0 开始，<code>create_varlen_metadata_for_document</code> 据此把行首加入整批 <code>cu_seq_q</code>，使 ratio-4 的重叠不会跨行借 token。</p>
+<p>V4 的逐文档 CP 由 <code>DeepSeekContextParallelTransform</code> 安装。ratio-4 的重叠池化在恢复压缩输入时交换前一个压缩块。</p>
 <p>一个 batch 里可以打包多条序列，所以 <code>B</code> 与序列条数无关。例如：</p>
 <pre><code class="language-text">positions  = [[0, 1, 2, 0, 1]]
 B          = 1
@@ -274,12 +263,24 @@ cu_seqlens = [0, 3, 5]   # 一行里打包了 2 条序列
 <h2 id="_3">压缩与索引规则</h2>
 <p>文档在进入行拼接前按 <code>lcm(compress_ratios)</code>（V4 为 <code>128</code>）对齐：dataloader 在 EOS 之后补 pad token
 （label 为 <code>-100</code>，位置继续累加），因此每篇文档都是所有压缩比的整数倍，尾部余数恒为 0，压缩块不会跨文档。
-对齐由 <code>dataloader.per_doc_alignment</code> 驱动：非 CP 时 registry 从 <code>compress_ratios</code> 推出 <code>lcm</code>（V4 为 <code>128</code>）；CP 时该值提升为 <code>lcm × cp_size</code>（V4 为 <code>128 × cp</code>，由 recipe/example 传入 <code>--dataloader.per_doc_alignment</code>），与压缩器、内核看到的块网格同源。布局构建器把这条契约当作前提：<code>DeepSeekV4Metadata.from_positions</code> 对非空且按
-<code>lcm(compress_ratios)</code> 对齐的流，直接把这一行按 ratio 除出压缩网格（<code>cmp_k.cu_seqlens</code>），没有逐文档扫描、
-也没有「尾部不足一块」的分支；破约的流（含空文档或长度不是对齐倍数）在构建处直接报错。压缩器本身同样是扁平的
-<code>unflatten(1, (-1, ratio))</code> 折叠，只有在 ratio-4 重叠时才用 <code>cu_seqlens</code> 的段起点做掩码。CP 下的对齐（<code>lcm × cp</code>）与检查见 <a href="../../developer_guides/context_parallel/">CP 切分原理</a>。CP=128 面向长文本（1M 序列），把短文档拼成长文本再切分不是目标场景，填充开销在该场景下可接受。</p>
-<p>同一对齐值也约束后续两条路径：<code>seq_len</code> 必须是 <code>per_doc_alignment</code> 的倍数（loader 在构建时校验），
-SFT 的 chat 数据集按同一个值补 pad（<code>chat_dataloader.sft</code> 把对齐值透传到 <code>DeepSeekV4ChatDataLoader</code>）。</p>
+对齐由 processor 的 <code>per_doc_alignment</code> 驱动。CP 下，每篇文档还要能均分为满足压缩比的查询片段。
+连续切分按 <code>128 × CP</code> 对齐，HeadTail 按 <code>256 × CP</code> 对齐。详见 <a href="../context_parallel/">上下文并行</a>。
+<code>build_v4_metadata</code> 将符合对齐要求的整行边界折成压缩网格 <code>cmp_k.cu_seqlens</code>，
+ratio-4 压缩器使用文档边界阻止重叠窗口读取上一篇文档。</p>
+<p><code>max_context_length</code> 和每批 token 数必须是对齐值的倍数，processor 在构建时校验。
+CPT 与 SFT 直接使用上游 <code>GrainDataLoader</code>，无需 loader override。
+<code>SingleDatasetConfig</code> 连接 Hugging Face 数据源、processor 与过滤：CPT 使用 <code>AlignedTextProcessor</code>，
+SFT 使用 <code>DeepSeekV4ChatProcessor</code>，两个 processor 共用 <code>align_text_sequence</code> 补齐文档。
+聊天处理器保留官方 chat encoder 的 tool、developer、reminder 和 assistant-only 标签语义，
+先做 next-token shift，再补无监督 pad。过长或无监督 token 的对话被过滤。
+CPT 使用 <code>ConcatThenSplitPackingConfig</code>，SFT 使用 <code>FirstFitPackingConfig</code>。</p>
+<p>SFT 入口选择 <code>deepseek_v4_flash_sft_4k_a3</code>；JSON/JSONL 路径直接修改配方中的 <code>data_files</code>，不读取资源环境变量。各节点配置启动地址和 rank 后运行：</p>
+<pre><code class="language-bash">MODULE=torchtitan_npu_recipes.models.deepseek_v4 CONFIG=deepseek_v4_flash_sft_4k_a3 NGPU=16 bash scripts/run_train_multinodes.sh
+</code></pre>
+<p>自定义 recipe 可按 registry 中的嵌套配置组合随机访问或流式 Hugging Face source、chat encoder 和
+<code>num_packing_bins</code>（默认 <code>1</code>），并配置上游 loader 的 seed、shuffle/repeat、read options 和 prefetch。
+数据采用 Grain 的排序、分片和打包状态，不能直接恢复旧
+TorchData loader 的 checkpoint；迁移后需使用新的训练 checkpoint 目录，模型权重可单独初始化。</p>
 <p>补出的 pad 只影响它自己的位置：压缩槽位只在所属块的<strong>最后一个</strong> token 上可见，而被 pad 补完的尾块最后一个位置必然是 pad，
 因此真实 token 因果上看不到任何含 pad 的压缩键（ratio-4 的选择器同样只会从因果可达的整块里挑），pad 的 label 又是
 <code>IGNORE_INDEX</code>，所以对齐不改变单篇文档真实 token 的前向与 loss。打包密度变化（pad 占掉 row 容量）才会改变同一 step
@@ -293,21 +294,25 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
 </code></pre>
 <p>CP 的 <code>cmp_k.residual = reach % ratio</code>；文档按 <code>cp × ratio</code> 对齐后 <code>reach</code> 是 ratio 的整数倍，因此 residual 恒 0，内核不会遇到半块前缀。</p>
 <ul>
-<li><code>r=1</code>：不生成压缩 KV，仅执行原始 KV 的滑窗注意力。该几何没有压缩 frame（<code>cmp_k is None</code>），key 网格取 <code>swa_k.cu_seqlens</code>：非 CP 时它就是行网格，CP 下是本 rank 的窗口网格；融合 entry 仍生成对应的 <code>aicpu_metadata</code> 记录，融合算子使用 <code>has_cmp_kv=False</code>。</li>
-<li><code>r=4</code>（CSA）：启用重叠压缩和 InnerIndexer；前驱块必须属于同一文档（<code>overlap_valid</code>）。</li>
-<li><code>r=128</code>（HCA）：生成连续压缩 KV，不执行 InnerIndexer TopK。</li>
+<li><code>r=1</code>：不生成压缩 KV，仅执行原始 KV 的滑窗注意力。该几何没有压缩 frame（<code>cmp_k is None</code>），key 网格就是行网格 <code>swa_k.cu_seqlens</code>；融合 entry 仍生成对应的 <code>aicpu_metadata</code> 记录，融合算子使用 <code>has_cmp_kv=False</code>。</li>
+<li><code>r=4</code>（CSA）：启用重叠压缩，由 <code>indexer.inner_indexer</code> 选择文档内的 TopK；前驱块必须属于同一文档（<code>overlap_valid</code>）。</li>
+<li><code>r=128</code>（HCA）：生成连续压缩 KV，使用因果可见的压缩槽。</li>
 </ul>
 <h2 id="_4">参考路径（默认内核）</h2>
-<p>模型目录默认内核是 <code>CompressedSparseInnerAttention</code>：它读公共 metadata 的 frame（查询帧 <code>q</code> 的偏移、压缩帧 <code>cmp_k</code> 的偏移），用 Attention Gym 的 <code>gather_attn</code> 在 <code>cat([swa_k, cmp_k 容器])</code> 上做滑窗 + sink，并按 ratio 取选择——<code>r=4</code> 走 <code>InnerIndexer</code> 给出的逐文档 TopK，<code>r=128</code> 直接取本查询本自然段内因果可达的全部压缩槽。选择与 <code>gather_attn</code> 都按“文档内”下标寻址（见 <code>models/deepseek_v4/document_intervals.py</code>），因此不再需要文档感知的 BlockMask，也不再需要额外的 metadata 扩展来预计算参考 tier。</p>
-<p>默认内核就是唯一的参考路径，不再有独立的 golden override：<code>test_dsv4.py</code> 以形状/有限值和 pool 梯度的可复现性守护它，融合内核与它做容差对照。</p>
-<p>参考组合也训练 indexer：<code>r=4</code> 层的 <code>InnerIndexer</code> 返回 <code>(topk_indices, topk_scores)</code>，后者是可导的 student logits，参考核心用它和自身的 log-sum-exp（已含 window、选中槽与 sink）算出 teacher，交给 <code>IndexerLoss</code> 注入注意力输出——这条路径与融合路径用同一个目标函数（见 <a href="../aux_loss/#deepseek-v4v41-的-indexer-蒸馏损失">aux_loss.md</a>），只是 teacher 的来源不同。</p>
+<p>CSA 层的 <code>Indexer</code> 投影出索引查询、键和权重，交给 <code>inner_indexer</code> 返回文档内的
+<code>(topk_indices, topk_scores)</code>。<code>attention.inner_attention</code> 使用这些索引，调用上游
+<code>CompressedSparseAttention</code> 同款 <code>gather_attn</code> 计算注意力。SWA 和 HCA 沿用各自的上游参考实现。</p>
+<p>参考训练配方可以给 CSA 的 <code>inner_attention.aux_loss</code> 配置上游 <code>SparseIndexerLoss</code>。
+此时 <code>inner_indexer</code> 同时返回可导的 student logits，辅助损失为 indexer 提供梯度。
+参考 Muon 配方已启用这一配置。默认参考配方关闭辅助损失，TopK 索引本身只参与选槽。
+参见 <a href="../muon_optimizer/">Muon 配方</a>。</p>
 <h2 id="ascendc">AscendC 融合路径</h2>
-<p><a href="../../torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py"><code>sparse_attn/ascendc.py</code></a> 中的 <code>AscCompressedSparseInnerAttention</code> 执行以下步骤：</p>
+<p><a href="../../torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py"><code>sparse_attn/ascendc.py</code></a> 中的 <code>AscCompressedSparseInnerAttention</code> 与 <code>indexer.inner_indexer</code> 按以下顺序协作。</p>
 <ol>
 <li>校验模型输入是 <code>AscV4Metadata</code>，读这一层的 <code>q</code> / <code>swa_k</code> / <code>cmp_k</code> frame。</li>
-<li>query 转 TND；<code>cmp_k</code> 是整行（CP 下由 converter 声明 <code>S(1) -&gt; R</code> 的 all-gather），<code>swa_k</code> 是本 rank 的窗口（CP 下由 <code>CPAttention</code> 内部交换缺失前缀后组装），两者都直接转 TND。</li>
-<li>indexer 的独立 override（<code>lightning_indexer.asc</code>）调用 <code>lightning_indexer</code> 生成序列内局部 TopK，返回 <code>topk_indices</code> 与 <code>topk_scores</code>（前者文档局部、可用槽位在前、<code>-1</code> 补齐在尾——端口保留内核给出的顺序，不重排；后者是这些槽位上 indexer 自己的分数，未使用槽为 <code>-inf</code>）。</li>
-<li>调用 SparseFlashMLA；<code>_SparseMLA</code> 只做 SMLA 前向与 SMLAG 反向（使用 <code>asc.sparse_attn.bwd</code>）。SMLAG 反向把算子旁路产出的 marginal <code>p</code>（<code>reduceG(softmax)/G</code>，<code>softmax_scale</code> 已在其中）交给这一层的 <code>IndexerLoss</code>：<strong>日志值</strong>用把 <code>-1</code> 槽清零后的副本算出并累加（<code>Z</code> 只统计可用支撑），而写到 <code>topk_scores</code> 梯度上的是<strong>原样</strong>的 <code>p</code> 乘 <code>coeff / 本步 token 数</code>——未使用槽位保留算子 tiling 的残留值，因为 indexer 的内核遇到第一个 <code>-1</code> 就停、从不读那些位置。<code>lightning_indexer.asc</code> 的 <code>_InnerIndexerTND.backward</code> 不再做任何归一化，直接把该梯度交给 <code>sparse_lightning_indexer_kl_loss_grad</code>。<code>sparse_attn.asc</code> 与 <code>lightning_indexer.asc</code> 必须成对启用。</li>
+<li>query 转 TND；swa_k / cmp_k 是整行（CP 下由 wrapper 的 <code>S(1) -&gt; R</code> 声明式 all-gather 得到），直接转 TND。</li>
+<li><code>indexer.inner_indexer</code> 的独立 override（<code>lightning_indexer.asc</code>）调用 <code>lightning_indexer</code> 生成序列内局部 TopK，返回 <code>topk_indices</code> 与 <code>topk_scores</code>。索引按文档内位置降序排列，真实分数按同一组槽位重排。索引是文档内位置，<code>-1</code> 表示无效槽，分数的梯度传递 teacher。</li>
+<li>V4 和 V4.1 使用上游 <code>SparseIndexerLoss(mass_weighted=True)</code>。参考 attention 从前向的完整 softmax LSE 计算并累计 loss。融合 attention 在 SMLAG backward 取得 teacher，清掉 <code>-1</code> 槽位和 padding 行，调用上游 KL 计算并累加到 <code>AuxLoss.instance_acc</code>。它按 <code>coeff / aux_loss_denominator</code> 缩放 teacher，通过 <code>topk_scores</code> 的梯度直接传给 SLIKG。训练融合 indexer 时同时启用 <code>sparse_attn.asc</code> 和 <code>lightning_indexer.asc</code>。<a href="../../torchtitan_npu/override/deepseek_v4/sparse_attn/ascendc.py">融合 attention</a> · <a href="../../torchtitan_npu/override/deepseek_v4/lightning_indexer/ascendc.py">融合 indexer</a></li>
 </ol>
 <p><code>cann_ops_transformer</code> 包负责内核的算子注册（schema、meta/fake 实现），本仓只在融合路径内做前反向桥接，不再自建 <code>torch.library</code> 封装。</p>
 <table>
@@ -324,7 +329,7 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
 </tr>
 <tr>
 <td><code>cu_seqlens_ori_kv</code> / <code>seqused_ori_kv</code></td>
-<td><code>metadata.swa_k</code>（CP 下是本 rank 的局部窗口，<code>seqused</code> 是每个窗口的完整长度；非 CP 时窗口即整行）</td>
+<td><code>metadata.swa_k</code>（CP 下整行，<code>seqused</code> 是 reach）</td>
 </tr>
 <tr>
 <td><code>cu_seqlens_cmp_kv</code> / <code>seqused_cmp_kv</code> / <code>cmp_residual_kv</code></td>
@@ -340,6 +345,14 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
 </tr>
 </tbody>
 </table>
+<h2 id="grain-sft">Grain SFT 集成验证</h2>
+<p><code>tests/integration_tests/deepseek_v4.py</code> 注册了 <code>dsv4_grain_sft</code>：单 NPU、debugmodel、参考算子、eager，检查两步训练完成。提供包含官方 <code>encoding_dsv4.py</code> 的 tokenizer 目录和至少一条编码后不超过 512 token、含 assistant 监督标签的 JSON/JSONL 样本：</p>
+<pre><code class="language-bash">DSV4_SFT_ASSETS=/path/to/DeepSeekV4_tokenizer \
+DSV4_SFT_DATASET=/path/to/short_chat.jsonl \
+python -m tests.integration_tests.run_tests /tmp/dsv4-grain-sft-results \
+  --test_suite deepseek_v4 --test_name dsv4_grain_sft --ngpu 1 --no-parallel
+</code></pre>
+<p>输出目录必须为空。未提供两个环境变量时该 case 被禁用；不能把跳过视为验证通过。外部语料没有固定 golden loss，此 case 只检查完成性，不证明旧 loader 的数值等价或吞吐提升。CPU 单测使用固定编码结果验证 labels、padding、positions 和 Grain 状态恢复，不替代官方编码器与真实 NPU 训练验证。</p>
 <h2 id="_5">当前边界</h2>
 <table>
 <thead>
@@ -359,7 +372,7 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
 </tr>
 <tr>
 <td>Context Parallel</td>
-<td>支持（AscendC 融合路径，CLI 指定 <code>NGPU=2 bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh --parallelism.context-parallel-degree 2 --parallelism.spmd-backend spmd_types --parallelism.context-parallel-load-balancer doc_chunk --dataloader.per_doc_alignment 256</code>）；<strong>静态 doc-chunk 布局</strong>：<code>cp_shard</code> 在切之前按 <code>DocChunkCPLoadBalancer.generate_permutation()</code> 重排整行（零通信），所以输入（token / positions / labels / MTP 深度）一次就是「每篇文档的第 r 个 chunk」，本层 KV 侧再用 <code>xchg.cmp</code> 恢复到 flatten 段，压缩 KV 整行，SWA 仅交换窗口前缀；布局在 <code>models/deepseek_v4/cp_layout.py</code>，路由在 <code>metadata.py</code>，平坦化和 ratio-4 carry 由 <code>context_parallel.py</code> 的 CP compressor 执行（普通压缩器保持 CP-agnostic）</td>
+<td>BF16 融合文本训练支持逐文档连续切分和 HeadTail。见 <a href="../context_parallel/">上下文并行</a></td>
 </tr>
 <tr>
 <td>Tensor Parallel</td>
@@ -380,7 +393,7 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
         <a href="../deepseek_v4_lora/" class="btn btn-neutral float-left" title="DeepSeek-V4 LoRA 微调"><span class="icon icon-circle-arrow-left"></span> Previous</a>
-        <a href="../dsv4_aclgraph_implementation/" class="btn btn-neutral float-right" title="DeepSeek-V4 ACLGraph 的分段入图与捕获边界">Next <span class="icon icon-circle-arrow-right"></span></a>
+        <a href="../ep_process_group/" class="btn btn-neutral float-right" title="EP 通信域分离">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
   <hr/>
@@ -406,7 +419,7 @@ cmp_k.residual  = [0, 0]        # 对齐后恒 0；CP frame 的 residual 按 cp*
       <span><a href="../deepseek_v4_lora/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
-      <span><a href="../dsv4_aclgraph_implementation/" style="color: #fcfcfc">Next &raquo;</a></span>
+      <span><a href="../ep_process_group/" style="color: #fcfcfc">Next &raquo;</a></span>
     
   </span>
 </div>

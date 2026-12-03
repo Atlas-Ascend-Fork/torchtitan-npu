@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -101,41 +103,31 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">torch.compile 与 AscendC AutoFuse 特性</a>
     <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#deepseek-v4">原生 DeepSeek-V4 局部编译</a>
+    </li>
     <li class="toctree-l2"><a class="reference internal" href="#1">1. 特性背景</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#2">2. 用户使用场景与对外接口</a>
-        <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#21-ascendc-autofuse">2.1 启用 AscendC AutoFuse</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#22-aot_eager">2.2 使用 aot_eager 检查编译兼容性</a>
-    </li>
-    <li class="toctree-l3"><a class="reference internal" href="#23">2.3 配置和环境变量</a>
-    </li>
-        </ul>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#3">3. 特殊背景及限制</a>
         <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#31-backend">3.1 存在两级 backend，且必须在导入前确定</a>
+    <li class="toctree-l3"><a class="reference internal" href="#31-pytorch-npu-codegen">3.1 PyTorch 编译后端与 NPU Codegen</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#32-torch_npu">3.2 当前主线使用 torch_npu 内置后端</a>
     </li>
-    <li class="toctree-l3"><a class="reference internal" href="#33-block">3.3 标准模型按 Block 编译，并要求完整成图</a>
+    <li class="toctree-l3"><a class="reference internal" href="#33">3.3 局部编译区域要求完整成图</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#34-shapefallback-custom-op">3.4 动态 shape、fallback 和 custom op 均有边界</a>
     </li>
@@ -149,7 +141,7 @@
         <ul>
     <li class="toctree-l3"><a class="reference internal" href="#51">5.1 启动和包初始化</a>
     </li>
-    <li class="toctree-l3"><a class="reference internal" href="#52-loss">5.2 模型和 loss 编译</a>
+    <li class="toctree-l3"><a class="reference internal" href="#52">5.2 绑定和调用编译区域</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#53-ascendc-autofuse-fallback">5.3 AscendC AutoFuse 与 fallback</a>
     </li>
@@ -161,7 +153,7 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#6">6. 验证、支持边界与关键文件索引</a>
         <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#61-autofuse">6.1 验证 AutoFuse 是否生效</a>
+    <li class="toctree-l3"><a class="reference internal" href="#61-autofuse">6.1 验证局部编译和 AutoFuse</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#62">6.2 当前支持边界</a>
     </li>
@@ -172,8 +164,6 @@
         </ul>
     </li>
     </ul>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -214,18 +204,33 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="torchcompile-ascendc-autofuse">torch.compile 与 AscendC AutoFuse 特性</h1>
+<p>TorchTitan 0.4.0 通过 Python recipe 选择局部编译区域。训练参数的配置方式见 <a href="../../developer_guides/python_recipes/">Python 配置指南</a>。</p>
 <p>本文说明 <code>torchtitan-npu</code> 如何复用 PyTorch <code>torch.compile</code> 与 TorchInductor，并通过
 <code>torch_npu</code> 内置的 AscendC Codegen 接入 CANN AutoFuse。文档面向训练配置维护者、模型适配开发者和
 融合算子开发者，重点说明启用方式、组件边界及容易被忽略的运行约束。</p>
 <p>本文说明 <code>torchtitan-npu</code> 通过 TorchTitan 训练入口使用这些能力的方式。GraphTrainer 的整步图捕获和图级
 通信优化属于独立编译体系，参见<a href="../deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>。</p>
+<h2 id="deepseek-v4">原生 DeepSeek-V4 局部编译</h2>
+<p>TorchTitan 0.4.0 的原生 V4 配方通过 <code>model.local_compile_regions</code> 选择 <code>@local_compile</code> 边界，训练循环保持 eager。
+以下配方使用 8 张 A5 卡运行 43 层、16 路由专家的 DeepSeek-V4 Flash，采用 BF16、Full AC 和仓库的测试数据，
+共训练 5 步。配方选择 <code>loss</code>、<code>fp32_to_bf16_split</code> 和 <code>rope</code> 区域。</p>
+<pre><code class="language-bash">NGPU=8 MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
+  CONFIG=deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5 \
+  TORCH_DEVICE_BACKEND_AUTOLOAD=0 TORCHINDUCTOR_NPU_BACKEND=ascendc \
+  bash scripts/run_train.sh --output-dir ./outputs/a5-bf16-fullac
+</code></pre>
+<ul>
+<li>空列表使用 eager；<code>["loss"]</code> 仅编译 loss。实际捕获取决于模型调用的组件。</li>
+<li>配方通过现有 override 选择 NPU 算子。GraphTrainer 的整步编译使用其独立配置。</li>
+<li>A3 可复用 <code>deepseek_v4_flash_43layers_16experts_eager_bf16</code>，选择相同的局部编译区域。</li>
+</ul>
 <h2 id="1">1. 特性背景</h2>
 <p>PyTorch eager 模式按算子执行模型。训练图中大量 pointwise、reduction、view 和 cast 等小算子会产生重复的
 Host 下发和中间 Tensor 读写。<code>torch.compile</code> 使用 TorchDynamo 捕获计算，通过 AOTAutograd 构造训练正反向图，
 再由 TorchInductor 完成图优化、lowering、调度和代码生成。</p>
 <p><code>torchtitan-npu</code> 不重新实现 PyTorch 编译器，而是在 NPU 接入层完成以下工作：</p>
 <ul>
-<li>复用 TorchTitan 配置选择需要编译的训练组件；</li>
+<li>通过 <code>model.local_compile_regions</code> 选择上游注册的编译区域；</li>
 <li>选择 <code>torch_npu</code> 内置的 AscendC Inductor 后端；</li>
 <li>在包导入阶段安装当前软件栈需要的 NPU 兼容 patch。</li>
 </ul>
@@ -240,9 +245,9 @@ Host 下发和中间 Tensor 读写。<code>torch.compile</code> 使用 TorchDyna
 </thead>
 <tbody>
 <tr>
-<td>TorchTitan compile 配置</td>
-<td>训练组件构建与并行化</td>
-<td>选择模型或 loss 是否进入 <code>torch.compile</code></td>
+<td>TorchTitan 局部编译</td>
+<td>模型并行化与训练</td>
+<td>绑定已选择的 <code>@local_compile</code> 函数，并在调用时捕获计算</td>
 </tr>
 <tr>
 <td>AscendC AutoFuse</td>
@@ -259,78 +264,8 @@ Host 下发和中间 Tensor 读写。<code>torch.compile</code> 使用 TorchDyna
 <p>普通 ATen 图优先交给 AutoFuse；完整组件使用 override。这样可以保持模型代码与 NPU 后端解耦，
 避免为同一目标维护多套 wrapper。</p>
 <h2 id="2">2. 用户使用场景与对外接口</h2>
-<h3 id="21-ascendc-autofuse">2.1 启用 AscendC AutoFuse</h3>
-<p>使用 TorchTitan 原生 CLI 配置编译：</p>
-<pre><code class="language-bash">TORCHINDUCTOR_NPU_BACKEND=ascendc \
-bash scripts/run_train.sh \
-  --compile.enable \
-  --compile.components model \
-  --compile.backend inductor \
-  &lt;训练参数&gt;
-</code></pre>
-<p>多机任务在每个参与节点的启动 shell 中执行同一条命令，<code>NODE_IPS</code> 的顺序保持一致：</p>
-<pre><code class="language-bash">source /usr/local/Ascend/cann/set_env.sh
-export TORCHINDUCTOR_NPU_BACKEND=ascendc
-
-NODE_IPS=192.168.1.10,192.168.1.11 \
-NGPU=16 \
-bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a3.sh \
-  --compile.backend inductor \
-  --compile.components model loss \
-  --training.steps 5
-</code></pre>
-<p>该 wrapper 最终调用 <code>scripts/run_train_multinodes.sh</code>；同一节点上的 <code>torchrun</code> 子进程会继承启动 shell
-的环境变量。如果脚本无法自动识别本机地址，设置对应的 <code>LOCAL_HOST</code>。</p>
-<h3 id="22-aot_eager">2.2 使用 <code>aot_eager</code> 检查编译兼容性</h3>
-<pre><code class="language-bash">bash scripts/run_train.sh \
-  --compile.enable \
-  --compile.components model \
-  --compile.backend aot_eager \
-  &lt;训练参数&gt;
-</code></pre>
-<p><code>aot_eager</code> 可检查 Dynamo、AOTAutograd、FakeTensor 和训练反向是否可用，但不会把完整模型交给 AscendC
-AutoFuse。DeepSeek-V4 Flash A3/A5 示例默认使用 <code>inductor</code>；可在命令末尾追加
-<code>--compile.backend aot_eager</code> 检查编译兼容性。</p>
-<p>含 FlexAttention 的模型在 <code>aot_eager</code> 下可能由上游 regional Inductor 单独编译 FlexAttention 区域。
-这仍不等同于完整 TransformerBlock 使用 <code>inductor</code> 编译。</p>
-<h3 id="23">2.3 配置和环境变量</h3>
-<p>本仓直接复用上游 <code>torchtitan.config.CompileConfig</code>：</p>
-<table>
-<thead>
-<tr>
-<th>字段</th>
-<th>当前默认值</th>
-<th>作用</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>enable</code></td>
-<td><code>False</code></td>
-<td>是否启用编译</td>
-</tr>
-<tr>
-<td><code>components</code></td>
-<td><code>["model", "loss"]</code></td>
-<td>选择标准训练路径中的编译组件</td>
-</tr>
-<tr>
-<td><code>backend</code></td>
-<td><code>"inductor"</code></td>
-<td>传给 <code>torch.compile</code> 的 Dynamo backend</td>
-</tr>
-<tr>
-<td><code>enable_async_tensor_parallel</code></td>
-<td><code>False</code></td>
-<td>是否启用 Inductor Async TP</td>
-</tr>
-</tbody>
-</table>
-<p>当前固定的上游基线实际消费 <code>model</code> 和 <code>loss</code>。配置中写入其他名称，不代表对应组件已经编译。
-通用启动脚本直接透传 CLI，不自动启用编译。Flash 示例通过 CLI 默认启用 <code>model</code> 编译；
-需要同时编译 loss 时，追加 <code>--compile.components model loss</code>；关闭编译使用 <code>--compile.no-enable</code>。
-仅设置 <code>--compile.backend</code> 不会自动启用编译，通用入口还需传入 <code>--compile.enable</code>。</p>
-<p>仓库相关环境变量如下：</p>
+<p>通过 <code>MODULE</code> 和 <code>CONFIG</code> 选择 Python recipe，参见<a href="#原生-deepseek-v4-局部编译">原生 DeepSeek-V4 局部编译</a>。
+查看 launcher 选中的配置时可追加 <code>--print-config</code>。</p>
 <table>
 <thead>
 <tr>
@@ -341,44 +276,37 @@ AutoFuse。DeepSeek-V4 Flash A3/A5 示例默认使用 <code>inductor</code>；�
 <tbody>
 <tr>
 <td><code>TORCHINDUCTOR_NPU_BACKEND</code></td>
-<td>选择 Inductor 内部的 NPU Codegen</td>
+<td>选择 Inductor 的 NPU Codegen，示例使用 <code>ascendc</code></td>
 </tr>
 <tr>
 <td><code>ASCEND_SET_ENV_PATH</code></td>
-<td>指定 CANN <code>set_env.sh</code>，未设置时按标准安装路径查找</td>
+<td>指定 CANN 的 <code>set_env.sh</code>，未设置时按标准安装路径查找</td>
 </tr>
 </tbody>
 </table>
 <h2 id="3">3. 特殊背景及限制</h2>
-<h3 id="31-backend">3.1 存在两级 backend，且必须在导入前确定</h3>
-<p><code>compile.backend=inductor</code> 选择 PyTorch Dynamo backend；<code>TORCHINDUCTOR_NPU_BACKEND=ascendc</code> 选择
-Inductor 内部的 NPU Codegen。两者不能互相替代：</p>
+<h3 id="31-pytorch-npu-codegen">3.1 PyTorch 编译后端与 NPU Codegen</h3>
+<p>局部编译的 PyTorch backend 由 <code>@local_compile</code> 的编译参数或 PyTorch 默认值决定。本页示例使用默认的
+Inductor。<code>TORCHINDUCTOR_NPU_BACKEND=ascendc</code> 在 Inductor 内选择 NPU Codegen。</p>
 <pre><code class="language-text">torch.compile backend: inductor
               └── NPU Codegen backend: ascendc
 </code></pre>
-<p><code>torch_npu._inductor</code> 在导入阶段完成后端注册。环境变量必须在 <code>import torch</code> 之前设置；同一进程中先导入框架、
-再修改环境变量，不能可靠切换已经初始化的 Codegen。</p>
-<p><code>scripts/run_train.sh</code> 在启动 Python 前默认设置 AscendC。当前 <code>scripts/run_train_multinodes.sh</code> 不补充该默认值，
-多机任务必须在所有节点启动前显式导出同一变量，并确保所有 rank 使用相同 backend。</p>
+<p><code>scripts/run_train.sh</code> 和 <code>scripts/run_train_multinodes.sh</code> 都在启动 Python 前默认设置 AscendC。需要指定
+其他 Codegen 时，在启动前设置环境变量，并确保所有 rank 使用相同设置。</p>
 <h3 id="32-torch_npu">3.2 当前主线使用 <code>torch_npu</code> 内置后端</h3>
 <p>配套 AscendC backend 已随 <code>torch_npu</code> 安装到 <code>torch_npu/_inductor/ascendc</code>。当前主线不再要求额外安装或
 手工导入旧版独立 <code>inductor_npu_ext</code>，也不再使用旧的 <code>npu_bypass_triton_codegen</code> 方案。</p>
 <p>该后端依赖 PyTorch Inductor 内部 API，并调用配套 CANN AutoFuse。PyTorch、<code>torch_npu</code>、CANN 和
 <code>torchtitan</code> 必须按照<a href="../../user-guides/installation/">软件安装</a>与 <a href="../../requirements.txt"><code>requirements.txt</code></a>
 配套使用，不能只升级其中一个组件后继续复用旧缓存。</p>
-<h3 id="33-block">3.3 标准模型按 Block 编译，并要求完整成图</h3>
-<p>上游 <code>torchtitan.distributed.compile.apply_compile</code> 对每个 TransformerBlock 使用
-<code>compile(..., fullgraph=True)</code>，而不是默认编译整个 Trainer。Block 内无法被 Dynamo 捕获的 Python 行为会直接
-触发编译错误，不会静默拆成多个 Dynamo 图。</p>
+<h3 id="33">3.3 局部编译区域要求完整成图</h3>
+<p>上游 <code>torchtitan.distributed.local_compile</code> 对选定的 <code>@local_compile</code> 函数使用
+<code>torch.compile(..., fullgraph=True)</code>。函数首次调用时发生图捕获，区域内的 Dynamo graph break 会导致编译错误。</p>
 <p>Inductor 对已经捕获图内不支持的节点仍可使用 fallback/extern kernel。Dynamo graph break 和 Inductor
 fallback 发生在不同阶段，排障时需要区分。</p>
-<p>标准编译路径还会启用 <code>skip_fwd_side_effects_in_bwd_under_checkpoint</code>。Activation Checkpointing 在反向重算
-forward 时，不会重新执行依赖 Python mutation 的副作用。因此，影响正确性的 cache 或状态更新不能只依赖
-重算阶段的 Python 副作用；新增状态时应同时审计 eager、AC 重算和 compiled forward。</p>
 <h3 id="34-shapefallback-custom-op">3.4 动态 shape、fallback 和 custom op 均有边界</h3>
-<p>上游会打开 <code>capture_scalar_outputs</code>，用于 token-choice MoE 等数据相关形状；但动态 shape 仍受 Dynamo guard、
-数据相关控制流、layout、stride、view、indirect indexing、SoC 和 dtype 支持范围限制。单一静态 shape 编译通过，
-不能证明变长序列、packed layout 或不同路由 token 数都能复用同一个融合 Kernel。</p>
+<p>动态 shape 受 Dynamo guard、数据相关控制流、layout、stride、view、indirect indexing、SoC 和 dtype
+支持范围限制。变长序列、packed layout 或不同路由 token 数能否复用同一个融合 kernel，需要分别验证。</p>
 <p>训练 custom op 至少需要准确的 dispatcher schema、Fake/Meta 和 Autograd，并保持真实 mutation、alias、shape、
 dtype、device 与 layout 语义。<code>torch.fx.wrap</code> 只阻止 Python wrapper 被展开，不会自动提供这些契约。</p>
 <p>AscendC backend 可以保留不满足 lowering 条件的 fallback 节点。因此训练成功只证明路径可执行，不证明目标区域
@@ -386,10 +314,9 @@ dtype、device 与 layout 语义。<code>torch.fx.wrap</code> 只阻止 Python w
 <h3 id="35-profiling">3.5 首次编译、缓存和 profiling 需要隔离</h3>
 <p><code>torch.compile</code> 使用惰性编译。第一次执行可能包含 Dynamo 捕获、AOTAutograd、Inductor 调度、AutoFuse
 Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论。</p>
-<p>AscendC 融合 Kernel 默认缓存到 <code>/tmp/.npu_kernels_&lt;user&gt;</code>，也可通过
-<code>TORCHINDUCTOR_NPU_EXT_CACHE_DIR</code> 指定。缓存目录依赖文件锁，不能放到无法保证锁语义的跨 OS 共享目录。
-切换软件版本、SoC、backend、模型图、shape 关键配置或 custom op 后，应使用隔离缓存或定向失效相关
-产物；不建议每次训练前无条件清空整个 <code>/tmp</code>。</p>
+<p>AscendC 融合 kernel 缓存在 Inductor 缓存目录的 <code>ascendc/</code> 子目录。<code>TORCHINDUCTOR_CACHE_DIR</code> 可指定缓存根目录。
+缓存目录依赖文件锁，应使用支持文件锁的文件系统。切换软件版本、SoC、backend、模型图、关键 shape 或 custom op
+后，应使用隔离缓存或定向失效相关产物。</p>
 <p>下列调试选项会改变编译或执行行为，不能直接用于正式性能结论：</p>
 <table>
 <thead>
@@ -404,7 +331,7 @@ Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论
 <td>强制重新编译，增加启动时间</td>
 </tr>
 <tr>
-<td><code>TORCHINDUCTOR_NPU_EXT_LAYOUT_CHECK=1</code></td>
+<td><code>TORCHINDUCTOR_ASCENDC_DEBUG=+layoutcheck</code></td>
 <td>增加运行时 layout 检查</td>
 </tr>
 <tr>
@@ -412,17 +339,16 @@ Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论
 <td>改为同步下发，破坏异步执行</td>
 </tr>
 <tr>
-<td><code>TORCHINDUCTOR_NPU_EXT_DEBUG</code></td>
-<td>可能改变 fallback 和融合结构</td>
+<td><code>TORCHINDUCTOR_ASCENDC_DEBUG</code></td>
+<td>根据所选选项改变 fallback、lowering 或融合结构</td>
 </tr>
 <tr>
-<td><code>TORCHINDUCTOR_NPU_EXT_AUTOTUNE_TOPN</code></td>
-<td>增加 PGO 搜索和首次编译成本</td>
+<td><code>TORCHINDUCTOR_ASCENDC_AUTOTUNE_TOPN</code></td>
+<td>控制自动调优的候选 tiling 数量</td>
 </tr>
 </tbody>
 </table>
-<p>PGO 首次执行会自行采集 Kernel 性能，不能与外部 profiling 嵌套。需要评估性能时，应先完成编译并保留缓存，
-再在后续运行中开启 profiler。调试变量的具体取值随配套 <code>torch_npu</code> 演进，应以对应版本手册为准。</p>
+<p>启用自动调优时，先完成编译和调优，再采集用于稳态分析的 profile。调试变量的具体取值以配套 <code>torch_npu</code> 为准。</p>
 <h2 id="4">4. 整体架构</h2>
 <pre><code class="language-mermaid">flowchart TB
     USER[配置函数、CLI 与环境变量]
@@ -435,8 +361,8 @@ Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论
     end
 
     subgraph TORCHTITAN[TorchTitan 训练层]
-        CONFIG[CompileConfig]
-        MODEL[TransformerBlock / loss]
+        CONFIG[model.local_compile_regions]
+        REGION[&quot;@local_compile 函数&quot;]
     end
 
     subgraph PYTORCH[PyTorch 编译层]
@@ -456,7 +382,7 @@ Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论
     USER --&gt; LAUNCH --&gt; ENTRY
     ENTRY --&gt; PATCH
     ENTRY --&gt; EXT
-    ENTRY --&gt; CONFIG --&gt; MODEL --&gt; DYNAMO
+    ENTRY --&gt; CONFIG --&gt; REGION --&gt; DYNAMO
     DYNAMO --&gt; AOT --&gt; INDUCTOR --&gt; BACKEND
     BACKEND --&gt;|满足 lowering 条件| AUTOFUSE --&gt; CACHE --&gt; KERNEL
     BACKEND --&gt;|不满足条件| FALLBACK
@@ -471,20 +397,18 @@ Codegen、C++ wrapper 和 AscendC Kernel 编译，不能用于稳态性能结论
 <p>当前包初始化顺序为：</p>
 <pre><code class="language-text">patches → config → extensions → ops
 </code></pre>
-<p><code>compile</code> 已迁入 <code>extensions/compile/</code>，不再是顶层自动导入阶段。该顺序是运行时契约。NPU patch 必须在模型构建和首次编译前生效。新增初始化逻辑不能随意调整此顺序。
-<code>extensions/compile/dynamo_config.py</code> 随该阶段无条件设置 Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>：guard 管理器在构建 guard 树时标记 tag safe root，之后每次调用命中 tag 即跳过该子树下的完整 guard 检查，从而缩短 guard 求值耗时。该设置只改变 guard 的检查路径，不改变捕获内容与特化行为，也没有关闭开关；<code>specialize_float</code> 保持 torch 默认值，避免编译区域内逐步变化的 Python float 每步触发重编译。</p>
-<h3 id="52-loss">5.2 模型和 loss 编译</h3>
-<p>标准 DeepSeek/Qwen 模型路径通常遵循：</p>
+<p>NPU patch 在模型构建和首次编译前生效。初始化 extensions 时，<code>extensions/compile/dynamo_config.py</code> 设置
+Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子树的 guard 检查。<code>specialize_float</code> 保持 PyTorch 默认值。</p>
+<h3 id="52">5.2 绑定和调用编译区域</h3>
+<p>原生 DeepSeek-V4 的执行顺序如下。</p>
 <pre><code class="language-text">模型构建与 override
-    → TP/EP 等模型内并行变换
-    → Activation Checkpointing
-    → 逐 TransformerBlock torch.compile
-    → FSDP/数据并行包装
+    → BaseModel.parallelize 绑定局部编译区域
+    → 模型内并行变换、Activation Checkpointing、FSDP
+    → 训练中首次调用选定的函数时捕获图
 </code></pre>
-<p>具体顺序由模型 <code>parallelize_fn</code> 决定，新增模型时需要审计实际调用点。GraphTrainer 会采用不同的图捕获和
-SimpleFSDP 顺序，不适用上述标准路径。</p>
-<p>loss 由上游 <code>BaseLoss._maybe_compile</code> 独立检查 <code>components</code>，并使用同一个 <code>compile.backend</code>。模型编译与 loss
-编译互不隐含。</p>
+<p><code>apply_local_compile()</code> 按进程绑定实现。训练中的 loss 函数和模型辅助函数使用同一注册机制，由各自的区域名
+独立启用。普通 <code>TrainerEx</code> 要求 <code>config.compile</code> 为 <code>None</code>，区域选择通过
+<code>config.model.local_compile_regions</code> 完成。GraphTrainer 使用独立的整步编译配置。</p>
 <h3 id="53-ascendc-autofuse-fallback">5.3 AscendC AutoFuse 与 fallback</h3>
 <p>选择 <code>ascendc</code> 后，<code>torch_npu</code> 向 Inductor 注册 NPU scheduling、wrapper Codegen、lowering、decomposition
 和图优化。后端根据 op、SoC、dtype、shape、stride、layout、数据依赖和 mutation/alias 判断节点能否 lowering
@@ -526,19 +450,15 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
 <tbody>
 <tr>
 <td>override</td>
-<td>compile 捕获 override 后的真实 <code>forward</code>；replacement 必须满足 Fake/Meta、Autograd 和布局语义</td>
+<td>首次图捕获使用训练中实际调用的实现。区域内的替换算子需要满足 Fake/Meta、Autograd 和布局语义</td>
 </tr>
 <tr>
 <td>量化训练</td>
-<td><code>TrainerEx</code> 在模型构建前执行编译感知的量化配置转换；量化不会自动启用 compile</td>
+<td><code>TrainerEx</code> 在模型构建前应用量化配置转换。局部编译区域单独选择</td>
 </tr>
 <tr>
-<td>TP/EP/FSDP</td>
-<td>并行化顺序决定编译边界；标准 CompileConfig 不等于 GraphTrainer 的图内通信调度</td>
-</tr>
-<tr>
-<td>Async TP</td>
-<td>要求 compile 已启用、<code>components</code> 包含 <code>model</code> 且存在 TP mesh</td>
+<td>并行与重算</td>
+<td>原生 DeepSeek-V4 要求 TP、CP、PP 均为 1。示例使用 EP8、FSDP8 和 Full AC</td>
 </tr>
 <tr>
 <td>多机训练</td>
@@ -547,18 +467,18 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
 </tbody>
 </table>
 <h2 id="6">6. 验证、支持边界与关键文件索引</h2>
-<h3 id="61-autofuse">6.1 验证 AutoFuse 是否生效</h3>
-<p>不能仅以「训练成功」判断融合生效。建议按以下顺序验证：</p>
+<h3 id="61-autofuse">6.1 验证局部编译和 AutoFuse</h3>
 <ol>
-<li>确认日志出现 <code>Compiling each TransformerBlock with torch.compile</code> 或 loss 编译日志；</li>
-<li>使用 <code>TORCH_COMPILE_DEBUG=1</code> 检查 lowered/fallback summary 和编译产物；</li>
-<li>用真实输入验证正向、反向、输出和梯度；</li>
-<li>通过 profiling 确认真实 <code>autofused_*</code> device Kernel 及原生小算子变化；</li>
-<li>使用相同 checkpoint、输入、并行配置和随机性比较 loss 与 grad norm；</li>
-<li>关闭额外调试开关，在 warmup 后的稳定 step 测量性能。</li>
+<li>追加 <code>--print-config</code>，确认 <code>model.local_compile_regions</code> 与计划启用的区域一致。</li>
+<li>使用真实训练输入调用目标区域。排查图捕获时，在启动前设置
+   <code>TORCH_LOGS=aot_graphs,graph_breaks,recompiles</code> 检查图、graph break 和重编译。</li>
+<li>使用 <code>TORCH_COMPILE_DEBUG=1</code> 检查 Inductor 编译产物及 lowering 和 fallback 日志。通过 profiling 确认
+   实际执行的 <code>autofused_*</code> device kernel。</li>
+<li>使用相同 checkpoint、输入、并行配置和随机性比较 eager 与编译运行的 loss 和梯度范数。</li>
+<li>关闭额外调试开关，在预热完成后测量稳态性能。</li>
 </ol>
-<p>融合可能改变中间结果物化位置和浮点运算分组。数值验收应区分 bit-wise 一致、容差一致和收敛一致，不能只用
-训练是否出现 NaN 作为标准。</p>
+<p>配置输出只能确认区域已经选中。编译和融合分别以实际调用产生的图和运行时采集到的融合 kernel 为依据。
+融合可能改变中间结果物化位置和浮点运算分组，数值验收应区分 bit-wise 一致、容差一致和收敛一致。</p>
 <h3 id="62">6.2 当前支持边界</h3>
 <table>
 <thead>
@@ -570,29 +490,24 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
 </thead>
 <tbody>
 <tr>
-<td>标准模型编译</td>
-<td><code>components</code> 包含 <code>model</code></td>
-<td>上游按 Block 使用 <code>fullgraph=True</code>；具体 shape 受后端覆盖约束</td>
-</tr>
-<tr>
-<td>loss 编译</td>
-<td><code>components</code> 包含 <code>loss</code></td>
-<td>独立于模型编译；收益取决于 loss 图规模和 fallback</td>
+<td>原生局部编译</td>
+<td><code>model.local_compile_regions</code> 选择已注册的名称</td>
+<td>空列表使用 eager。选择 <code>loss</code> 编译已注册的 loss 函数。选择 <code>rope</code> 或 <code>fp32_to_bf16_split</code> 后，在实际调用对应函数时捕获图</td>
 </tr>
 <tr>
 <td>AscendC AutoFuse</td>
-<td><code>backend=inductor</code> 且 NPU backend 为 <code>ascendc</code></td>
-<td>实际融合范围由 <code>torch_npu</code>、CANN、SoC、dtype、shape 和 layout 决定</td>
+<td>使用 Inductor 并设置 <code>TORCHINDUCTOR_NPU_BACKEND=ascendc</code></td>
+<td>融合范围由 <code>torch_npu</code>、CANN、SoC、dtype、shape 和 layout 决定</td>
 </tr>
 <tr>
-<td><code>aot_eager</code> 检查</td>
-<td><code>backend=aot_eager</code></td>
-<td>可验证成图和正反向，不证明 AutoFuse 性能</td>
+<td><code>aot_eager</code> 诊断</td>
+<td>PyTorch 调试程序在绑定区域前设置 <code>torch.compiler.set_default_backend("aot_eager")</code></td>
+<td>区域列表只选择函数。该诊断仅用于排查 Dynamo 和 AOTAutograd 的图捕获与正反向执行</td>
 </tr>
 <tr>
 <td>GraphTrainer</td>
-<td>选择 <code>graph_trainer_*</code> 配置</td>
-<td>独立特性，不属于本文标准 CompileConfig 路径</td>
+<td>选择对应的 <code>graph_trainer_*</code> 配方</td>
+<td>使用独立的整步捕获和编译配置</td>
 </tr>
 </tbody>
 </table>
@@ -616,7 +531,7 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
 <tr>
 <td>本仓</td>
 <td><code>scripts/run_train_multinodes.sh</code></td>
-<td>多机启动和 compile 参数；NPU backend 需在各节点显式统一</td>
+<td>多机启动与 AscendC 默认 Codegen</td>
 </tr>
 <tr>
 <td>本仓</td>
@@ -641,12 +556,12 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
 <tr>
 <td>本仓</td>
 <td><code>torchtitan_npu/extensions/torchtitan/trainer.py</code></td>
-<td>编译感知的 NPU Trainer 与量化转换</td>
+<td>NPU Trainer、量化转换与原生训练的 <code>config.compile</code> 校验</td>
 </tr>
 <tr>
-<td>上游/外部依赖</td>
-<td><code>torchtitan.config.CompileConfig</code>、<code>torchtitan.distributed.compile</code></td>
-<td>标准 compile 配置、Block 编译、Async TP 和 regional Inductor</td>
+<td>上游 TorchTitan</td>
+<td><code>torchtitan.distributed.local_compile</code>、<code>torchtitan.models.base.model.BaseModel.parallelize</code></td>
+<td>注册并绑定函数级编译区域</td>
 </tr>
 <tr>
 <td>外部依赖</td>
@@ -665,7 +580,7 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
         <a href="../sdc/" class="btn btn-neutral float-left" title="静默数据损坏检测（SDC）"><span class="icon icon-circle-arrow-left"></span> Previous</a>
-        <a href="../torchft_last_words/" class="btn btn-neutral float-right" title="TorchFT 遗言保存">Next <span class="icon icon-circle-arrow-right"></span></a>
+        <a href="../torchft_preemption/" class="btn btn-neutral float-right" title="TorchFT 计划抢占">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
   <hr/>
@@ -691,7 +606,7 @@ SimpleFSDP 顺序，不适用上述标准路径。</p>
       <span><a href="../sdc/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
-      <span><a href="../torchft_last_words/" style="color: #fcfcfc">Next &raquo;</a></span>
+      <span><a href="../torchft_preemption/" style="color: #fcfcfc">Next &raquo;</a></span>
     
   </span>
 </div>

@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -105,11 +109,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -117,23 +119,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -176,19 +172,25 @@
                 <h1 id="deepseek-v4-lora">DeepSeek-V4 LoRA 微调</h1>
 <p>DeepSeek-V4 支持对普通线性层、分组线性层和路由专家添加 LoRA 适配器。训练时冻结基座参数，只更新适配器；训练结果可导出为 PEFT 格式，也可离线合并到基座权重。</p>
 <h2 id="_1">启用方式</h2>
-<p>完整 Flash 模型使用 <code>deepseek_v4_flash_lora</code> 配置，普通层和专家的秩均为 16，缩放参数 <code>alpha</code> 为 32。启动脚本沿用对应 CPT 入口的节点、数据、并行和编译配置，并开启检查点保存：</p>
-<pre><code class="language-bash">NODE_IPS=&quot;${NODE_IPS}&quot; \
-HF_ASSETS_PATH=/path/to/tokenizer \
-CKPT_INIT_LOAD_PATH=/path/to/base-weights \
-CKPT_SAVE_LOAD_PATH=/path/to/run/checkpoint \
-bash examples/deepseek_v4/deepseek_v4_flash_lora_4k_a3.sh \
-  --optimizer.name AdamW \
-  --training.steps 500 \
-  --checkpoint.interval 100
-</code></pre>
-<p>A5 使用 <code>CONFIG=deepseek_v4_flash_lora bash examples/deepseek_v4/deepseek_v4_flash_cpt_4k_a5.sh --checkpoint.no-load-only --checkpoint.save-training-state</code>，直接调用 A5 CPT 入口，默认启用 block-FP8。运行前按实际设备和数据设置节点、卡数、并行参数及输入路径，详见<a href="../../examples/deepseek_v4/readme.md">训练示例</a>。命令末尾的普通 CLI 参数可覆盖默认值。</p>
+<p>完整 Flash 模型使用 <code>torchtitan_npu_recipes.models.deepseek_v4.deepseek_v4_flash_lora_4k_a3</code>，rank 为 16、<code>alpha</code> 为 32，开启 checkpoint 和训练状态保存。工厂无参数；tokenizer、数据和 checkpoint 路径直接在 Python 配方中设置，也可修改返回配置中的对应字段。完整调用方式及当前 NPU 编译限制见<a href="../../torchtitan_npu_recipes/README.md">训练示例</a>。A5 LoRA 需要自定义完整 Python 配置，不能仅替换 A5 launcher 的 <code>CONFIG</code> 来继承量化默认值。</p>
 <h3 id="_2">模型与优化器配置</h3>
-<p>自定义配置通过 <code>deepseek_v4_flash(converters=[DeepSeekV4LoRAConverter.Config(...)])</code> 启用 LoRA；秩、缩放参数和目标模块在转换器中设置，无需额外启用开关。配置自动选择 LoRA 并行化与检查点管理器。</p>
+<p>自定义秩和缩放参数时，在 AdamW 训练配置中应用原生 LoRA transform，并选择 LoRA 检查点管理器：</p>
+<pre><code class="language-python">from torchtitan.config.transform import apply_transforms
+
+from torchtitan_npu_recipes.tests.ci.deepseek_v4 import deepseek_v4_flash
+from torchtitan_npu.models.deepseek_v4.lora import deepseek_v4_lora_transform
+from torchtitan_npu.models.deepseek_v4.peft import DeepSeekV4PEFTCheckpointManager
+
+
+def custom_v4_lora():
+    config = apply_transforms(
+        deepseek_v4_flash(num_mtp_layers=0),
+        [deepseek_v4_lora_transform(rank=8, alpha=16)],
+    )
+    config.checkpointer = DeepSeekV4PEFTCheckpointManager.Config(save_training_state=True)
+    return config
+</code></pre>
+<p>运行时将 <code>CKPT_INIT_LOAD_PATH</code> 指向固定基座，将 <code>CKPT_SAVE_LOAD_PATH</code> 指向检查点目录。</p>
 <table>
 <thead>
 <tr>
@@ -198,11 +200,11 @@ bash examples/deepseek_v4/deepseek_v4_flash_lora_4k_a3.sh \
 </thead>
 <tbody>
 <tr>
-<td><code>--optimizer.name AdamW</code></td>
+<td><code>--optim.optimizer.name AdamW</code></td>
 <td>使用 AdamW 更新适配器</td>
 </tr>
 <tr>
-<td><code>--optimizer.name Muon</code></td>
+<td><code>--optim.optimizer.name Muon</code></td>
 <td>使用 Muon 与 AdamW 混合更新；专家 gate/up 适配器 B 分开由 Muon 更新，要求 TP=PP=1</td>
 </tr>
 <tr>
@@ -215,17 +217,18 @@ bash examples/deepseek_v4/deepseek_v4_flash_lora_4k_a3.sh \
 </tr>
 </tbody>
 </table>
-<p>未启用量化时，LoRA 沿用原有基座配置。使用已有 TorchAO-NPU 参数量化方案时，LoRA 配置保留所选量化策略，基座参数沿用原策略选择，适配器保持 BF16。替换整个模块且无法保留适配器前向计算的方案会在配置阶段报错。优化器和并行配置详见 <a href="../muon_optimizer/">Muon 优化器</a>与<a href="../../developer_guides/context_parallel/">上下文并行</a>。</p>
+<p>未启用量化时，LoRA 沿用原有基座配置。使用已有 TorchAO-NPU 参数量化方案时，LoRA 配置保留所选量化策略，基座参数沿用原策略选择，适配器保持 BF16。替换整个模块且无法保留适配器前向计算的方案会在配置阶段报错。优化器和并行配置详见 <a href="../muon_optimizer/">Muon 优化器</a>与<a href="../context_parallel/">上下文并行</a>。</p>
 <p>模型并行化后、创建优化器前冻结非 LoRA 参数，并关闭 MoE 负载均衡更新，保留基座路由偏置。需要只训练部分适配器时，可在并行化回调返回后冻结对应参数，例如冻结全部 <code>lora_a</code>、仅训练 B。</p>
 <h2 id="_3">检查点与断点续训</h2>
-<p>周期检查点使用原生 DCP 格式。<code>checkpoint.periodic_save_adapter_only=True</code> 时，只保存适配器和路由缓冲区，不重复保存冻结的基座。启用 <code>checkpoint.save_training_state=True</code> 后，还会保存优化器、调度器、数据加载器和训练步数；上述 LoRA 启动脚本已启用此选项。</p>
-<p>断点续训时保持相同基座、训练总步数和检查点目录，并通过 <code>--checkpoint.load-step 100</code> 指定恢复点。</p>
+<p>周期检查点使用原生 DCP 格式。<code>checkpointer.periodic_save_adapter_only=True</code> 时，只保存适配器和路由缓冲区，不重复保存冻结的基座。启用 <code>checkpointer.save_training_state=True</code> 后，还会保存优化器、调度器、数据加载器和训练步数；上述 LoRA 启动脚本已启用此选项。</p>
+<p>断点续训时保持相同基座、训练总步数和检查点目录，并通过 <code>--checkpointer.load-step 100</code> 指定恢复点。</p>
+<p>自动恢复优先选择包含完整训练状态的 LoRA DCP，检查点清理会保留该恢复点。</p>
 <p>最后一步默认导出 PEFT 适配器。若需要将最后一步也保存为可续训的 DCP 检查点，设置：</p>
-<pre><code class="language-bash">--checkpoint.no-last-save-in-peft --checkpoint.no-last-save-model-only
+<pre><code class="language-bash">--checkpointer.no-last-save-in-peft --checkpointer.no-last-save-model-only
 </code></pre>
 <h2 id="_4">导出与加载适配器</h2>
 <p>PEFT 导出生成 <code>adapter_model.safetensors</code> 和 <code>adapter_config.json</code>，只包含适配器权重及配置。导出目录须为本地文件系统路径。</p>
-<p>使用 <code>--checkpoint.peft-base-model-name-or-path</code> 指定供外部加载器使用的 Hugging Face 基座 ID 或目录。未指定时，优先采用 HF 初始检查点路径，否则采用 HF 资源路径；原生 DCP 路径不会写入基座标识。</p>
+<p>使用 <code>--checkpointer.peft-base-model-name-or-path</code> 指定供外部加载器使用的 Hugging Face 基座 ID 或目录。未指定时，优先采用 HF 初始检查点路径，否则采用 HF 资源路径；原生 DCP 路径不会写入基座标识。</p>
 <p>加载时使用与训练相同、且 Transformers 能够加载的基座：</p>
 <pre><code class="language-python">from peft import PeftModel
 from transformers import AutoModelForCausalLM
@@ -258,7 +261,7 @@ model = PeftModel.from_pretrained(base, &quot;/path/to/run/checkpoint/step-500&q
 </tr>
 <tr>
 <td>MTP 适配器</td>
-<td>使用原生检查点；需要 PEFT 导出时设置 <code>include_mtp=False</code></td>
+<td>使用原生检查点；需要 PEFT 导出时用 <code>num_mtp_layers=0</code> 构建基座配置</td>
 </tr>
 <tr>
 <td>完整模型 HF 导出</td>
@@ -271,9 +274,12 @@ model = PeftModel.from_pretrained(base, &quot;/path/to/run/checkpoint/step-500&q
 </tbody>
 </table>
 <p>集成测试复用现有入口：<code>deepseek_v4</code> 中的 <code>dsv4_lora_ep2_fsdp2</code> 检查训练与导出，独立 <code>deepseek_v4_checkpoint</code> suite 中的 <code>dsv4_lora_resume_ep2_fsdp2</code> 在支持分布式 DCP 的运行环境中检查断点续训。运行方式见<a href="../../tests/integration_tests/README.md">集成测试说明</a>。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests /tmp/v4-lora-resume \
+  --test_suite deepseek_v4_checkpoint --test_name dsv4_lora_resume_ep2_fsdp2 --ngpu 2 --no-parallel
+</code></pre>
 <p>合并工具先验证 rank、专家数和量化序列化格式，再按需读取 adapter A/B。结果写入临时目录，全部成功后才发布输出；写入失败会清理临时文件。</p>
 <p>支持 block-FP8 的 Ascend 950 设备（CANN 9.2.0 release，2026-09-09 软件包）使用 <code>deepseek_v4_quantized</code> suite 运行 <code>dsv4_lora_block_fp8_ep2_fsdp2</code>，使用真实 TorchAO-NPU block-FP8 recipe 验证量化基座、浮点 adapter 及训练更新。</p>
-<p>专家 gate/up B 参数分别保存为 <code>w1_lora_b</code> 和 <code>w3_lora_b</code>，共享 <code>w13_lora_a</code>，PEFT 导出格式保持不变。普通 <code>model.load_state_dict</code> 可拆分旧的 <code>w13_lora_b</code> 权重；旧版交错参数的原生 DCP 不能直接续训，因为参数分组及优化器状态已改变。请使用生成该 checkpoint 的版本导出并合并适配器，再从合并后的基座开始新训练。</p>
+<p>融合专家 gate/up 适配器使用 <code>w13.lora_a.weight</code> 和 <code>w13.lora_b.weight</code> 保存。旧版使用 <code>w13_lora_b</code> 的原生 DCP 不能直接续训。请使用生成该 checkpoint 的版本导出并合并适配器，再从合并后的基座开始新训练。</p>
               
             </div>
           </div><footer>

@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <link rel="shortcut icon" href="../../img/favicon.ico" />
+    <title>本地运行测试 - torchtitan-npu</title>
+    <link rel="stylesheet" href="../../css/theme.css" />
+    <link rel="stylesheet" href="../../css/theme_extra.css" />
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
+    
+      <script>
+        // Current page data
+        var mkdocs_page_name = "\u672c\u5730\u8fd0\u884c\u6d4b\u8bd5";
+        var mkdocs_page_input_path = "developer_guides/local_testing.md";
+        var mkdocs_page_url = null;
+      </script>
+    
+    <!--[if lt IE 9]>
+      <script src="../../js/html5shiv.min.js"></script>
+    <![endif]-->
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+      <script>hljs.highlightAll();</script> 
+</head>
+
+<body class="wy-body-for-nav" role="document">
+
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side stickynav">
+    <div class="wy-side-scroll">
+      <div class="wy-side-nav-search">
+          <a href="../.." class="icon icon-home"> torchtitan-npu
+        </a>
+      </div>
+
+      <div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../AGENTS/">文档规则</a>
+                </li>
+              </ul>
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../architecture/">torchtitan-npu 架构边界</a>
+                </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Community</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../community/governance/">社区治理</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Developer guides</span></p>
+              <ul class="current">
+                  <li class="toctree-l1"><a class="reference internal" href="../checkpoint/">Checkpoint 使用指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../config_extensions/">NPU 配置扩展指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">本地运行测试</a>
+    <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_2">选择测试入口</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">准备环境</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#cpu">CPU 单元测试</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#npu">NPU 冒烟测试</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#npu_1">NPU 训练集成测试</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">判断结果与排查失败</a>
+    </li>
+    </ul>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../low-value-ut-principles/">低价值 UT 原则</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../metrics_and_debugging/">调试支持特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../python_recipes/">Python 训练配置</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../unit-test-architecture/">Unit Test 架构与迁移方案</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Feature guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/activation_offload/">FullAC 激活卸载</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/context_parallel/">DeepSeek-V4 系列上下文并行</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_graph_trainer_recompute/">DeepSeek-V4 GraphTrainer 激活重计算</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_lora/">DeepSeek-V4 LoRA 微调</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/ep_process_group/">EP 通信域分离</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/expert_replication/">单副本内 Dense 副本与路由专家分片</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/fused_ops/">融合算子接入指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/low_precision_training/">低精度训练</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/mtp/">DeepSeek-V4 MTP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">User guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/installation/">软件安装</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/quickstart/">快速上手</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+              </ul>
+      </div>
+    </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap">
+      <nav class="wy-nav-top" role="navigation" aria-label="Mobile navigation menu">
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../..">torchtitan-npu</a>
+        
+      </nav>
+      <div class="wy-nav-content">
+        <div class="rst-content"><div role="navigation" aria-label="breadcrumbs navigation">
+  <ul class="wy-breadcrumbs">
+    <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
+          <li class="breadcrumb-item">Developer guides</li>
+      <li class="breadcrumb-item active">本地运行测试</li>
+    <li class="wy-breadcrumbs-aside">
+    </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+            <div class="section" itemprop="articleBody">
+              
+                <h1 id="_1">本地运行测试</h1>
+<p>在 Linux 环境中，从 <code>torchtitan-npu</code> 仓库根目录运行以下测试命令，全程使用同一个 Python 环境。</p>
+<h2 id="_2">选择测试入口</h2>
+<table>
+<thead>
+<tr>
+<th>验证目标</th>
+<th>入口</th>
+<th>设备要求</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>配置、模型组件和工具的 CPU 行为</td>
+<td><code>python -m pytest tests/unit_tests</code></td>
+<td>无需可用的 NPU 设备，仍需配套的 Python 包与运行库</td>
+</tr>
+<tr>
+<td>算子、注册和小范围设备行为</td>
+<td><code>python -m pytest tests/smoke_tests</code></td>
+<td>配套 CANN 环境，设备用例需要 Ascend NPU</td>
+</tr>
+<tr>
+<td>多步训练、分布式执行和 checkpoint 续训</td>
+<td><code>tests.integration_tests.run_tests</code></td>
+<td>按用例准备 NPU、数据和模型资产</td>
+</tr>
+<tr>
+<td>格式、类型和合规检查</td>
+<td><a href="../lint_guide/">Lint 指南</a></td>
+<td>CPU 环境</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_3">准备环境</h2>
+<p>先按<a href="../../user-guides/installation/">安装指南</a>安装本分支配套的 PyTorch、torch-npu、TorchTitan 和插件。CPU 单测也会导入真实的插件和上游模块，需要相应依赖及其共享库。</p>
+<p>从 CPU 单测开始也需要加载 CANN 运行库。若安装目录不同，将以下路径替换为本机的环境脚本。</p>
+<pre><code class="language-bash">source &quot;${ASCEND_SET_ENV_PATH:-/usr/local/Ascend/cann/set_env.sh}&quot;
+</code></pre>
+<p>已预装配套 PyTorch 和 torch-npu、没有本地 wheel 目录时，直接安装测试依赖。有本地 wheel 目录时，可在安装命令中加上 <code>--find-links "$TORCH_PACKAGE_DIR"</code>，其中 <code>TORCH_PACKAGE_DIR</code> 指向已解压的 wheel 目录。已有测试依赖的环境可直接运行 <code>python -m pip check</code>。</p>
+<pre><code class="language-bash">python -m pip install -r requirements-dev.txt
+python -m pip check
+</code></pre>
+<p>部分测试会读取上游源码或测试资产。使用仓内辅助函数准备 <code>requirements.txt</code> 声明版本对应的 checkout，并指定其目录。该函数会检查已有 checkout 的工作区状态。<a href="../../.ci/setup_torchtitan.sh">上游准备脚本</a></p>
+<pre><code class="language-bash">source .ci/setup_torchtitan.sh
+_setup_torchtitan &quot;$PWD/third_party/torchtitan&quot;
+export TORCHTITAN_DIR=&quot;$PWD/third_party/torchtitan&quot;
+export PYTHONPATH=&quot;$PWD:$TORCHTITAN_DIR${PYTHONPATH:+:$PYTHONPATH}&quot;
+</code></pre>
+<p><code>TORCHTITAN_COMMIT</code> 可覆盖辅助脚本选择的版本。按本分支默认配套测试时，应确认该变量没有指向其他版本。运行前可检查当前解释器及其安装的包版本。</p>
+<pre><code class="language-bash">python - &lt;&lt;'PY'
+import sys
+from importlib.metadata import version
+from importlib.util import find_spec
+
+print(sys.executable)
+print(&quot;torchtitan source:&quot;, find_spec(&quot;torchtitan&quot;).origin)
+for name in (&quot;torch&quot;, &quot;torch-npu&quot;, &quot;torchtitan&quot;, &quot;pytest&quot;):
+    print(name, version(name))
+PY
+</code></pre>
+<h2 id="cpu">CPU 单元测试</h2>
+<p>先运行单个文件，确认测试环境可用。<code>TORCH_DEVICE_BACKEND_AUTOLOAD=0</code> 在启动 Python 前设置，用于关闭 PyTorch 的设备后端自动加载。</p>
+<pre><code class="language-bash">TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -v -rs --tb=short \
+  tests/unit_tests/config/test_config_loader.py -x
+</code></pre>
+<p>未安装可选包 <code>torchft</code> 时，pytest 不会收集 TorchFT 目录下的单测，跳过统计中也不会列出这些用例。CI 单测镜像已预装 <code>torchft==0.2.0</code>。本地运行这组用例时，请安装同一版本并确认环境中已有 <code>psutil</code>。</p>
+<p>运行整个 CPU 单测目录。</p>
+<pre><code class="language-bash">TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -v -rs --tb=short \
+  tests/unit_tests -x
+</code></pre>
+<p><code>-x</code> 在首个失败后停止，<code>--tb=short</code> 缩短错误堆栈，<code>-rs</code> 显示跳过原因。定位具体用例时，先列出单个文件的测试节点，再用节点名运行。</p>
+<pre><code class="language-bash">TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest --collect-only -q \
+  tests/unit_tests/config/test_config_loader.py
+
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -v --tb=short \
+  tests/unit_tests/config/test_config_loader.py::test_loader_converts_upstream_recipe_before_applying_launch_options
+</code></pre>
+<p>收集测试时同样会导入测试模块及其依赖。当前部分待迁移用例由 <code>conftest.py</code> 排除或跳过，结果需同时记录执行数、跳过原因和未收集范围。<code>tests/unit_tests/tooling/</code> 属于仓库工具自测，统计产品 UT 覆盖时单独列出。<a href="../unit-test-architecture/">单测目录与统计边界</a> · <a href="../../tests/unit_tests/conftest.py">单测收集规则</a></p>
+<h2 id="npu">NPU 冒烟测试</h2>
+<p>在已加载 CANN 的环境中，确认当前进程能看到 NPU。多卡共享机器上，可通过 <code>ASCEND_RT_VISIBLE_DEVICES</code> 选择分配给本次测试的设备。</p>
+<pre><code class="language-bash">python - &lt;&lt;'PY'
+import torch
+import torch_npu
+
+assert torch.npu.is_available(), &quot;Ascend NPU is unavailable&quot;
+print(&quot;Visible NPUs&quot;, torch.npu.device_count())
+PY
+</code></pre>
+<p>在具备对应设备和算子依赖的环境中运行冒烟目录，或将路径替换为本次修改涉及的测试文件。</p>
+<pre><code class="language-bash">python -m pytest -v -rs --tb=short tests/smoke_tests
+</code></pre>
+<p>部分测试只适用于特定设备。例如 Ascend 950 上的 MX 权重加载测试会自行生成权重样本，可单独运行。</p>
+<pre><code class="language-bash">python -m pytest -v -rs --tb=short \
+  tests/smoke_tests/checkpoint/test_mx_loading.py
+</code></pre>
+<p>设备和依赖不满足时，测试可能显示 <code>SKIPPED</code>。运行结果应列出实际执行的设备用例。部分 smoke 文件未统一标记 <code>smoke</code>，按目录或文件路径选择测试可以覆盖这些文件。</p>
+<p>本地遇到 Triton host stub 使用 C++17、PyTorch 头文件要求 C++20 的编译错误时，先检查编译器和 Triton-Ascend 配套。当前 CI 对 <code>test_mhc_triton.py</code> 和 Qwen merged GDN 用例设置了工具链相关的排除项；如本地采用相同排除范围，需在结果中记录未执行的用例。<a href="../../.ci/smoke_test.sh">CI 冒烟脚本</a></p>
+<h2 id="npu_1">NPU 训练集成测试</h2>
+<p>沿用上节的 CANN 环境，运行集成测试。每次运行使用新的空输出目录。runner 会创建不存在的目录，并拒绝非空目录。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/local-integration
+</code></pre>
+<p>通过 <code>python -m tests.integration_tests.run_tests --help</code> 查看用例选择和卡数等参数。用例的设备要求和所需资产见<a href="../../tests/integration_tests/README.md">集成测试指南</a>。</p>
+<h2 id="_4">判断结果与排查失败</h2>
+<ul>
+<li>pytest 的退出码为 <code>0</code> 且目标用例显示 <code>PASSED</code>，表示这些用例通过。<code>SKIPPED</code> 和 <code>deselected</code> 分别记录为跳过和排除。</li>
+<li>集成 runner 会输出每个用例的启动命令、rank 日志和耗时。检查目标用例确实执行、子进程退出码及 runner 退出码均为 <code>0</code>，并确认该用例的数值或续训断言通过。</li>
+<li>集成产物保存在 <code>&lt;输出目录&gt;/&lt;用例名&gt;/test_run/</code>，包括配置指定的 TensorBoard 和 checkpoint。golden 比较与续训比较使用 TensorBoard 标量；数值不一致时保留双方版本、环境、原始日志和事件文件。<a href="../numerical_alignment/">精度对齐指南</a></li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>现象</th>
+<th>检查方向</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>收集阶段出现 <code>ImportError</code>、共享库错误或上游符号缺失</td>
+<td>检查当前解释器、软件配套、<code>TORCHTITAN_DIR</code>、CANN 环境及测试依赖</td>
+</tr>
+<tr>
+<td>临时脚本无法执行或出现 <code>AF_UNIX path too long</code></td>
+<td>将 <code>TMPDIR</code> 设为可写、允许执行且路径较短的目录，再运行测试</td>
+</tr>
+<tr>
+<td>NPU 不可见或设备测试全部跳过</td>
+<td>检查驱动、固件、CANN 环境、设备分配和跳过原因</td>
+</tr>
+<tr>
+<td>输出目录非空</td>
+<td>为本次运行指定新的目录，保留已有结果</td>
+</tr>
+<tr>
+<td>用例被迁移门禁跳过，或设备数不足</td>
+<td>核对 runner 输出、用例定义和所需 NPU 数量</td>
+</tr>
+<tr>
+<td>训练报错或 DCP 运行时加载失败</td>
+<td>从输出的完整启动命令和各 rank 日志定位运行时错误，按集成指南检查对应能力的限制</td>
+</tr>
+<tr>
+<td>golden loss 或续训指标不一致</td>
+<td>对照固定配置和软件版本检查差异，按精度指南完成分析后再判断基线是否需要更新</td>
+</tr>
+</tbody>
+</table>
+<p>对照 CI 环境时，查看<a href="../../.ci/unit_test.sh">单测脚本</a>如何启动 pytest。NPU 冒烟和集成测试共用<a href="../../.ci/setup_torchtitan.sh">环境准备脚本</a>，集成测试的用例排除项见<a href="../../.ci/integration_test.sh">集成脚本</a>。</p>
+              
+            </div>
+          </div><footer>
+    <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
+        <a href="../lint_guide/" class="btn btn-neutral float-left" title="Lint 指南"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../low-value-ut-principles/" class="btn btn-neutral float-right" title="低价值 UT 原则">Next <span class="icon icon-circle-arrow-right"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <!-- Copyright etc -->
+  </div>
+
+  Built with <a href="https://www.mkdocs.org/">MkDocs</a> using a <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+</footer>
+          
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <div class="rst-versions" role="note" aria-label="Versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    
+    
+      <span><a href="../lint_guide/" style="color: #fcfcfc">&laquo; Previous</a></span>
+    
+    
+      <span><a href="../low-value-ut-principles/" style="color: #fcfcfc">Next &raquo;</a></span>
+    
+  </span>
+</div>
+    <script src="../../js/jquery-3.6.0.min.js"></script>
+    <script>var base_url = "../..";</script>
+    <script src="../../js/theme_extra.js"></script>
+    <script src="../../js/theme.js"></script>
+    <script>
+        jQuery(function () {
+            SphinxRtdTheme.Navigation.enable(true);
+        });
+    </script>
+
+</body>
+</html>

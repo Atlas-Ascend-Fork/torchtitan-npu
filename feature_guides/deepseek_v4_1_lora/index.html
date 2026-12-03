@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepSeek-V4.1 LoRA</a>
     <ul class="current">
@@ -97,11 +101,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -109,23 +111,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -166,23 +162,32 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="deepseek-v41-lora">DeepSeek-V4.1 LoRA</h1>
-<p>V4.1 复用已有的 dense、batched 和 routed-expert LoRA 实现。训练时冻结基座、Engram 表和视觉编码器，保留 Engram 查表路径。AdamW 和 Muon 仅更新 adapter；Muon 使用逐头布局和独立的 gate/up 专家因子，输出头和 indexer 沿用 AdamW fallback。</p>
+<p>V4.1 复用 dense、batched 和 routed-expert LoRA 实现。LoRA 冻结基座权重和 Engram 表，保留 Engram 查表路径。Muon 使用逐头布局和独立的 gate/up 专家因子，AdamW 处理其余匹配的参数。</p>
 <h2 id="_1">训练</h2>
-<p>LoRA 脚本复用现有 CPT 入口，默认选择多模态 <code>deepseek_v4_1_flash_lora</code>、参考算子和 eager 执行，并清空 optimizer swap override，与下述 LoRA 集成用例的执行方式一致。基座权重、tokenizer、Engram token map 和模型配置需要匹配，节点数和并行参数按实际资源设置：</p>
-<pre><code class="language-sh">NODE_IPS=&quot;${NODE_IPS}&quot; \
-HF_ASSETS_PATH=/path/to/tokenizer \
-CKPT_INIT_LOAD_PATH=/path/to/v41-hf-base \
-CKPT_SAVE_LOAD_PATH=/path/to/run/checkpoint \
-bash examples/deepseek_v4_1/deepseek_v4_1_flash_lora_4k_a3.sh \
-  --optimizer.name Muon \
-  --training.steps 150 --checkpoint.interval 50
+<p>公开配方 <code>deepseek_v4_1_flash_lora_4k_a3</code> 默认使用 128 卡、4K 上下文、eager 执行和 Muon。运行前，在 <code>torchtitan_npu_recipes/models/deepseek_v4_1.py</code> 中找到该函数，在返回配置前按实际数据和存储设置 checkpoint 路径，并让基座权重、tokenizer 和 Engram token map 与模型匹配。以下为 150 步、每 50 步保存一次的配置示例。</p>
+<pre><code class="language-python">config.training.steps = 150
+config.checkpointer.initial_load_path = &quot;/path/to/v41-hf-base&quot;
+config.checkpointer.folder = &quot;/path/to/run/checkpoint&quot;
+config.checkpointer.interval = 50
 </code></pre>
-<p>使用 <code>--optimizer.name AdamW</code> 选择 AdamW。默认 rank 为 16、alpha 为 32，专家 rank 为 16。通过 <code>CONFIG=deepseek_v4_1_flash_text_lora</code> 使用同一脚本训练正式纯文本模型：脚本将默认数据集切换为 <code>c4_test</code>，也可用 <code>DATASET</code>、<code>DATASET_PATH</code> 选择文本数据。多模态默认数据集为 <code>cc12m-test</code>。用户环境变量与末尾 CLI 参数可覆盖脚本默认值。</p>
-<p><code>deepseek_v4_1_debugmodel_lora</code> 为纯文本调试配置。设备数量应满足模型内存需求，仅缩小并行度不会缩小模型。</p>
-<p>从 native DCP 基座初始化时增加 <code>--checkpoint.no-initial-load-in-hf</code>。恢复 native checkpoint 时，保持 EP 度数、Engram 表结构、tokenizer 映射和 LoRA 配置一致。</p>
+<p>将 <code>NODE_IPS</code> 设为训练节点的地址列表。以下命令以每节点 8 卡启动训练。</p>
+<pre><code class="language-sh">HF_ASSETS_PATH=/path/to/tokenizer \
+NODE_IPS=&quot;${NODE_IPS}&quot; NGPU=8 \
+MODULE=torchtitan_npu_recipes.models.deepseek_v4_1 \
+CONFIG=deepseek_v4_1_flash_lora_4k_a3 \
+bash scripts/run_train_multinodes.sh
+</code></pre>
+<p>切换为 AdamW 时，在 Python 配方中设置 <code>config.optim.optimizer.optimizers = [AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-6)]</code>。LoRA 默认 rank 为 16、alpha 为 32，专家 rank 为 16。</p>
+<p>8 卡纯文本配方使用 <code>MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1</code> 和 <code>CONFIG=deepseek_v4_1_flash_40layers_16experts_text_lora</code>。模型内存需求取决于具体模型配置和并行策略。</p>
+<p>从 native DCP 基座初始化时，在 Python 配方中设置 <code>config.checkpointer.initial_load_in_hf = False</code>。恢复训练 checkpoint 时，保持 checkpoint 路径、EP 度数、Engram 表结构、tokenizer 映射和 LoRA 配置一致，并在启动命令末尾追加 <code>--resume-step 50</code> 指定恢复点。</p>
+<p>当 LoRA 权重为 BF16 且需要保留 FP32 AdamW 主权重时，先按上文选择 AdamW，再将
+<code>torchtitan_npu.override.common.fp32_master_adamw.novaswap</code> 加入 <code>config.override.imports</code>。
+该 eager 路径按配方的参数匹配规则构建 AdamW。主权重及一、二阶矩默认驻留 CPU；
+每次只把待更新参数的状态搬到计算设备，完成更新后写回。
+恢复训练需要含 FP32 主权重、矩和步数的 AdamW checkpoint。</p>
 <h2 id="checkpoint">Checkpoint 与导出</h2>
-<p>初始化加载基座时保留新建的 adapter。周期 checkpoint 默认保存 adapter、持久化模型 buffer 和训练状态；恢复时先加载固定基座，再恢复这些状态，因此需要保留 <code>initial_load_path</code>。使用 <code>--checkpoint.no-periodic-save-adapter-only</code> 可将基座和 Engram 分片一并写入周期 DCP。恢复路径中的 checkpoint 必须包含 adapter。</p>
-<p>最后一步保存 <code>adapter_model.safetensors</code> 和 <code>adapter_config.json</code>。Engram 权重保留在所引用的基座中，PEFT 仅导出训练的 adapter。使用 <code>--checkpoint.no-last-save-in-peft</code> 可改为保存 native checkpoint。<code>last_save_in_hf</code> 会被拒绝，因为普通全模型 HF 导出不保留 LoRA adapter。</p>
+<p>初始化加载基座时保留新建的 adapter。公开配方的周期 checkpoint 默认保存 adapter、持久化模型 buffer 和训练状态。恢复时先加载 <code>initial_load_path</code> 指定的固定基座，再恢复这些状态。将 <code>config.checkpointer.periodic_save_adapter_only</code> 设为 <code>False</code> 可将基座和 Engram 分片一并写入周期 DCP。用于恢复训练的 checkpoint 必须包含 adapter。</p>
+<p>PEFT 最终导出保存 <code>adapter_model.safetensors</code> 和 <code>adapter_config.json</code>，Engram 权重保留在基座中。若配方包含可训练的非 LoRA 参数，例如 24 专家多模态测试配方的视觉参数，将 <code>config.checkpointer.last_save_in_peft</code> 和 <code>config.checkpointer.last_save_model_only</code> 均设为 <code>False</code>，最后一步会保存可续训的 native DCP。普通全模型 HF 导出无法保留 LoRA adapter，LoRA checkpointer 会拒绝 <code>last_save_in_hf</code>。</p>
 <p>将 adapter 合并到浮点 V4.1 HF 基座：</p>
 <pre><code class="language-sh">python -m scripts.lora.merge_adapter \
   --base-model /path/to/v41-floating-point-base \
@@ -199,11 +204,14 @@ python -m tests.integration_tests.run_tests /tmp/v41-lora-resume \
   --test_suite deepseek_v4_1_checkpoint --ngpu 2
 </code></pre>
 <p>默认 <code>models</code> suite 包含纯文本和带图像输入的短程 AdamW 训练及 PEFT 导出。与 DeepSeek-V4 一致，分布式 checkpoint 恢复保留在独立 suite 中，因为 A3 CI 运行时在分布式 checkpoint planning 阶段存在 <code>libscatter_aicpu_kernel.so</code> 加载问题。checkpoint suite 对 AdamW 的 adapter-only DCP 和 Muon 的完整 DCP，分别比较连续训练第 1–4 步与从第 2 步恢复后的第 3–4 步，检查 adapter 更新、基座和 routing bias 冻结、Engram 无稀疏梯度、优化器状态恢复、PEFT 张量以及恢复前后 loss 和梯度范数一致性。独立的 <code>deepseek_v4_1_quantized</code> suite 对 block-FP8 应用同样的恢复检查。</p>
+<p>Packed LoRA 从固定的 HF 基座读取冻结权重，周期性 DCP 仅保存适配器和训练状态。
+恢复旧格式 DCP 时，数据加载器须提供与原训练一致的 <code>cursor</code>、<code>order_hash</code>、<code>dp_world_size</code>。
+自定义加载器须按 <code>document_alignment(model.compress_ratios, parallelism)</code> 对齐每篇文档。预先分词的自定义加载器通过 <code>dataloader_document_alignment</code> 声明此对齐粒度。</p>
               
             </div>
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
-        <a href="../deepep/" class="btn btn-neutral float-left" title="DeepEP - NPU MoE dispatch/combine"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../deepseek_v4_1_graph_trainer/" class="btn btn-neutral float-left" title="DeepSeek-V4.1 GraphTrainer 编译路径适配"><span class="icon icon-circle-arrow-left"></span> Previous</a>
         <a href="../deepseek_v4_graph_trainer/" class="btn btn-neutral float-right" title="DeepSeek-V4 GraphTrainer 编译路径适配">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
@@ -227,7 +235,7 @@ python -m tests.integration_tests.run_tests /tmp/v41-lora-resume \
   <span class="rst-current-version" data-toggle="rst-current-version">
     
     
-      <span><a href="../deepep/" style="color: #fcfcfc">&laquo; Previous</a></span>
+      <span><a href="../deepseek_v4_1_graph_trainer/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
       <span><a href="../deepseek_v4_graph_trainer/" style="color: #fcfcfc">Next &raquo;</a></span>

@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -133,23 +135,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -190,7 +186,10 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="_1">融合算子接入指南</h1>
-<p>本文面向在 <code>torchtitan-npu</code> 中接入 AscendC、Triton 或者 TileLang 等融合算子的开发者。
+<blockquote>
+<p><strong>0.4.0 配置迁移说明：</strong> 下文保留历史实现说明与字段 CLI 示例，不能直接作为当前启动命令。训练工厂已迁至 <code>torchtitan_npu_recipes</code>；当前启动方式见<a href="../../user-guides/quickstart/">快速上手</a>，专用配置与 golden 应按 <a href="../../developer_guides/python_recipes/">Python 配置组合指南</a>定义工厂。功能支持以 0.4.0 升级计划为准。</p>
+</blockquote>
+<p>本文面向在 <code>torchtitan-npu</code> 中接入 AscendC、Triton 或者 Tilelang 等融合算子的开发者。
 融合算子应作为 NPU 适配层通过 <a href="../../torchtitan_npu/override/README.md">override 机制</a> 接入，不修改上游 <code>torchtitan</code>；默认训练路径不受影响，只有在 <code>override.imports</code> 中显式列出入口后才会替换组件。</p>
 <h2 id="_2">选择接入入口</h2>
 <table>
@@ -225,7 +224,7 @@
 <pre><code class="language-text">torchtitan_npu.override.&lt;scope&gt;.&lt;target&gt;.&lt;variant&gt;
 </code></pre>
 <ul>
-<li><code>scope</code>：<code>common</code> 或模型名（如 <code>deepseek_v3_2</code>、<code>deepseek_v4</code>）。只依赖 <code>torchtitan</code>
+<li><code>scope</code>：<code>common</code> 或模型名（如 <code>deepseek_v4</code>）。只依赖 <code>torchtitan</code>
   公共组件的实现放在 <code>common/</code>；依赖模型专属配置、布局或 metadata 的实现放在模型目录。</li>
 <li><code>target</code>：被替换对象的语义名称，使用 <code>snake_case</code>，例如 <code>rms_norm</code>、<code>sparse_attn</code>、<code>mhc</code>。</li>
 <li><code>variant</code>：实现或行为。常用取值如下。</li>
@@ -259,7 +258,7 @@
 <p>注意事项：</p>
 <ul>
 <li>
-<p>同一 <code>target</code> 有多个同类实现时，在 variant 后增加职责限定，例如
+<p>同一 target 有多个同类实现时，在 variant 后增加职责限定，例如
 <code>rope.asc_complex</code>、<code>rope.asc_cossin</code>、<code>lightning_indexer.asc</code> / <code>lightning_indexer.pypto</code>。</p>
 </li>
 <li>
@@ -268,7 +267,7 @@
 </li>
 </ul>
 <h3 id="_5">文件组织</h3>
-<p>简单 <code>target</code> 使用单文件；同一 target 包含多个较大的后端实现时使用 package：</p>
+<p>简单 target 使用单文件；同一 target 包含多个较大的后端实现时使用 package：</p>
 <pre><code class="language-text">torchtitan_npu/override/&lt;scope&gt;/&lt;target&gt;/
 ├── __init__.py       # @override 注册入口
 ├── ascendc.py        # AscendC 实现
@@ -303,9 +302,6 @@
 </ul>
 <p>当前实现示例：</p>
 <ul>
-<li>DeepSeek-V3.2 的 <code>AscSparseInnerAttention.Config.build_attention_metadata</code> 把公共的 varlen
-  layout 包成 <code>AscVarlenMetadata</code> 并读出 TND 需要的 host 序列长度；<code>sparse_attn.asc</code> 调用
-  <code>torch_npu.npu_lightning_indexer</code> 和 <code>torch_npu.npu_sparse_flash_attention</code>。</li>
 <li>DeepSeek-V4.1 的 <code>AscV41SparseAttention.Config.build_attention_metadata</code> 建<strong>这个几何自己</strong>的
   entry：参考后端的 builder 给出整行的 document 边界与按自身 <code>compress_ratio</code> 折好的 <code>cu_seq_k</code>
   （池化轴，折一次，消费者不再除），端口在这两个 grid 上加自己的三个 kernel frame（<code>q</code> /
@@ -314,34 +310,26 @@
   <code>sparse_lightning_indexer_kl_loss_grad_metadata</code> 得到的四条 metadata（每 microbatch 一次），
   在 <code>aicpu_metadata</code> 下按消费它的 kernel 分组、按方向取值：<code>sparse_attn.fwd</code> /
   <code>sparse_attn.bwd</code> 与 <code>lightning_indexer.fwd</code> / <code>lightning_indexer.bwd</code>。就这些——一方向一份。
-  arch22（A3）上少建其中一条：该 SoC 的 <code>lightning_indexer</code> 自己算调度、前向按 <code>metadata=None</code>
-  调用，所以 <code>lightning_indexer.fwd</code> 为 <code>None</code>；其余三条（含 SLIKG 反向记录）两个 SoC 都要建。
   <code>sparse_attn.asc</code> 逐层按 <code>(端口类, compress_ratio)</code> 取自己的 entry，直接读
   <code>aicpu_metadata.sparse_attn.fwd</code> 等字段：一条 entry 就是一个几何，没有按 topk 或按几何查表的步骤。
   几何（heads/head dim/indexer 三数）是该 config 自己的必填字段、无默认值，由 override 的五个参数
   一次写入，默认值即 V4.1-Flash 的发布形状，因此没有单独的 metadata 入口。这些 metadata 是内核的
-  唯一来源——没有 inline 回退：使用未经过 override 构建的 metadata 前向会直接失败。
-  CP 下由 <code>AscV41Metadata.prepare_cp_metadata</code> 用 rank-local frames 重建。
+  唯一来源——没有 inline 回退：拿着没经过 override 构建的 metadata 前向会直接失败。
+  CP 下，<code>CPAttention.prepare_cp_metadata</code> 直接用 rank-local frame 生成融合算子的记录。
   attention override 不声明任何量化：量化后的 attention 是<strong>另一个 backend</strong>，由量化适配层
   （<code>torchtitan_npu/extensions/adaptor/torchao/converter.py</code>）安装自己的 config 替换本节点，并由
   <code>torchao_npu</code> 的 provider（<code>quantized_modules/deepseek_v4_1/attention_metadata.py</code>）建自己的 entry
   ——字段名与上面同一套（<code>sparse_attn.fwd</code>/<code>.bwd</code>、<code>lightning_indexer.fwd</code>/<code>.bwd</code>），但 selector
   那一组换成量化 selector 的 QLI schedule 并多出 <code>fwd_sparse</code>（QSLI）与 <code>sparse_length</code>（逐行候选数）；
   候选池的容量与块大小从模型 config 读取，只作为 launch 参数与候选数推导的输入。因此 <code>asc</code> 在这条路径上
-  不生效。<code>fwd_sparse</code> / <code>sparse_length</code> 是 V4.1 自己那份 selector record
-  （<code>AscV41LightningIndexerMetadata</code>）的字段：非量化路径今天留空，等带 candidate 的非量化算子落地后由端口填；
-  V4 的 <code>AscLightningIndexerMetadata</code> 没有这两个字段。</li>
+  不生效，非量化 entry 的 <code>fwd_sparse</code>/<code>sparse_length</code> 保持为空，等带 candidate 的非量化算子落地后由端口填。</li>
 <li>
 <p>DeepSeek-V4 的 <code>CompressedSparseInnerAttention.Config.build_attention_metadata</code> 由模型目录的
-  <code>DeepSeekV4Metadata.from_positions</code> 建好这个几何的 entry（一条 entry 一个 ratio）：整行 document 边界、按自身
-  <code>compress_ratio</code> 折好的池网格，以及三个 kernel frame（<code>q</code>/<code>swa_k</code>/<code>cmp_k</code>）——frame 属于模型
-  metadata（<code>models/deepseek_v4/metadata.py</code>），参考内核和融合端口读同一份，entry 另带 CP 的交换表
-  （<code>xchg.cmp: FlattenMetadata</code>、<code>xchg.swa: WindowMetadata</code>）。<code>AscCompressedSparseInnerAttention.Config</code>
-  在其上只补四个算子的记录；<code>sparse_attn.asc</code> 桥接 SparseFlashMLA/SMLAG 的正反向，
-  <code>lightning_indexer.asc</code> 桥接 <code>lightning_indexer</code>/<code>sparse_lightning_indexer_kl_loss_grad</code> 的正反向，
-  几何（heads/head dim）是该 config 自己的必填字段、无默认值，由 override 参数一次写入，默认值即
-  V4-Flash 的发布形状。CP 下由 <code>prepare_cp_metadata</code> 重建本 rank 的 frames 与记录，见
-  <a href="../../developer_guides/context_parallel/">CP 切分原理</a>。</p>
+  <code>build_v4_metadata</code> 生成整行文档边界、压缩网格和 <code>q</code>、<code>swa_k</code>、<code>cmp_k</code> frame。
+  <code>sparse_attn.asc</code> 与 <code>lightning_indexer.asc</code> 分别封装 SparseFlashMLA/SMLAG 和 LightningIndexer/SLIKG。
+  启用 CP 后，<code>CPAttention</code> 按每篇文档的连续 chunk 重建本 rank 的 frame 和融合算子记录；
+  布局可在 Python 配方中选择连续切分或 HeadTail。
+  见 <a href="../context_parallel/">上下文并行</a>。</p>
 </li>
 <li>
 <p>MoE token dispatcher 的 <code>npu_moe_token_unpermute</code> 与 <code>npu_moe_re_routing</code> 在
@@ -361,7 +349,6 @@ import torch_npu
 from torchtitan.config import derive, override
 from torchtitan.models.common.nn_modules import RMSNorm
 
-
 class AscRMSNorm(RMSNorm):
     @dataclass(kw_only=True, slots=True)
     class Config(RMSNorm.Config):
@@ -369,7 +356,6 @@ class AscRMSNorm(RMSNorm):
 
     def forward(self, x: torch.Tensor) -&gt; torch.Tensor:
         return torch_npu.npu_rms_norm(x, self.weight, self.eps)[0]
-
 
 @override(
     target=RMSNorm.Config,
@@ -387,17 +373,15 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
 <p>导入模块只负责触发 <code>@override</code> 注册，不负责自动替换。启动时使用完整的
 <code>module.function</code> 路径：</p>
 <pre><code class="language-bash">python -m torchtitan_npu.train \
-  --module torchtitan_npu.models.deepseek_v4 \
+  --module torchtitan_npu_recipes.tests.models.deepseek_v4 \
   --config deepseek_v4_debugmodel \
   --override.imports \
     torchtitan_npu.override.common.rms_norm.asc \
-    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={&quot;num_heads&quot;:16,&quot;index_num_heads&quot;:8}' \
-    torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
+    'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={&quot;num_heads&quot;:16,&quot;index_num_heads&quot;:8}'
 </code></pre>
 <p>多个无参数入口可用空格或逗号分隔。带参数的入口必须将 JSON 作为一个 shell 参数，例如：</p>
 <pre><code class="language-bash">--override.imports \
-  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={&quot;num_heads&quot;:16,&quot;index_num_heads&quot;:8}' \
-  torchtitan_npu.override.deepseek_v4.lightning_indexer.asc
+  'torchtitan_npu.override.deepseek_v4.sparse_attn.asc={&quot;num_heads&quot;:16,&quot;index_num_heads&quot;:8}'
 </code></pre>
 <p>同一模块包含多个 override 入口时，只会启用命令中点名的入口函数。<code>torchtitan</code> 在配置构造完成、组件
 <code>build()</code> 前依次完成「导入注册 → 解析入口 → 遍历原始配置树收集匹配节点 → 检查冲突 →
@@ -406,24 +390,16 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
 <h3 id="5">5. 处理配套和冲突</h3>
 <p>多个 override 是否能同时启用取决于实际声明的配置节点，而不是模块路径是否不同：</p>
 <ul>
-<li>DeepSeek-V3.2 只需启用 <code>sparse_attn.asc</code>：attention 与它自己的 TND metadata 同属一个
-  backend，metadata 由被替换的 config 直接构建，不再有单独的 metadata 入口。</li>
 <li>DeepSeek-V4.1 的 <code>sparse_attn.asc</code> 同时替换 attention 并构建它自己的 metadata，
   没有单独的 metadata 入口；五个几何数是替换后 config 的必填字段，由该入口的参数写入
   （默认值为 V4.1-Flash 形状）。本入口不声明量化：量化 selector 的 metadata 由量化后的 attention
   自己建（另一条 backend，见上文），池的容量与块大小取自模型 config。它与 <code>lightning_indexer.asc</code>
   必须同开（教师边只有两侧都在时才存在），见 <code>torchtitan_npu/override/README.md#deepseek-v41</code>。</li>
 <li>DeepSeek-V4 的 <code>sparse_attn.asc</code> 只有一个 attention 入口，metadata（每个几何一份 entry）由该
-  config 自己构建；它必须与 selector 成对配置，单边启用会在模型构建前报 <code>ValueError</code>。CANN 路径用 <code>lightning_indexer.asc</code>，
+  config 自己构建；训练 indexer 时还必须同时启用 selector：CANN 路径用 <code>lightning_indexer.asc</code>，
   PyPTO 路径用 <code>lightning_indexer.pypto</code>。前者在 SMLAG 反向产出 teacher，后者消费它。</li>
 <li>DeepSeek-V4 MHC 的 AscendC 入口声明 <code>HcPre.Config</code>/<code>HcPost.Config</code>，Triton 入口还包含
-  <code>HcHead.Config</code>；同一节点只能选择一个实现。DeepSeek-V4.1 另有
-  <code>tilelang.tilelang_hc_pre</code> / <code>tilelang.tilelang_hc_post</code>，分别声明 V4.1 自己的 <code>HcPre.Config</code> / <code>HcPost.Config</code>；
-  pre 侧与 <code>mhc.asc_sinkhorn</code> / <code>mhc.asc_hc_premix</code> 三者互斥，
-  post 侧与 <code>mhc.asc_hc_post</code> 互斥。AscendC 入口统一要求 <code>hc_mult=4</code>：<code>mhc.asc_sinkhorn</code>完成 <code>comb</code> 的 Sinkhorn 均衡；
-  <code>mhc.asc_hc_premix</code> 把系数推导、Sinkhorn 与压流整段融合（需 CANN 提供带 <code>pre_mix</code> 的
-  <code>mhc_pre_sinkhorn</code> 与反向 v2）；TileLang 入口要求 <code>bfloat16</code> 输入与 <code>hidden % 64 == 0</code>；
-  launcher 通过 <code>USE_TILELANG</code> 选择。</li>
+  <code>HcHead.Config</code>；同一节点只能选择一个实现。</li>
 <li>两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 <code>fqns</code> 缩小范围。</li>
 </ul>
@@ -490,7 +466,6 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
 <h2 id="_9">参考实现</h2>
 <ul>
 <li><a href="../../torchtitan_npu/override/README.md"><code>override/README.md</code></a>：override 机制、入口和当前清单。</li>
-<li><a href="../../torchtitan_npu/override/deepseek_v3_2/sparse_attn"><code>deepseek_v3_2/sparse_attn</code></a>：TND metadata 与 AscendC DSA。</li>
 <li><a href="../../torchtitan_npu/override/deepseek_v4/sparse_attn"><code>deepseek_v4/sparse_attn</code></a>：AscendC 与 PyPTO DSA。</li>
 <li><a href="../../torchtitan_npu/override/deepseek_v4/mhc"><code>deepseek_v4/mhc</code></a>：AscendC 与 Triton 多后端替换。</li>
 <li><a href="../../torchtitan_npu/override/common/token_dispatcher.py"><code>torchtitan_npu/override/common/token_dispatcher.py</code></a>：<code>token_dispatcher.asc</code> 在 <code>AllToAllTokenDispatcher</code> 中替换局部 dispatch/combine 计算。</li>

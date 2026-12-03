@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -73,11 +75,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -89,11 +93,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -101,17 +103,13 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">静默数据损坏检测（SDC）</a>
     <ul class="current">
@@ -132,8 +130,6 @@
     </ul>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -174,9 +170,16 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="sdc">静默数据损坏检测（SDC）</h1>
+<blockquote>
+<p><strong>0.4.0 配置迁移说明：</strong> 下文保留历史实现说明与字段 CLI 示例，不能直接作为当前启动命令。训练工厂已迁至 <code>torchtitan_npu_recipes</code>；当前启动方式见<a href="../../user-guides/quickstart/">快速上手</a>，专用配置与 golden 应按 <a href="../../developer_guides/python_recipes/">Python 配置组合指南</a>定义工厂。功能支持以 0.4.0 升级计划为准。</p>
+</blockquote>
 <p>SDC（Silent Data Corruption，静默数据损坏）用于检测 Ascend NPU 训练中的 gradient、HCCL 和 matmul checksum 异常，
 仅支持 Eager 模式或使用 <code>torch.compile(backend="inductor")</code> 的 Compile 模式。该能力默认关闭，按需启用。
 Eager 模式通过 torch-npu 原生环境变量启用，Compile 模式通过 <code>--sdc.*</code> CLI 参数启用。</p>
+<p>本文说明通过 <code>config.sdc</code> 或 torch-npu 原生开关启用的 NPU SDC。
+上游重放一致性检查使用 <code>config.sdc_replayer</code>，通用用法与约束见<a href="https://github.com/pytorch/torchtitan/blob/dc3985ad4912f67f71d5a125f2fdf40144ec8354/torchtitan/observability/silent_data_corruption.md">上游说明</a>。
+该入口与本文的 <code>config.sdc</code> 检测开关及 torch-npu 原生 SDC 开关互斥。
+本仓通过临时 patch 将重放摘要按位视为 <code>int64</code> 兼容 NPU 比较，并对稀疏 buffer/梯度按 coalesced 顺序计算有序摘要（上游跟踪 <code>pytorch/torchtitan#6412</code>），不改其余重放流程；DeepSeek-V4.1 的 <code>HostEngramTable._pending_sparse_grad</code> 注册为 non-persistent buffer 后可自动参与重放恢复与摘要校验。</p>
 <h2 id="_1">启动入口</h2>
 <p>首先两种模式都需要通过 <code>torchrun -m torchtitan_npu.train</code> 启动训练。
 该入口会在上游配置加载前安装 NPU 配置转换，使标准配置构造 <code>TrainerEx</code>
@@ -187,7 +190,7 @@ Eager 模式通过 torch-npu 原生环境变量启用，Compile 模式通过 <co
 <p>Eager 模式由 torch-npu 原生控制：</p>
 <pre><code class="language-bash">NPU_ASD_CONFIG='enable:true,with_checksum:false' \
 torchrun --nproc_per_node=8 -m torchtitan_npu.train \
-         --module torchtitan_npu.models.deepseek_v4 \
+         --module torchtitan_npu_recipes.models.deepseek_v4 \
          --config deepseek_v4_flash_43layers_16experts
 </code></pre>
 <p>环境变量 <code>NPU_ASD_CONFIG</code> 和 <code>NPU_ASD_ENABLE</code> 在 Python 进程导入 torch-npu 前生效，可能安装
@@ -197,7 +200,7 @@ compiled gradient、checksum 或 typed HCCL 控制。</p>
 <h3 id="compile">Compile</h3>
 <p>编译模型使用 typed SDC 参数。</p>
 <pre><code class="language-bash">torchrun --nproc_per_node=8 -m torchtitan_npu.train \
-  --module torchtitan_npu.models.deepseek_v4 \
+  --module torchtitan_npu_recipes.models.deepseek_v4 \
   --config deepseek_v4_flash_43layers_16experts \
   --sdc.gradient-enabled \
   --sdc.with-checksum \
@@ -354,7 +357,7 @@ step 结束时恢复或切换；失败 step 的异常直接向上传播，不执
             </div>
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
-        <a href="../muon_optimizer/" class="btn btn-neutral float-left" title="DeepSeek-V4 Muon 优化器"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../muon_optimizer/" class="btn btn-neutral float-left" title="DeepSeek Muon 优化器与 NovaSwap"><span class="icon icon-circle-arrow-left"></span> Previous</a>
         <a href="../torch_compile/" class="btn btn-neutral float-right" title="torch.compile 与 AscendC AutoFuse 特性">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 

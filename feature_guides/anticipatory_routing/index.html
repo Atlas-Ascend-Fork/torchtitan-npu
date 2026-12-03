@@ -54,15 +54,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/context_parallel/">DeepSeek-V4 系列上下文并行：切分原理</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
                   </li>
@@ -93,11 +95,13 @@
     </li>
     </ul>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../aux_loss/">辅助损失框架（AuxLoss）</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP - NPU MoE dispatch/combine</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
                   </li>
@@ -109,11 +113,9 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../dsv4_aclgraph_implementation/">DeepSeek-V4 ACLGraph 的分段入图与捕获边界</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">Dense 副本与专家分片</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
                   </li>
@@ -121,23 +123,17 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_cv_parallel/">DeepSeek-V4 batch 双流调度</a>
-                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
                   </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V3.2 / DeepSeek-V4 MTP</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek-V4 Muon 优化器</a>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
-                  </li>
-                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
@@ -186,20 +182,7 @@ LR scheduler 更新仍由上游完成。路由重放只固定专家 ID，gate sc
 <h2 id="_1">启动入口</h2>
 <p>使用 <code>torchrun -m torchtitan_npu.train</code> 启动，使 NPU 配置转换构造 <code>TrainerEx</code>。
 <code>scripts/run_train.sh</code> 和 <code>scripts/run_train_multinodes.sh</code> 默认使用 NPU 入口。</p>
-<p>使用单卡 DeepSeek-V4 调试脚本的示例：</p>
-<pre><code class="language-bash">HF_ASSETS_PATH=&quot;$PWD/tests/assets/deepseek_v3&quot; \
-CKPT_SAVE_LOAD_PATH=&quot;$PWD/outputs/anticipatory_run/checkpoint&quot; \
-bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh \
-  --training.steps 1000 \
-  --checkpoint.enable --checkpoint.no-load-only --checkpoint.interval 50 \
-  --anticipatory.enable \
-  --anticipatory.delay-steps 8 \
-  --anticipatory.active-steps 32
-</code></pre>
-<p>从仓库根目录运行；<code>tests/assets/deepseek_v3</code> 需包含已准备好的 tokenizer.json 和 tokenizer_config.json，
-数据使用 <code>tests/assets/c4_test</code>。checkpoint 目录需可写，独立实验应使用新的目录。
-该示例通过训练 loss 的趋势和波动自动检测异常。
-启动脚本可能恢复现有 checkpoint；进行独立实验时应使用独立的输出目录。</p>
+<p>原单卡 example 已删除。当前通过 <code>torchtitan_npu_recipes.tests.models.deepseek_v4</code> 选择调试配置；该 0.3.0 功能的配置接口尚待迁移，不能将下表中的旧 CLI 参数直接传给 0.4.0 launcher。</p>
 <h2 id="_2">配置参数</h2>
 <table>
 <thead>
@@ -453,7 +436,7 @@ token 计数，并重置 FSDP 临时状态；编译本身不负责撤销额外�
 </tr>
 <tr>
 <td><code>torchtitan_npu/extensions/experiment/anticipatory_routing/router.py</code></td>
-<td>通过 HashRouter 配置 override 接入录制与重放，查找 router 并创建、绑定共享缓存。</td>
+<td>查找 router 并绑定共享缓存，在实例选择专家后接入录制与重放。</td>
 </tr>
 </tbody>
 </table>
@@ -497,7 +480,7 @@ profiler 仍按实际执行的外层迭代推进，结构化日志的 step 标�
 特性退化为仅回滚；现有调度仍会预取和排空数据，但不缓存动态专家 ID。</p>
 <p>真实入口集成用例 <code>dsv4_anticipatory_recovery</code> 注册到 models/deepseek_v4 suite，
 使用单卡真实 DeepSeek-V4 recipe、CLI 配置和原生 checkpointer，训练目标仅在测试入口中
-一次性放大以触发真实检测器，验证 override 生效及 WARMUP → ACTIVE → DRAIN → NORMAL。
+一次性放大以触发真实检测器，验证缓存接线及 WARMUP → ACTIVE → DRAIN → NORMAL。
 生产配置不增加手动触发参数。执行命令：</p>
 <pre><code class="language-bash">python -m tests.integration_tests.run_tests /tmp/anticipatory_integration \
   --test_suite deepseek_v4 --test_name dsv4_anticipatory_recovery --ngpu 1 --no-parallel
@@ -507,7 +490,7 @@ profiler 仍按实际执行的外层迭代推进，结构化日志的 step 标�
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
         <a href="../activation_offload/" class="btn btn-neutral float-left" title="FullAC 激活卸载"><span class="icon icon-circle-arrow-left"></span> Previous</a>
-        <a href="../aux_loss/" class="btn btn-neutral float-right" title="辅助损失框架（AuxLoss）">Next <span class="icon icon-circle-arrow-right"></span></a>
+        <a href="../context_parallel/" class="btn btn-neutral float-right" title="DeepSeek-V4 系列上下文并行">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
   <hr/>
@@ -533,7 +516,7 @@ profiler 仍按实际执行的外层迭代推进，结构化日志的 step 标�
       <span><a href="../activation_offload/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
-      <span><a href="../aux_loss/" style="color: #fcfcfc">Next &raquo;</a></span>
+      <span><a href="../context_parallel/" style="color: #fcfcfc">Next &raquo;</a></span>
     
   </span>
 </div>
