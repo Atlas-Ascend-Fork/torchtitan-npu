@@ -15,7 +15,10 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
-from torchtitan.distributed.utils import set_spmd_backend
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.spmd_types import set_spmd_meshes
+from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.common.moe import MoE
 
 from torchtitan_npu.ops.ascendc import moe_re_routing, moe_token_unpermute
 from torchtitan_npu.override.common import token_dispatcher as npu_token_dispatcher
@@ -30,20 +33,13 @@ from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
 
 
 def test_deepseek_v4_enables_score_absorption_for_standard_dispatch():
-    from torchtitan_npu.models.deepseek_v4 import model_registry
+    from torchtitan_npu.models.deepseek_v4 import build_model_config
 
-    model_spec = model_registry("debugmodel", moe_comm_backend="standard")
-    routed_configs = [layer.moe.routed_experts for layer in model_spec.model.layers if layer.moe is not None]
-
-    assert routed_configs
-    assert all(config.token_dispatcher.absorb_router_scores for config in routed_configs)
-
-
-def test_deepseek_v3_2_enables_score_absorption():
-    from torchtitan_npu.models.deepseek_v3_2 import model_registry
-
-    model_spec = model_registry("debugmodel")
-    routed_configs = [layer.moe.routed_experts for layer in model_spec.model.layers if layer.moe is not None]
+    model_spec = build_model_config("debugmodel", parallelism=ParallelismConfig())
+    model = model_spec.model if hasattr(model_spec, "model") else model_spec
+    routed_configs = [
+        layer.feed_forward.routed_experts for layer in model.layers if isinstance(layer.feed_forward, MoE.Config)
+    ]
 
     assert routed_configs
     assert all(config.token_dispatcher.absorb_router_scores for config in routed_configs)
@@ -100,14 +96,8 @@ def test_standard_dispatchers_reuse_torchtitan_helpers():
     # The traceable stable-argsort workaround now lives in
     # override/common/token_dispatcher and is opted in at compile time only,
     # so the patch keeps the upstream _local_reorder verbatim.
-    assert (
-        LocalTokenDispatcher._local_reorder
-        is dispatcher_patch.TorchTitanLocalTokenDispatcher._local_reorder
-    )
-    assert (
-        AllToAllTokenDispatcher._local_reorder
-        is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._local_reorder
-    )
+    assert LocalTokenDispatcher._local_reorder is dispatcher_patch.TorchTitanLocalTokenDispatcher._local_reorder
+    assert AllToAllTokenDispatcher._local_reorder is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._local_reorder
     assert (
         AllToAllTokenDispatcher._token_count_exchange
         is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._token_count_exchange
@@ -128,7 +118,7 @@ def test_standard_dispatchers_reuse_torchtitan_helpers():
         AllToAllTokenDispatcher._combine_token_exchange
         is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._combine_token_exchange
     )
-    assert AllToAllTokenDispatcher._permute is not dispatcher_patch.TorchTitanAllToAllTokenDispatcher._permute
+    assert AllToAllTokenDispatcher._permute is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._permute
     assert AllToAllTokenDispatcher._unpermute is dispatcher_patch.TorchTitanAllToAllTokenDispatcher._unpermute
 
 
@@ -136,29 +126,74 @@ def test_compile_friendly_local_reorder_matches_upstream():
     """The compile-time opt-in reorder is the exact upstream permutation."""
     pytest.importorskip("torch_npu")
     from torchtitan_npu.override.common.token_dispatcher import (
-        apply_compile_friendly_local_reorder,
+        configure_dispatchers_for_compile,
     )
 
-    fake_self = SimpleNamespace(num_experts=4, top_k=2)
     x_TD = torch.randn(8, 3)
     scores_TK = torch.rand(8, 2)
     expert_ids_TK = torch.tensor([[3, 1], [0, 0], [2, 1], [1, 3], [0, 2], [3, 3], [1, 0], [2, 2]])
 
-    saved = (
-        LocalTokenDispatcher._local_reorder,
-        AllToAllTokenDispatcher._local_reorder,
+    for cls in (LocalTokenDispatcher, AllToAllTokenDispatcher):
+        config = cls.Config(num_experts=4, top_k=2)
+        compiled, eager = cls(config), cls(config)
+        original = cls._local_reorder
+        configure_dispatchers_for_compile(compiled, eager_all_to_all=False)
+        assert cls._local_reorder is original
+        assert compiled._local_reorder.__func__ is not original
+        assert eager._local_reorder.__func__ is original
+        patched = compiled._local_reorder(x_TD, scores_TK, expert_ids_TK)
+        upstream = eager._local_reorder(x_TD, scores_TK, expert_ids_TK)
+        for got, want in zip(patched, upstream, strict=True):
+            torch.testing.assert_close(got, want)
+
+
+def test_v41_compile_keeps_variable_splits_eager_and_model_local(monkeypatch):
+    import torch._inductor.config as inductor_config
+
+    from torchtitan_npu.models.deepseek_v4_1.parallelize import _apply_compile_v4_1
+
+    class SplitDispatcher(AllToAllTokenDispatcher):
+        @property
+        def ep_mesh(self):
+            return object()
+
+        def dispatch(self, x, count):
+            assert not torch.compiler.is_compiling()
+            return x.split((count, x.numel() - count))
+
+        def combine(self, left, right):
+            assert not torch.compiler.is_compiling()
+            return torch.cat((left, right))
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dispatcher = SplitDispatcher(SplitDispatcher.Config(num_experts=2, top_k=1))
+
+        def forward(self, x, count):
+            left, right = self.dispatcher.dispatch(x, count)
+            return self.dispatcher.combine(left.square(), right * 3)
+
+    # Run the production compile assembly with AOTAutograd on CPU.
+    compile_module = torch.nn.Module.compile
+    monkeypatch.setattr(
+        torch.nn.Module, "compile", lambda module, **kw: compile_module(module, **(kw | {"backend": "aot_eager"}))
     )
-    try:
-        apply_compile_friendly_local_reorder()
-        for cls in (LocalTokenDispatcher, AllToAllTokenDispatcher):
-            upstream = dispatcher_patch.TorchTitanLocalTokenDispatcher._local_reorder(
-                fake_self, x_TD, scores_TK, expert_ids_TK
-            )
-            patched = cls._local_reorder(fake_self, x_TD, scores_TK, expert_ids_TK)
-            for got, want in zip(patched, upstream, strict=True):
-                torch.testing.assert_close(got, want)
-    finally:
-        LocalTokenDispatcher._local_reorder, AllToAllTokenDispatcher._local_reorder = saved
+    monkeypatch.setattr(inductor_config, "do_not_emit_runtime_assertions", False)
+    for setting in ("capture_scalar_outputs", "skip_fwd_side_effects_in_bwd_under_checkpoint"):
+        monkeypatch.setattr(torch._dynamo.config, setting, False)
+    model = torch.nn.Module()
+    compiled, eager = Block(), Block()
+    model.layers = torch.nn.ModuleList([compiled])
+    _apply_compile_v4_1(model, compile_config=SimpleNamespace(backend="inductor"))
+    assert inductor_config.do_not_emit_runtime_assertions is True
+    assert eager.dispatcher.dispatch.__func__ is SplitDispatcher.dispatch
+    for count in (1, 3):
+        x = torch.arange(4.0, requires_grad=True)
+        actual = compiled(x, count)
+        torch.testing.assert_close(actual, eager(x, count))
+        actual.sum().backward()
+        torch.testing.assert_close(x.grad, torch.cat((2 * x[:count], torch.full_like(x[count:], 3))))
 
 
 def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
@@ -166,10 +201,9 @@ def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
         AllToAllTokenDispatcher.Config(num_experts=2, top_k=1, absorb_router_scores=True)
     )
     fake_ep_mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: object())
-    dispatcher.ep_mesh = fake_ep_mesh
+    monkeypatch.setattr(type(dispatcher), "ep_mesh", property(lambda self: fake_ep_mesh))
     exchanged = []
 
-    monkeypatch.setattr(dispatcher_patch, "get_spmd_backend", lambda: "full_dtensor")
     monkeypatch.setattr(
         dispatcher,
         "_token_count_exchange",
@@ -180,8 +214,8 @@ def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
         "_sync_token_count_exchange",
         lambda counts, exchanged_counts, ep_size: (
             torch.tensor([1, 1]),
-            [1, 1],
-            [1, 1],
+            torch.tensor([1, 1]),
+            torch.tensor([1, 1]),
         ),
     )
 
@@ -194,13 +228,7 @@ def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
     monkeypatch.setattr(
         dispatcher,
         "_permute",
-        lambda routed_input, counts, routed_scores=None: (
-            routed_input.shape,
-            routed_input[permuted_indices],
-            permuted_indices,
-            counts,
-            routed_scores[permuted_indices] if routed_scores is not None else None,
-        ),
+        lambda routed_input, counts: (routed_input[permuted_indices], permuted_indices, counts),
     )
 
     x_TD = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
@@ -214,166 +242,39 @@ def test_ep_dispatch_transports_scores_in_router_dtype(monkeypatch):
     torch.testing.assert_close(result[2].routed_scores_R, expected_scores)
 
 
-def test_grouped_experts_apply_scores_to_w2_input(monkeypatch):
-    experts = moe_patch._ClampGroupedExperts(
-        moe_patch._ClampGroupedExperts.Config(
-            dim=2,
-            hidden_dim=2,
-            num_experts=1,
-            swiglu_limit=0.0,
-        )
-    )
-    gate = torch.ones(2, 2, dtype=torch.bfloat16)
-    up = torch.full((2, 2), 2.0, dtype=torch.bfloat16)
-    grouped_mm_inputs = []
-
-    def fake_grouped_mm(A, B_t, *, offs):
-        del B_t, offs
-        grouped_mm_inputs.append(A)
-        if len(grouped_mm_inputs) == 1:
-            return gate
-        if len(grouped_mm_inputs) == 2:
-            return up
-        return A
-
-    monkeypatch.setattr(torch, "_grouped_mm", fake_grouped_mm)
-    scores = torch.tensor([0.25, 0.5])
-    experts(
-        torch.zeros(2, 2, dtype=torch.bfloat16),
-        torch.tensor([2]),
-        routed_scores_R=scores,
-    )
-
-    expected_w2_input = (F.silu(gate).float() * up.float() * scores.reshape(-1, 1)).to(torch.bfloat16)
-    torch.testing.assert_close(grouped_mm_inputs[-1], expected_w2_input)
-
-
 def _build_routed_experts(*, absorb: bool):
     cfg = moe_patch._RouterScoreAbsorbingRoutedExperts.Config(
-        inner_experts=moe_patch._ClampGroupedExperts.Config(
-            dim=4,
-            hidden_dim=4,
-            num_experts=2,
-            swiglu_limit=0.0,
-        ),
+        w13=GroupedLinear.Config(group_size=2, in_features=4, out_features=4, num_linears=2),
+        w2=GroupedLinear.Config(group_size=2, in_features=4, out_features=4),
+        activation_fn=moe_patch.LimitedSwiGLU.Config(swiglu_limit=7.0),
         token_dispatcher=LocalTokenDispatcher.Config(num_experts=2, top_k=1, absorb_router_scores=absorb),
     )
     return cfg.build()
 
 
-def _fake_grouped_mm_factory(gate, up):
+@pytest.mark.parametrize("absorb", [False, True])
+def test_routed_experts_applies_scores_at_expected_boundary(absorb):
+    experts = _build_routed_experts(absorb=absorb)
     inputs = []
 
-    def fake_grouped_mm(A, B_t, *, offs):
-        del B_t, offs
-        inputs.append(A)
-        if len(inputs) == 1:
-            return gate
-        if len(inputs) == 2:
-            return up
-        return A
+    class GateUp(torch.nn.Module):
+        def forward(self, x, offsets):
+            return torch.stack((torch.ones_like(x), torch.full_like(x, 2)), dim=-2)
 
-    return fake_grouped_mm, inputs
+    class Down(torch.nn.Module):
+        def forward(self, x, offsets):
+            inputs.append(x)
+            return x
 
-
-def test_routed_experts_forward_absorbs_scores_through_local_dispatcher(monkeypatch):
-    experts = _build_routed_experts(absorb=True)
-    gate = torch.ones(4, 4, dtype=torch.bfloat16)
-    up = torch.full((4, 4), 2.0, dtype=torch.bfloat16)
-    fake_mm, mm_inputs = _fake_grouped_mm_factory(gate, up)
-    monkeypatch.setattr(torch, "_grouped_mm", fake_mm)
-
-    x_BLD = torch.randn(1, 4, 4, dtype=torch.bfloat16)
-    scores = torch.tensor(
-        [
-            [[0.25], [0.5], [0.75], [1.0]],
-        ]
-    )
-    expert_ids = torch.tensor(
-        [
-            [[0], [1], [0], [1]],
-        ]
-    )
-    counts_E = torch.tensor([2, 2])
-
-    out_BLD = experts(
-        x_BLD,
-        scores,
-        expert_ids,
-        counts_E,
-    )
-
-    sorted_scores = torch.tensor([0.25, 0.75, 0.5, 1.0]).bfloat16()
-    expected_w2_input = (F.silu(gate).float() * up.float() * sorted_scores.float().reshape(-1, 1)).to(torch.bfloat16)
-    torch.testing.assert_close(mm_inputs[-1], expected_w2_input)
-    assert out_BLD.shape == x_BLD.shape
-
-
-def test_routed_experts_forward_default_path_without_absorption(monkeypatch):
-    experts = _build_routed_experts(absorb=False)
-    gate = torch.ones(4, 4, dtype=torch.bfloat16)
-    up = torch.full((4, 4), 2.0, dtype=torch.bfloat16)
-    fake_mm, mm_inputs = _fake_grouped_mm_factory(gate, up)
-    monkeypatch.setattr(torch, "_grouped_mm", fake_mm)
-
-    x_BLD = torch.randn(1, 4, 4, dtype=torch.bfloat16)
-    scores = torch.tensor(
-        [
-            [[0.25], [0.5], [0.75], [1.0]],
-        ]
-    )
-    expert_ids = torch.tensor(
-        [
-            [[0], [1], [0], [1]],
-        ]
-    )
-    counts_E = torch.tensor([2, 2])
-
-    experts(
-        x_BLD,
-        scores,
-        expert_ids,
-        counts_E,
-    )
-
-    expected_w2_input = F.silu(gate) * up
-    torch.testing.assert_close(mm_inputs[-1], expected_w2_input)
-
-
-class _UnsupportedDispatcher(LocalTokenDispatcher):
-    pass
-
-
-def test_routed_experts_forward_falls_back_for_unsupported_dispatcher(monkeypatch):
-    experts = _build_routed_experts(absorb=True)
-    experts.token_dispatcher = _UnsupportedDispatcher(LocalTokenDispatcher.Config(num_experts=2, top_k=1))
-    gate = torch.ones(4, 4, dtype=torch.bfloat16)
-    up = torch.full((4, 4), 2.0, dtype=torch.bfloat16)
-    fake_mm, mm_inputs = _fake_grouped_mm_factory(gate, up)
-    monkeypatch.setattr(torch, "_grouped_mm", fake_mm)
-
-    x_BLD = torch.randn(1, 4, 4, dtype=torch.bfloat16)
-    scores = torch.tensor(
-        [
-            [[0.25], [0.5], [0.75], [1.0]],
-        ]
-    )
-    expert_ids = torch.tensor(
-        [
-            [[0], [1], [0], [1]],
-        ]
-    )
-    counts_E = torch.tensor([2, 2])
-
-    experts(
-        x_BLD,
-        scores,
-        expert_ids,
-        counts_E,
-    )
-
-    expected_w2_input = F.silu(gate) * up
-    torch.testing.assert_close(mm_inputs[-1], expected_w2_input)
+    experts.w13, experts.w2 = GateUp(), Down()
+    x = torch.randn(4, 4, dtype=torch.bfloat16)
+    scores = torch.tensor([[0.25], [0.5], [0.75], [1.0]])
+    expert_ids = torch.tensor([[0], [1], [0], [1]])
+    out = experts(x, scores, expert_ids, torch.tensor([2, 2]), padding_mask_T=torch.tensor([False, False, False, True]))
+    hidden = F.silu(torch.ones_like(x)) * 2
+    expected = (hidden.float() * scores[[0, 2, 1, 3]]).bfloat16() if absorb else hidden
+    torch.testing.assert_close(inputs[0], expected)
+    assert out.shape == x.shape
 
 
 # The tests above cover the patched interfaces and control flow with small
@@ -636,10 +537,6 @@ def _install_cpu_npu_moe_fakes():
 
 
 def _alltoall_worker(rank: int, rendezvous: str, result_file: str, use_npu: bool = False):
-    # torchtitan v0.3.0 defaults the SPMD backend to "spmd_types"; this worker
-    # wires a plain ep mesh without setting up the spmd TLS mesh, so pin the
-    # backend explicitly to keep the dispatcher on the ep_mesh group path.
-    set_spmd_backend("partial_dtensor")
     dist.init_process_group(
         "gloo",
         init_method=f"file://{rendezvous}",
@@ -651,11 +548,20 @@ def _alltoall_worker(rank: int, rendezvous: str, result_file: str, use_npu: bool
         if use_npu:
             _install_cpu_npu_moe_fakes()
         mesh = torch.distributed.device_mesh.init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+        set_spmd_meshes(dense_mesh=mesh, sparse_mesh=mesh, dense_sp_enabled=False)
+        # Gloo's list all-to-all requires equal peer split sizes, so every rank
+        # sends two tokens to each expert-owner rank. The dispatcher path under
+        # test (score absorption) does not depend on the split being uneven.
         x = torch.tensor(
-            [[10.0 + rank, 0.2], [20.0 + rank, 1.1], [30.0 + rank, -0.6]],
+            [
+                [10.0 + rank, 0.2],
+                [20.0 + rank, 1.1],
+                [30.0 + rank, -0.6],
+                [40.0 + rank, 0.4],
+            ],
             dtype=_REFERENCE_DTYPE,
         )
-        expert_ids = torch.tensor([[0], [2], [3]]) if rank == 0 else torch.tensor([[1], [2], [0]])
+        expert_ids = torch.tensor([[0], [1], [2], [3]])
         token_ids = x[:, 0]
         scores = 0.11 + token_ids * 0.013
         counts = torch.bincount(expert_ids.reshape(-1), minlength=4)
@@ -690,8 +596,6 @@ def _alltoall_worker(rank: int, rendezvous: str, result_file: str, use_npu: bool
         def run(pre_w2: bool, weights: _ExpertWeights):
             dispatcher_cls = npu_token_dispatcher.AscAllToAllTokenDispatcher if use_npu else AllToAllTokenDispatcher
             dispatcher = dispatcher_cls(dispatcher_cls.Config(num_experts=4, top_k=1, absorb_router_scores=True))
-            dispatcher.wire_meshes(ep_mesh=mesh)
-            dispatcher.sp_size = 1
             local_x = x.detach().clone().requires_grad_()
             local_scores = scores.detach().clone().requires_grad_()
             routed, local_counts, metadata = dispatcher.dispatch(local_x, local_scores[:, None], expert_ids, counts)
@@ -789,3 +693,73 @@ def test_npu_alltoall_dispatch_pre_w2_matches_post_w2_in_float64():
         )
         assert os.path.exists(f"{result_file}.0")
         assert os.path.exists(f"{result_file}.1")
+
+
+def _check_empty_replica_backward(rank, device, dispatcher):
+    from torchtitan.models.common.moe import RoutedExperts
+
+    from torchtitan_npu.extensions.experiment.moe_offload import replica_routing
+    from torchtitan_npu.extensions.experiment.moe_offload.packed_replicas import ADAPTER_NAMES
+    from torchtitan_npu.extensions.experiment.moe_offload.replica_layout import ReplicaLayout
+
+    # Each rank sends one token to expert 0; rank 1 receives no rows but still needs its score gradient.
+    tokens = torch.full((1, 4), float(rank + 1), device=device, dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.full((1, 1), 0.5, device=device, requires_grad=True)
+    ids = torch.zeros((1, 1), dtype=torch.long, device=device)
+    counts = torch.tensor([1, 0], device=device)
+
+    def weights(owner, active):
+        assert active.tolist() == ([0] if rank == 0 else [])
+        return {ADAPTER_NAMES[0]: tokens.new_zeros(1, requires_grad=True)}
+
+    experts = SimpleNamespace(
+        token_dispatcher=dispatcher,
+        layout=ReplicaLayout([[1], [0]], 1),
+        bank=SimpleNamespace(
+            group=dispatcher.ep_mesh.get_group(), prepare=lambda owner, local: [2, 0], weights=weights
+        ),
+        min_transfer=3,
+        max_active=2,
+        w13=None,
+        w2=None,
+        activation_fn=lambda rows, offsets: rows,
+        output_postprocess=None,
+    )
+    # Identity expert math gives an independent exact gradient for both inputs.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(replica_routing, "_project", lambda rows, *args: rows)
+        output = replica_routing.replicated_class(RoutedExperts).forward(experts, tokens, scores, ids, counts)
+    output.sum().backward()
+    torch.testing.assert_close(output, tokens.detach() * 0.5)
+    torch.testing.assert_close(tokens.grad, torch.full_like(tokens, 0.5))
+    torch.testing.assert_close(scores.grad, tokens.detach().float().sum(dim=1, keepdim=True))
+
+
+def _empty_replica_worker(rank, rendezvous):
+    from datetime import timedelta
+
+    from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
+    try:
+        dispatcher_patch.apply()
+        mesh = torch.distributed.device_mesh.init_device_mesh("cpu", (2,), mesh_dim_names=("ep",))
+        set_spmd_meshes(dense_mesh=mesh, sparse_mesh=mesh, dense_sp_enabled=False)
+        dispatcher = AllToAllTokenDispatcher(
+            AllToAllTokenDispatcher.Config(num_experts=4, top_k=1, absorb_router_scores=True)
+        )
+
+        # Gloo's list all-to-all requires equal splits. Use the single-tensor collective for zero-row peers.
+        def exchange(rows, pg, receive, send):
+            return all_to_all_single_autograd(rows, receive, send, mesh.get_group())
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dispatcher, "_dispatch_token_exchange", exchange)
+            patch.setattr(dispatcher, "_combine_token_exchange", exchange)
+            _check_empty_replica_backward(rank, "cpu", dispatcher)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_empty_replica_rank_completes_score_backward(tmp_path):
+    mp.spawn(_empty_replica_worker, args=((tmp_path / "rdzv").as_uri(),), nprocs=2)

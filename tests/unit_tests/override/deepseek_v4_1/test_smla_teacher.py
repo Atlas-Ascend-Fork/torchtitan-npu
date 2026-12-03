@@ -1,21 +1,17 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 import pytest
 import torch
+from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
 
 from tests.unit_tests.models.mtp_test_utils import build_cpu_model
-from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
-from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import _SparseMLA
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn import ascendc
-from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
 
 
-@pytest.fixture(autouse=True)
-def _step_denominator():
-    """A unit denominator leaves the teacher's own values readable in these cases."""
-    AuxLoss.set_step_denominator(torch.tensor(1.0))
-    yield
-    AuxLoss._step_denominator = None
-
-
+@pytest.mark.parametrize("returns_teacher", [True, False], ids=["teacher", "missing-teacher"])
 @pytest.mark.parametrize(
     "checkpointed",
     [
@@ -32,8 +28,15 @@ def _step_denominator():
         ),
     ],
 )
-def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkpointed):
-    """SMLAG's by-product reaches ``topk_scores``' gradient unchanged."""
+def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkpointed, returns_teacher):
+    """SMLAG's by-product reaches ``topk_scores``' gradient unchanged.
+
+    The teacher is the only thing that trains the indexer, and it travels on
+    ``topk_scores`` because SMLAG's backward runs after the indexer's forward.  So the
+    gradient this port produces must be the kernel's ``cmp_softmax_l1_norm`` verbatim --
+    no loss scaling, no ``Z * Y`` term -- because SLIKG applies ``dI = Z * Y - p`` itself
+    and would read anything else as the teacher.
+    """
     meta = torch.zeros(1, dtype=torch.int32)
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "sparse_flash_mla_metadata", lambda *a, **k: meta)
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "sparse_flash_mla_grad_metadata", lambda *a, **k: meta)
@@ -69,15 +72,17 @@ def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkp
             torch.zeros_like(kwargs["cmp_kv"]),
             torch.zeros_like(kwargs["sinks"]),
             None,
-            p,
+            p if returns_teacher else None,
         )
 
     monkeypatch.setattr(torch.ops.cann_ops_transformer, "sparse_flash_mla_grad", backward)
     config = ascendc.AscV41SparseAttention.Config(
-        aux_loss=IndexerLoss.Config(coeff=1.0),
         window_size=2,
         softmax_scale=0.5,
         compress_ratio=1,
+        aux_loss=SparseIndexerLoss.Config(
+            coeff=0.7, mass_weighted=True, reduce_mesh="loss", softmax_scale=0.5, num_heads=1, compress_ratio=1
+        ),
         num_heads=1,
         head_dim=4,
         index_topk=3,
@@ -96,17 +101,18 @@ def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkp
     scores = torch.tensor([[[float("-inf"), 1.0, 0.0]] * 4], dtype=torch.float32, requires_grad=True)
     indices = torch.tensor([[[-1, 0, 1]] * 4])
     indices[:, 3] = -1
-    q = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16, requires_grad=True)
+    q = torch.zeros(4, 1, 4, dtype=torch.bfloat16, requires_grad=True)
 
     def consume(q, scores):
         return attn(
             q,
-            q.squeeze(2),
+            q.squeeze(1),
             torch.zeros(1),
             metadata,
-            cmp_k=q.squeeze(2),
+            cmp_k=q.squeeze(1),
             topk_indices=indices,
             topk_scores=scores,
+            aux_loss_denominator=torch.tensor(8.0),
         )
 
     if checkpointed:
@@ -119,22 +125,29 @@ def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkp
     # edge.  Both outputs are zeroed before the backward, so the scores see only the
     # teacher edge -- and it is delivered once per consumer's backward, not per forward.
     out2 = consume(q, scores)
-    ((out.sum() + out2.sum()) * 0).backward()
+    loss = (out.sum() + out2.sum()) * 0
+    if not returns_teacher:
+        with pytest.raises(RuntimeError, match="returned no teacher mass"):
+            loss.backward()
+        return
+    loss.backward()
 
     valid = (indices >= 0).reshape(4, 3)
     grad = scores.grad.reshape(4, 3)
-    # The carrier is FP32 and SMLAG's mass is FP32, and the op returns it in the selection's own
-    # layout, so the port forwards it with no conversion and no reshaping.
+    # The carrier is FP32 and SMLAG's mass is FP32, and the op returns it in the
+    # selection's own layout, so the port forwards it with no conversion and no
+    # reshaping at all -- the value that lands here is the kernel's tensor.
     assert scores.dtype == torch.float32
     assert scores.grad.dtype == scores.dtype
-    # What leaves is the kernel's report verbatim: a slot the selection did not fill keeps
-    # whatever its tiling held there (``junk`` above), because SLIKG never reads a ``-1``
-    # position and the objective is what masks them out of ``Z``.
-    expected = torch.zeros(4, 3)
-    expected[:, 1] = torch.where(valid[:, 1], torch.tensor(mass[1]), torch.tensor(junk))
-    expected[:, 2] = torch.where(valid[:, 2], torch.tensor(mass[2]), torch.tensor(junk))
+    # Every ``-1`` slot comes back zero however much junk the kernel put there: the port
+    # masks on the selection, because SLIKG's ``ReduceSumVf`` sums every slot and a padded
+    # one carrying mass would enter ``dI = Z * Y - p``.
+    assert grad[0, 0] == 0
+    assert not valid[3].any()
+    assert torch.equal(grad[3], torch.zeros(3))
+    assert (grad[:3][valid[:3]] != 0).all()
     # Each consumer's backward delivers the mass again, hence the doubling.
-    assert torch.equal(grad, expected * 2)
+    torch.testing.assert_close(grad[0], torch.tensor([0.0, mass[1], mass[2]]) * (2 * 0.7 / 8))
 
 
 @pytest.mark.parametrize(
@@ -146,22 +159,16 @@ def test_smla_carries_the_raw_teacher_to_slikg(monkeypatch, v41_metadata, checkp
     ],
 )
 def test_attention_without_a_teacher_edge(monkeypatch, v41_metadata, ratio, training, with_pool):
-    """No carrier reaches the kernel unless this layer is training with a compressed pool.
+    def forward(q, **kwargs):
+        return q.clone(), torch.zeros(1, 4, 1)
 
-    A compressed layer always receives its pool -- the port pairs ``cmp_k`` with
-    ``topk_indices`` -- so "no pool" only arises for a window-only layer; the other axis
-    is ``training``, which suppresses the teacher because there is no indexer gradient to
-    feed.
-    """
-    captured = []
+    def backward(q, grad, *args, cmp_sparse_indices, **kwargs):
+        mass = torch.ones_like(cmp_sparse_indices, dtype=torch.float32) if cmp_sparse_indices is not None else None
+        return grad, None, None, None, None, mass
 
-    def kernel(*args):
-        captured.append(args)
-        return args[0].clone(), torch.zeros(1, 4, 1)
-
-    monkeypatch.setattr(_SparseMLA, "apply", kernel)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "sparse_flash_mla", forward)
+    monkeypatch.setattr(torch.ops.cann_ops_transformer, "sparse_flash_mla_grad", backward)
     config = ascendc.AscV41SparseAttention.Config(
-        aux_loss=IndexerLoss.Config(coeff=1.0),
         window_size=2,
         softmax_scale=0.5,
         compress_ratio=ratio,
@@ -173,23 +180,22 @@ def test_attention_without_a_teacher_edge(monkeypatch, v41_metadata, ratio, trai
     )
     attention = build_cpu_model(config)
     attention.train(training)
-    q = torch.zeros(1, 4, 1, 4, dtype=torch.bfloat16)
+    q = torch.zeros(4, 1, 4, dtype=torch.bfloat16, requires_grad=True)
+    scores = torch.ones(1, 4, 1, requires_grad=True)
     # The port pairs the pool and its selection: one without the other is a contract
     # violation, so the no-pool case carries neither.
     indices = torch.zeros(1, 4, 1, dtype=torch.long) if with_pool else None
-    shared = torch.zeros(1, 4 // ratio, 4, dtype=torch.bfloat16) if with_pool else None
+    shared = torch.zeros(4 // ratio, 4, dtype=torch.bfloat16) if with_pool else None
     out = attention(
         q,
-        q.squeeze(2),
+        q.squeeze(1),
         torch.zeros(1),
         v41_metadata([0, 4], port=config),
         cmp_k=shared,
         topk_indices=indices,
-        topk_scores=torch.ones(1, 4, 1, requires_grad=True) if with_pool else None,
+        topk_scores=scores,
     )
     torch.testing.assert_close(out, q)
-    # The apply args are (q, swa_k, cmp_k, topk_indices, sinks, attention_metadata,
-    # softmax_scale, ratio, window_size, topk_scores): the teacher travels as the carrier's
-    # gradient, so no carrier means this layer carries none.  The boundary tensors are no
-    # longer arguments -- they are read off the metadata at position 5.
-    assert captured[0][9] is None
+    out.sum().backward()
+    torch.testing.assert_close(q.grad, torch.ones_like(q))
+    assert scores.grad is None

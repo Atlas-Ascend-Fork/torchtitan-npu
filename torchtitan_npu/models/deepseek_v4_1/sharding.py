@@ -5,25 +5,30 @@
 
 """The complete V4.1 parameter/activation placement policy.
 
-Derived from the V4 policy; the V4.1 differences: no `InnerIndexer`
-wrapper, no compressor ``ape`` (V4.1 builds no APE parameter), no MTP
-depths, and the V4.1-only placements (vision markers, the VL router
-bias).
+V4.1 adds placements for vision markers and the VL router bias. It has no
+compressor ``ape`` parameter or MTP depths.
 """
 
 import spmd_types as spmd
-from torchtitan.distributed.parallel_dims import MeshAxisName
+from torchtitan.distributed.parallelism_context import MeshAxisName
+from torchtitan.models.base.sharding import ShardingConfig
 from torchtitan.models.common.decoder_sharding import (
-    colwise_config,
+    colwise_sharding_config as colwise_config,
+)
+from torchtitan.models.common.decoder_sharding import (
     dense_activation_placement,
     dense_param_placement,
     dense_sequence_parallel_placement,
-    norm_config,
-    rowwise_config,
-    set_decoder_sharding_config,
 )
-from torchtitan.models.common.moe_sharding import expert_param_placement_sparse, set_moe_sharding_config
-from torchtitan.protocols.sharding import LocalMapConfig, ShardingConfig, SpmdLayout
+from torchtitan.models.common.decoder_sharding import (
+    norm_sharding_config as norm_config,
+)
+from torchtitan.models.common.decoder_sharding import (
+    rowwise_sharding_config as rowwise_config,
+)
+from torchtitan.models.common.moe.sharding import expert_param_placement_sparse
+
+from torchtitan_npu.models.common.sharding import set_decoder_sharding_config, set_moe_sharding_config
 
 DP, CP, TP = MeshAxisName.DP, MeshAxisName.CP, MeshAxisName.TP
 
@@ -32,32 +37,21 @@ from .indexer import REUSE
 _dense_param_rep = dense_param_placement(tp=spmd.R)
 _attn_sink_placement = dense_param_placement(tp=spmd.S(0))
 
-_GROUPED_EXPERTS_PARAM_LAYOUT: dict[str, spmd.PerMeshAxisSpmdType] = {
-    "w1_EFD": spmd.S(1),
-    "w2_EDF": spmd.S(2),
-    "w3_EFD": spmd.S(1),
-    "w13_lora_a": spmd.R,
-    "w1_lora_b": spmd.S(1),
-    "w3_lora_b": spmd.S(1),
-    "w2_lora_a": spmd.S(2),
-    "w2_lora_b": spmd.R,
-}
-
 _replicate_weight = ShardingConfig(
     state_shardings={"weight": _dense_param_rep},
 )
 
 
-def _engram_hidden_placement(*, enable_sp: bool) -> SpmdLayout:
+def _engram_hidden_placement(*, enable_sp: bool) -> spmd.SpmdType:
     if not enable_sp:
-        return dense_activation_placement(tp=spmd.I)
-    return SpmdLayout(
+        return dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
+    return spmd.SpmdType(
         {
             DP: spmd.V,
             CP: spmd.V,
             TP: spmd.V,
         },
-        partition_spec=(DP, (CP, TP), None, None),
+        partition_spec=spmd.PartitionSpec((DP, CP, TP), None, None),
     )
 
 
@@ -74,65 +68,73 @@ def set_engram_sharding_config(engram_cfg, *, enable_ep: bool, enable_sp: bool) 
     }
     engram_cfg.table.sharding_config = ShardingConfig(state_shardings=table_state)
 
-    engram_cfg.gate.wkv.sharding_config = _replicate_weight
     engram_cfg.gate.sharding_config = ShardingConfig(
         state_shardings={
+            "wkv": dense_param_rep,
             "q_weight": dense_param_rep,
             "k_weight": dense_param_rep,
         }
     )
     hidden = _engram_hidden_placement(enable_sp=enable_sp)
-    token_src = dense_activation_placement(tp=spmd.R)
+    token_src = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
     token_dst = dense_token_ids_sequence_parallel_placement() if enable_sp else token_src
     engram_cfg.sharding_config = ShardingConfig(
         in_src_shardings={
-            "hidden_states_BLMD": hidden,
-            "input_ids_BL": token_src,
-            "positions_BL": token_src,
+            "hidden_states_TMD": hidden,
+            "input_ids_T": token_src,
+            "positions_T": token_src,
             "image_mask": token_src,
             "token_history": token_src,
         },
         in_dst_shardings={
-            "hidden_states_BLMD": hidden,
-            "input_ids_BL": token_dst,
-            "positions_BL": token_dst,
+            "hidden_states_TMD": hidden,
+            "input_ids_T": token_dst,
+            "positions_T": token_dst,
             "image_mask": token_dst,
             "token_history": token_src,
         },
         out_src_shardings=hidden,
         out_dst_shardings=hidden,
-        local_map=LocalMapConfig(
-            in_grad_placements=(hidden, None, None, None, None),
-        ),
+        local_spmd=True,
     )
 
 
 def dense_token_ids_sequence_parallel_placement():
     DP, CP, TP = MeshAxisName.DP, MeshAxisName.CP, MeshAxisName.TP
-    return SpmdLayout(
+    return spmd.SpmdType(
         {
             DP: spmd.V,
             CP: spmd.V,
             TP: spmd.V,
         },
-        partition_spec=(DP, (CP, TP)),
+        partition_spec=spmd.PartitionSpec((DP, CP, TP)),
     )
 
 
 def set_inner_attention_sharding(inner_cfg) -> None:
-    """Tensor and sequence placements for the sparse core."""
-    replicated_activation = dense_activation_placement(tp=spmd.R)
+    """Placement for Attention Gym's ``gather_attn`` call.
+
+    Under context parallelism the KV streams are the **whole row** -- gathered declaratively at
+    this boundary, the V4 compressed-container pattern -- while ``q``, ``topk_indices`` and the
+    sink keep the placements they have at every degree: the model does the query side's slicing
+    and movement itself, so a producer needs no ``S(1)`` source declaration.
+    """
+    replicated_activation = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
+    row = dense_activation_placement(tp=spmd.R, cp=spmd.R)
 
     placements = {
-        "q": dense_activation_placement(tp=spmd.S(2)),
+        "q": dense_activation_placement(tp=spmd.S(1), cp=spmd.S(0)),
         "swa_k": replicated_activation,
         "cmp_k": replicated_activation,
         "topk_indices": replicated_activation,
         "attn_sink": _attn_sink_placement,
     }
+    # ``swa_k`` and ``cmp_k`` are the gathered row on the consumer side; their frames' ``seqused``
+    # is what limits a rank's view, so the gather is the whole of the CP conversion here.
+    consumed = {**placements, "swa_k": row, "cmp_k": row}
     inner_cfg.sharding_config = ShardingConfig(
         in_src_shardings=placements,
-        in_dst_shardings=placements,
+        in_dst_shardings=consumed,
         out_src_shardings=placements["q"],
         out_dst_shardings=placements["q"],
     )
@@ -149,7 +151,7 @@ def set_compressor_sharding(compressor_cfg):
 
 
 def set_indexer_sharding(indexer_cfg):
-    replicated_activation = dense_activation_placement(tp=spmd.R)
+    replicated_activation = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
     indexer_cfg.sharding_config = ShardingConfig(
         in_src_shardings={
             "x": replicated_activation,
@@ -160,14 +162,19 @@ def set_indexer_sharding(indexer_cfg):
             "qr": replicated_activation,
         },
     )
+    # The selector scores the **whole row's** index keys against this rank's chunks, so the keys
+    # get the same ``S(1) -> R`` conversion the sparse core declares for its KV streams; the
+    # query side and the candidate pool keep the placements they have at every degree.
     indexer_cfg.inner_indexer.sharding_config = ShardingConfig(
         in_src_shardings={
             "idx_q_BLHiDi": replicated_activation,
             "idx_k_BNDi": replicated_activation,
+            "weights_BLHi": replicated_activation,
         },
         in_dst_shardings={
             "idx_q_BLHiDi": replicated_activation,
-            "idx_k_BNDi": replicated_activation,
+            "idx_k_BNDi": dense_activation_placement(tp=spmd.R, cp=spmd.R),
+            "weights_BLHi": replicated_activation,
         },
     )
     indexer_cfg.rope.sharding_config = ShardingConfig(
@@ -187,14 +194,16 @@ def set_indexer_sharding(indexer_cfg):
 
 def set_v41_attention_sharding(attention_cfg, *, enable_sp: bool):
     at = attention_cfg
-    attn_x_layout = dense_sequence_parallel_placement() if enable_sp else dense_activation_placement(tp=spmd.I)
+    attn_x_layout = (
+        dense_sequence_parallel_placement() if enable_sp else dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
+    )
 
     at.sharding_config = ShardingConfig(
         in_src_shardings={
             "x": attn_x_layout,
         },
         in_dst_shardings={
-            "x": dense_activation_placement(tp=spmd.R),
+            "x": dense_activation_placement(tp=spmd.R, cp=spmd.S(0)),
         },
         state_shardings={"attn_sink": _attn_sink_placement},
     )
@@ -203,11 +212,15 @@ def set_v41_attention_sharding(attention_cfg, *, enable_sp: bool):
 
     at.wq_a.sharding_config = _replicate_weight
     at.q_norm.sharding_config = _replicate_weight
-    at.wq_b.sharding_config = colwise_config()
+    at.wq_b.sharding_config = colwise_config(input_layout=dense_activation_placement(tp=spmd.R, cp=spmd.S(0)))
     at.wkv.sharding_config = _replicate_weight
     at.kv_norm.sharding_config = _replicate_weight
     at.wo_a.sharding_config = ShardingConfig(state_shardings={"weight": dense_param_placement(tp=spmd.S(0))})
-    at.wo_b.sharding_config = rowwise_config(output_sp=enable_sp)
+    at.wo_b.sharding_config = rowwise_config(
+        output_layout=(
+            dense_sequence_parallel_placement() if enable_sp else dense_activation_placement(tp=spmd.I, cp=spmd.S(0))
+        )
+    )
     at.rope.sharding_config = ShardingConfig(
         state_shardings={"cache": _dense_param_rep},
     )
@@ -236,35 +249,29 @@ def set_v41_layer_sharding(layer_cfg, *, enable_sp: bool, enable_ep: bool) -> No
     set_v41_attention_sharding(layer_cfg.attention, enable_sp=enable_sp)
 
     set_moe_sharding_config(
-        layer_cfg.moe,
+        layer_cfg.feed_forward,
         enable_ep=enable_ep,
         enable_sp=enable_sp,
-        expert_param_layout=_GROUPED_EXPERTS_PARAM_LAYOUT,
     )
-    # Both router extensions are placement contracts as well as parameters: the hash
-    # table reads ``input_ids`` and the vision bias reads ``image_mask``, so each is
-    # declared only where the stack has it.  No V4.1 layer hashes, so its MoE receives no
-    # ``input_ids``; only the multimodal flavor receives an ``image_mask``.
-    if getattr(layer_cfg.moe.router, "hash", False):
-        input_ids_src_placement = dense_activation_placement(tp=spmd.R)
-        input_ids_dst_placement = (
-            dense_token_ids_sequence_parallel_placement() if enable_ep else dense_activation_placement(tp=spmd.R)
+    moe_sharding = layer_cfg.feed_forward.sharding_config
+    assert moe_sharding is not None
+    if moe_sharding.in_dst_shardings is None:
+        moe_sharding.in_dst_shardings = dict(moe_sharding.in_src_shardings or {})
+
+    if getattr(layer_cfg.feed_forward.router, "vision_enabled", False):
+        router_sharding = layer_cfg.feed_forward.router.sharding_config or ShardingConfig()
+        router_sharding.state_shardings["bias_vl"] = _dense_param_rep
+        layer_cfg.feed_forward.router.sharding_config = router_sharding
+        image_mask_src_placement = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
+        image_mask_dst_placement = (
+            dense_token_ids_sequence_parallel_placement() if enable_ep else image_mask_src_placement
         )
-        layer_cfg.moe.sharding_config.in_src_shardings[  # pyrefly: ignore [missing-attribute]
-            "input_ids"
-        ] = input_ids_src_placement
-        layer_cfg.moe.sharding_config.in_dst_shardings[  # pyrefly: ignore [missing-attribute]
-            "input_ids"
-        ] = input_ids_dst_placement
-    if getattr(layer_cfg.moe.router, "vision_enabled", False):
-        layer_cfg.moe.router.sharding_config = ShardingConfig(state_shardings={"bias_vl": _dense_param_rep})
-        image_mask_placement = dense_activation_placement(tp=spmd.R)
-        layer_cfg.moe.sharding_config.in_src_shardings[  # pyrefly: ignore [missing-attribute]
+        layer_cfg.feed_forward.sharding_config.in_src_shardings[  # pyrefly: ignore [missing-attribute]
             "image_mask"
-        ] = image_mask_placement
-        layer_cfg.moe.sharding_config.in_dst_shardings[  # pyrefly: ignore [missing-attribute]
+        ] = image_mask_src_placement
+        layer_cfg.feed_forward.sharding_config.in_dst_shardings[  # pyrefly: ignore [missing-attribute]
             "image_mask"
-        ] = image_mask_placement
+        ] = image_mask_dst_placement
 
 
 def set_deepseek_v4_1_sharding_config(

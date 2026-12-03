@@ -20,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from torchtitan.components.dataloader import DataloaderExhaustedError
+from torchtitan.components.data.loader import DataloaderExhaustedError
 from torchtitan.observability import structured_logger as sl
 
 from .cache import RoutingSlot, slot_nbytes
@@ -85,8 +85,11 @@ class SuppliedMicrobatches:
     ``DataloaderExhaustedError``, so the failure would surface as noise.
     """
 
-    def __init__(self, microbatches: list[TrainingMicrobatch]) -> None:
-        self._microbatches = microbatches
+    def __init__(self, step_data: StepData, metrics: Any, *, tokens_per_microbatch: int) -> None:
+        self._microbatches = step_data.microbatches
+        self._load_times = step_data.load_times
+        self._metrics = metrics
+        self._tokens_per_microbatch = tokens_per_microbatch
         self._index = 0
 
     def __iter__(self) -> SuppliedMicrobatches:
@@ -100,6 +103,9 @@ class SuppliedMicrobatches:
                 "this optimizer step."
             )
         microbatch = self._microbatches[self._index]
+        # Trainer resets its logging window before consuming this iterator.
+        self._metrics.ntokens_since_last_log += self._tokens_per_microbatch
+        self._metrics.data_loading_times.append(self._load_times[self._index])
         self._index += 1
         return microbatch
 
@@ -133,18 +139,19 @@ class AnticipatorySchedule:
     def __init__(self, trainer) -> None:
         config = trainer.config.anticipatory
         engine = AnticipatoryTrainingEngine(trainer)
-        checkpoint_interval = trainer.config.checkpoint.interval
-        keep_latest_k = trainer.config.checkpoint.keep_latest_k
+        checkpointer_config = trainer.config.checkpointer
+        checkpoint_interval = getattr(checkpointer_config, "interval", 0)
+        keep_latest_k = getattr(checkpointer_config, "keep_latest_k", 0)
         self.config = config
         self.engine = engine
         self.cache = build_routing_cache(
-            engine.trainer.model_parts,
+            engine.runtime.model_parts,
             index_store_dtype=config.index_store_dtype,
-            device=trainer.device,
+            device=engine.device,
         )
         self.metrics = trainer.metrics_processor
         self.detector = config.detector.build()
-        self._microbatches_per_step = trainer.gradient_accumulation_steps
+        self._microbatches_per_step = trainer.gradient_accumulation_steps * trainer.num_pp_microbatches
 
         self._queue: deque[StepData] = deque()
         self._active_steps_left = 0
@@ -202,15 +209,23 @@ class AnticipatorySchedule:
         cannot leave the cache armed for the next forward.
         """
         engine = self.engine
-        entry_step = engine.trainer.step
+        entry_step = engine.num_completed_steps
         completed = False
         engine.begin_step()
         engine.in_step = True
         try:
             step_data = self._prepare_training_data_and_routes(data_iterator)
-            engine.initialize_routing(self.cache, step_data.microbatches[0])
-            self._credit_metrics(step_data)
-            supplied = SuppliedMicrobatches(step_data.microbatches)
+            if self.cache.needs_materialization:
+                engine.initialize_routing(
+                    self.cache,
+                    step_data.microbatches[0],
+                    global_routing_token_counts=engine.routing_token_counts_for_step(step_data.microbatches),
+                )
+            supplied = SuppliedMicrobatches(
+                step_data,
+                self.metrics,
+                tokens_per_microbatch=engine.runtime.config.training.num_tokens_per_microbatch_per_dp_rank,
+            )
             try:
                 self.cache.begin_training(step_data.slots)
                 yield supplied
@@ -225,8 +240,6 @@ class AnticipatorySchedule:
         except DataloaderExhaustedError:
             # 0.3.0 treats exhaustion as normal termination after incrementing
             # the step counter; the incomplete step must not be counted.
-            if engine.trainer.step == entry_step:
-                engine.trainer.step -= 1
             raise
         finally:
             engine.in_step = False
@@ -294,11 +307,6 @@ class AnticipatorySchedule:
         # resuming from such a checkpoint would skip the queued batches.
         self.engine.suppress_checkpoint_saves = self.phase is not Phase.NORMAL
 
-    def _credit_metrics(self, step_data: StepData) -> None:
-        """Credit this step's tokens and data-loading cost at training time."""
-        self.metrics.ntokens_since_last_log += sum(labels.numel() for _, labels in step_data.microbatches)
-        self.metrics.data_loading_times.extend(step_data.load_times)
-
     # -- data --------------------------------------------------------------
 
     def _fetch_step_data(self, data_iterator: Iterator[TrainingMicrobatch]) -> StepData:
@@ -328,12 +336,17 @@ class AnticipatorySchedule:
 
         slots: list[RoutingSlot] = []
         with sl.log_trace_span("anticipatory_prefetch"):
+            global_routing_token_counts = self.engine.routing_token_counts_for_step(step_data.microbatches)
+            self.engine.initialize_routing(
+                self.cache, step_data.microbatches[0], global_routing_token_counts=global_routing_token_counts
+            )
             for microbatch in step_data.microbatches:
-                self.engine.initialize_routing(self.cache, microbatch)
                 slot: RoutingSlot = {}
                 try:
                     self.cache.begin_capture(slot)
-                    self.engine.forward_only_microbatch(microbatch)
+                    self.engine.forward_only_microbatch(
+                        microbatch, global_routing_token_counts=global_routing_token_counts
+                    )
                     self.cache.save_captured_routes()
                 finally:
                     self.cache.reset()

@@ -6,9 +6,9 @@
 
 ```text
 torchtitan_npu/  Ascend NPU 插件主体
+torchtitan_npu_recipes/  完整训练配置与 recipe 组合
 experiments/     独立实验包；当前包含 torchao-npu distribution
 docs/            架构、开发者、功能和用户文档
-examples/        可运行 recipe、模型配置与示例 launcher
 scripts/         训练、转换、合规检查与辅助脚本
 tests/           CPU UT、NPU ST 与 tooling 自测
 .agents/         Agent Notes 与可复用 skills
@@ -22,7 +22,7 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 
 | 子包 | 职责 | 直接依赖边界 |
 | --- | --- | --- |
-| `config/` | NPU config schema、纯转换器和显式注册 API | 当前包导入会安装 ConfigManager loader wrapper；目标是移至 extension 激活入口且不反向导入具体 extension |
+| `config/` | NPU config schema、纯转换器和显式注册 API | 当前包导入会安装 ConfigLoader loader wrapper；目标是移至 extension 激活入口且不反向导入具体 extension |
 | `patches/` | 上游 `torchtitan` 或 `torch_npu` 的待合入补丁 | 不得新增对 `extensions/` 的依赖；现有反向边记录为迁移债务 |
 | `models/` | 尚未上游化的模型定义、配置、并行化与 checkpoint 适配 | 现有跨层依赖为迁移债务，不以本文宣称已清零 |
 | `extensions/` | 本仓永久额外扩展、组件集成与图编译注册 | 可以依赖 `patches/` 提供的定义；不得新增对 `models/`、`override/` 或 `ops/` 的依赖 |
@@ -30,6 +30,10 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 | `override/` | `override.imports` 显式启用的 NPU/CANN 组件替换 | 可使用 `ops/`；现有对 `extensions/` 的依赖为迁移债务 |
 | `ops/` | 设备后端 kernel、最小启动封装与 `torch.library` 注册 | 仅保留实现算子所需的后端代码 |
 | `tools/` | 随 package 分发的 checkpoint 转换与导出工具 | 依赖公开模型与 integration API，不承载训练期自动注入 |
+
+完整训练配置位于 [`torchtitan_npu_recipes/`](../torchtitan_npu_recipes/README.md)，通过完整模块路径和配置名选择。Muon 参数匹配、compute layout 和 bucket 配置在模型对应的 recipe 中生成。模型 flavor registry、Engram 优化器 schema、数据转换函数和模型专属 trainer/engine 保留在插件中；插件实现不得反向导入 recipe。图训练组合单独放在 `torchtitan_npu_recipes/graph_trainer/`，不会因 eager recipe 的导入而自动启用。
+
+`torchtitan_npu_recipes/examples/` 保存与每个示例脚本同名的完整配置工厂，组合基础模型工厂以及数据、优化器、并行、checkpoint 和 override 选择。`examples/` shell 只设置启动资源并调用共用 launcher，原生 CLI 参数原样传递。
 
 模型无关能力放在最通用的适用位置。完整的开发约束见 [主包规则](../torchtitan_npu/AGENTS.md) 及其目录级规则。
 
@@ -43,7 +47,7 @@ patches → config → extensions → ops
 
 这是当前运行时行为，不是目标顺序。`patches` 先替换上游实现；`extensions` 可从 `torchtitan_npu.patches.*` 复用 patch 提供的定义，也可经 `torchtitan.*`、`torch.*` 或 `torch_npu.*` 使用已替换结果。反向的 `patches → extensions` 依赖不得新增。
 
-`config` 当前导入 `manager` 时会安装 `ConfigManager._load_config` 的转换 wrapper；该副作用是现有配置转换链的一部分。将其改为仅由 extension 激活入口安装是后续目标，不是当前行为。
+`config` 当前导入 `manager` 时会安装 `ConfigLoader._load_config` 的转换 wrapper；该副作用是现有配置转换链的一部分。将其改为仅由 extension 激活入口安装是后续目标，不是当前行为。
 
 `override` 不自动加载；一次训练由 `override.imports` 显式选择。将自动导入收敛为下列顺序是后续目标，不能据此描述当前行为：
 
@@ -61,6 +65,12 @@ patches → extensions → selected override
 
 patch 替换后必须刷新或说明上游 `from ... import ...` 已捕获的绑定；无法穷尽捕获点时，改用公开注册机制或 extension。extensions 默认上游模块和 dataclass 都已存在，因此不依赖早期导入，也不替换被上游 dataclass 捕获的 `.Config`。它只使用配置外包装、运行期方法 seam、单目标 hook 注册组件或公开注册 API（例如 `torch.library`、graph-pass registry）。不属于 patches 且无法通过这些机制实现的能力，不以 monkey-patch 落地，而应提出稳定扩展点或扩展本仓配置外包装。
 
+### TorchFT engine
+
+TorchFT 通过现有 FT recipe 按需导入 `torchtitan_npu.extensions.torchtitan.experiments.torchft`，不加入根包自动导入链。[该包入口](../torchtitan_npu/extensions/torchtitan/experiments/torchft/__init__.py) 是上游 `FaultTolerantTrainingEngine.__new__` 的唯一 owner（sole owner）：先检查可选 `torchft` 依赖，再加载 TorchFT 设备补丁与上游兼容补丁入口，最后由 `apply()` 安装配置分派的实例分配 hook，在构造 FT trainer 前完成。直接构造上游 engine 且配置为 `FaultTolerantTrainerEx.Config` 时，分配 `FaultTolerantTrainingEngineEx` 实例；原生配置和显式子类保留原来的类型。hook 不调用初始化，Python 仍只执行一次 `__init__`。上游类符号保持不变，重复激活不会叠加包装。
+
+该绑定针对上游 FT 构造函数运行时读取的 engine 符号；上游 FT 构造函数不使用普通 Trainer 的 `engine_cls`。它不替换已被 dataclass 捕获的 `.Config`，其他模块不得再次直接替换该目标。现有 recipe 名称和模块路径不变。
+
 ## 目标子层
 
 ### patches
@@ -71,15 +81,9 @@ patch 替换后必须刷新或说明上游 `from ... import ...` 已捕获的绑
 
 ### extensions
 
-`extensions/torchtitan/` 放镜像上游结构的 monkey-patch 激活模块；新增替换必须声明 owner 和顺序。现有 `MetricsProcessor.log`、`CheckpointManager` 与 `ConfigManager._load_config` 的多层包装保留为历史例外，包装顺序由对应测试保护，本轮不合并其业务行为。`extensions/components/` 放带声明名称的自包含集成；当前 TrainerEx、checkpoint extension 和 DeepSeek-V4.1 配置仍存在组件顶层接线或反向使用，这是迁移债务，不是新组件约束。`extensions/compile/` 放 graph-pass 注册基础设施和具体 pattern。
+`extensions/torchtitan/` 放镜像上游结构的 monkey-patch 激活模块；新增替换必须声明 owner 和顺序。现有 `MetricsProcessor.log`、`CheckpointManager` 与 `ConfigLoader._load_config` 的多层包装保留为历史例外，包装顺序由对应测试保护，本轮不合并其业务行为。`extensions/components/` 放带声明名称的自包含集成；当前 TrainerEx、checkpoint extension 和 DeepSeek-V4.1 配置仍存在组件顶层接线或反向使用，这是迁移债务，不是新组件约束。`extensions/compile/` 放 graph-pass 注册基础设施和具体 pattern。
 
 `extensions/` 当前还包含 `adaptor/`、`cpu_offload/`、`distributed/`、`mx_storage_reader/`、`novaswap/` 与 `experiment/`。其中仅包入口显式列出的模块自动加载；其余目录由调用路径按需导入。各目录的职责和加载方式见 [extensions 规则](../torchtitan_npu/extensions/AGENTS.md)。
-
-TorchFT 遗言协调 service 只维护保存状态与授权，独立网络端点采用双向 TLS；单机可使用 loopback HTTP。训练由各节点的普通 torchrun 启动，作业生命周期由用户或外部调度平台管理。service 不使用 SSH、不启动或重新拉起进程；一次故障只授权一个完整健康 replica 保存，writer 失败后结束会话，不再重选。
-
-TorchFT 遗言 service、worker 和配套 checkpoint 实现随 `extensions/torchtitan/experiments/torchft/last_words/` 分发。service 通过文件入口和同目录轻量加载启动，避免触发训练包的初始化；worker 在训练进程内维护心跳和安全边界。`tests/integration_tests/` 保留标准 runner 所需的测试定义、训练辅助和模型配置，验证机专用 Docker/NPU 审计工具不随仓库分发。
-
-`extensions/torchtitan/config/override.py` 是 `apply_overrides` 配置观察包装的唯一 owner，在 EP process-group 扩展之后、trainer 扩展之前激活，并刷新已加载的 config、trainer、TorchFT 同名捕获绑定。它委托 `patches/torchtitan/config/override.py` 中的 TorchTitan v0.3.0 补丁执行替换并合并 `[Override]` 成功日志，在扩展里保留零命中候选、解析失败/冲突分类以及最终 Config owner、量化和几何汇总。`[Override configured]` 仅表示构建前选定实现，不表示设备 kernel 已执行；不修改工厂执行次数或张量计算。
 
 ### override、models 与 ops
 

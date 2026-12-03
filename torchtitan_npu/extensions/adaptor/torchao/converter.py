@@ -18,7 +18,7 @@ consumers in the same change.
 
 from __future__ import annotations
 
-from dataclasses import replace
+import logging
 from typing import TYPE_CHECKING
 
 from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported)
@@ -28,17 +28,14 @@ from torchao_npu.quantization.quant_configs import (  # noqa: F401  (re-exported
     MXQuantizeConfig,
 )
 from torchtitan.config import derive  # noqa: F401  (re-exported)
-from torchtitan.models.common.linear import Linear  # noqa: F401  (re-exported for tests)
-from torchtitan.models.common.moe import GroupedExperts  # noqa: F401  (re-exported for tests)
-from torchtitan.models.utils import validate_converter_order
-from torchtitan.protocols.module import Module  # noqa: F401  (re-exported for tests)
-from torchtitan.tools.logging import logger
+from torchtitan.config.transform import validate_converter_compatibility
+from torchtitan.models.base.module import Module  # noqa: F401  (re-exported for tests)
+from torchtitan.models.common.linear import GroupedLinear, Linear  # noqa: F401  (re-exported for tests)
 
-import torchtitan_npu  # noqa: F401  (apply moe/GroupedExperts patch before we bind it below)
+import torchtitan_npu  # noqa: F401  (apply package patches before binding model classes)
 from torchtitan_npu.models.deepseek_v4_1.indexer import (
     InnerIndexer as DeepSeekV41InnerIndexer,  # noqa: F401  (re-exported)
 )
-from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts  # noqa: F401  (re-exported)
 
 from .components.deepseek_v4 import (
     _prepare_quant_lightning_indexer_inputs,  # noqa: F401  (re-exported)
@@ -46,14 +43,12 @@ from .components.deepseek_v4 import (
 from .configs import (
     _DSV4_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     _DSV41_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
-    _QWEN35_CONFIG_FILTERS,  # noqa: F401  (re-exported for tests)
     ModelType,  # noqa: F401  (re-exported for tests)
-    _model_type_for_spec,
+    _model_type_for_config,
 )
 from .configs.deepseek_v4 import (  # noqa: F401  (re-exported for tests)
     SPECIFIC_NPU_QUANTIZED_MODULES,
     UNIFIED_NPU_QUANTIZED_MODULES,
-    NpuQuantizedAscGroupedExpertsModule,
     V4FilterKeys,
 )
 from .filters import (  # noqa: F401
@@ -63,64 +58,25 @@ from .filters import (  # noqa: F401
     any_config_filter,
     match_config_fqn_suffix,
 )
-from .param_swaps import _patch_selective_ac_save_ops, block_fp8_param_swap, mxfp8_param_swap
+from .param_swaps import block_fp8_param_swap, mxfp8_param_swap
 from .recipes import (
-    NpuAllToAllQuantizeConverter,
     NpuQuantizeConverter,
     _npu_quantized_module_cache,  # noqa: F401  (re-exported for tests)
     _recipe_converters,
 )
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
-    from torchtitan.components.quantization import QuantizationConverter
-    from torchtitan.protocols.model_spec import ModelSpec
+    from torchtitan.config.transform.quantization import QuantizationConverter
+    from torchtitan.models.base.model import BaseModel
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
 
 
-_AC_BLOCK_OPS_PATCHED = [False]
-
-
-# extension.quantization.save-block-ops-level levels -> the transformer-block ops
-# added to the selective-AC save list, grouped by the module they belong to
-# and ordered best first.
-_BLOCK_SAVE_OPS = (
-    # 1: MoE routing
-    (1, "npu.npu_moe_token_permute.default"),
-    (1, "torchtitan_npu.npu_moe_re_routing.default"),
-    (1, "torchtitan_npu.npu_moe_token_unpermute.default"),
-    # 2: attention
-    (2, "cann_ops_transformer.sparse_flash_mla.default"),
-    (2, "cann_ops_transformer.lightning_indexer.default"),
-    # 3: mHC
-    (3, "cann_ops_transformer.mhc_pre_sinkhorn.default"),
-    (3, "cann_ops_transformer.mhc_post.default"),
-    (3, "npu.npu_mhc_sinkhorn.default"),
-)
-
-
 def _save_block_ops_under_selective_ac(level: int) -> None:
-    """extension.quantization.save-block-ops-level: keep the attention / mHC /
-    MoE-routing results across the selective-AC boundary instead of
-    re-deriving them in the backward.
-
-    torchtitan's ``_get_default_save_ops()`` doesn't know about custom NPU
-    ops, so the min-cut partitioner always recomputes them. ``_BLOCK_SAVE_OPS``
-    orders them best-first by profiled win, an upper bound rather than a
-    guarantee -- a recomputed kernel off the critical path may already be
-    overlapped.
-
-    NOT bit-exact (forward and recompute don't compile to the same fused
-    kernel), so this needs a loss A/B before being trusted.
-
-    Resolution is deferred to call time (inside the returned closure, not
-    at patch time) because some ops register only once model modules have
-    imported ``cann_ops_transformer``.
-    """
-    if level <= 0:
-        return
-    wanted = tuple(path for lvl, path in _BLOCK_SAVE_OPS if lvl <= level)
-    _patch_selective_ac_save_ops(_AC_BLOCK_OPS_PATCHED, wanted, f"save_block_ops_level={level}")
+    if level > 0:
+        raise NotImplementedError("NPU selective rematerialization save policies are not supported in this upgrade")
 
 
 def _check_prequantize_policy(
@@ -185,37 +141,34 @@ def _validate_fsdp_prequantize_policy(
     if enable_fsdp_prequantize and not effective_fqns:
         raise ValueError(
             f"enable_fsdp_prequantize=True but recipe {recipe!r} pre-quantizes no "
-            "weight scope; use all_block_fp8, W4A8_MXFP/W8A8_MXFP8 (Qwen3.5 dense weights only), "
-            "or mix (routed experts only), "
+            "weight scope; use all_block_fp8 (or mix, which pre-quantizes routed experts only) "
             "or disable enable_fsdp_prequantize."
         )
     _check_prequantize_policy(built_converters, effective_fqns, strict=strict)
 
 
 def apply_quantization_converter(
-    model_spec: ModelSpec | None,
+    model_config: BaseModel.Config | None,
     quantization_config: QuantizationExtensionConfig,
     *,
     model_compile_enabled: bool,
     override_config=None,
-) -> ModelSpec:
-    """Apply the selected TorchAO-NPU recipe to an existing BF16 model spec."""
+) -> BaseModel.Config:
+    """Apply the selected TorchAO-NPU recipe to an existing BF16 model config."""
 
-    if model_spec is None:
-        raise ValueError("TorchAO-NPU quantization requires model_spec to be configured")
-    if quantization_config.enable_quantized_training or quantization_config.all_to_all_quant_format is not None:
-        quantization_config.validate()
+    if model_config is None:
+        raise ValueError("TorchAO-NPU quantization requires model to be configured")
     # Recipe-independent, so it is installed here rather than in
     # _hif8_param_swap: these are block ops, not quantized ops, and MXFP8 wants
-    # them saved just as much as HiF8 does. Off by default at level 0.
-    # Both DeepEP payload formats use the upstream default dispatch save entry.
+    # them saved just as much as HiF8 does. Off by default -- at level 0
+    # nothing is patched and the partition is the one we ship today.
     _save_block_ops_under_selective_ac(quantization_config.save_block_ops_level)
     if not quantization_config.enable_quantized_training:
         logger.info("enable_quantized_training=False; skipping TorchAO-NPU quantization")
-        return model_spec
+        return model_config
+    quantization_config.validate()
 
-    model_config = model_spec.model
-    model_type = _model_type_for_spec(model_spec)
+    model_type = _model_type_for_config(model_config)
     converter_configs = _recipe_converters(
         quantization_config.recipe,
         model_type=model_type,
@@ -228,15 +181,11 @@ def apply_quantization_converter(
         li_quantization=quantization_config.li_quantization,
         kv_norm_quantization=quantization_config.kv_norm_quantization,
         fsdp_prequantize_fqns=quantization_config.fsdp_prequantize_fqns,
-        enable_save_quant_codes=quantization_config.enable_save_quant_codes,
-        hif8_scale_interval=quantization_config.hif8_scale_interval,
-        hif8_amax_history_len=quantization_config.hif8_amax_history_len,
+        enable_hif8_save_quant_codes=quantization_config.enable_hif8_save_quant_codes,
         model_config=model_config,
         override_config=override_config,
     )
-    if quantization_config.all_to_all_quant_format == "mxfp8":
-        converter_configs.append(NpuAllToAllQuantizeConverter.Config(model_compile_enabled=model_compile_enabled))
-    validate_converter_order(converter_configs)
+    validate_converter_compatibility(list(converter_configs))
 
     built_converters: list[object] = []
     for converter_config in converter_configs:
@@ -258,30 +207,27 @@ def apply_quantization_converter(
         recipe=quantization_config.recipe,
         strict=quantization_config.fsdp_prequantize_fqns is not None,
     )
+
     logger.info(
-        "Applied TorchAO-NPU quantization summary: %s",
-        {
-            "compute_quantization": quantization_config.enable_quantized_training,
-            "recipe": quantization_config.recipe,
-            "sparse_attention_quantization": quantization_config.enable_sparse_attention_quantization,
-            "mxfp4_qat": quantization_config.enable_mxfp4_qat,
-            "li_quantization": quantization_config.li_quantization,
-            "kv_norm_format": quantization_config.kv_norm_quantization.format,
-            "kv_norm_block_size": quantization_config.kv_norm_quantization.block_size,
-            "dst_type_max": quantization_config.dst_type_max,
-            "enable_fsdp_prequantize": quantization_config.enable_fsdp_prequantize,
-            "fsdp_prequantize_dtype": quantization_config.fsdp_prequantize_dtype,
-            "all_to_all_quant_format": quantization_config.all_to_all_quant_format,
-        },
+        "Applied TorchAO-NPU recipe=%s, sparse_attention_quantization=%s, mxfp4_qat=%s, "
+        "li_quantization=%s, kv_norm_quantization=%s, kv_norm_block_size=%s, "
+        "dst_type_max=%s, enable_fsdp_prequantize=%s, fsdp_prequantize_dtype=%s",
+        quantization_config.recipe,
+        quantization_config.enable_sparse_attention_quantization,
+        quantization_config.enable_mxfp4_qat,
+        quantization_config.li_quantization,
+        quantization_config.kv_norm_quantization.format,
+        quantization_config.kv_norm_quantization.block_size,
+        quantization_config.dst_type_max,
+        quantization_config.enable_fsdp_prequantize,
+        quantization_config.fsdp_prequantize_dtype,
     )
-    return replace(model_spec, model=model_config)
+    return model_config
 
 
 __all__ = [
     "ConfigFilterFn",
-    "NpuAllToAllQuantizeConverter",
     "NpuQuantizeConverter",
-    "NpuQuantizedAscGroupedExpertsModule",
     "any_config_filter",
     "apply_quantization_converter",
     "block_fp8_param_swap",

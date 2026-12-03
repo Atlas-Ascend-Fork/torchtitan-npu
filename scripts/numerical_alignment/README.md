@@ -1,7 +1,7 @@
 # 数值一致性检查（精度对比）
 
 本目录提供三类精度对比：局部模块前反向、Transformers 推理基线对齐、两个训练脚本或 Git 版本的训练指标对比。
-整网对比以 DeepSeek-V4（DSV4）为例；**只比较训练 `loss` 和 `grad_norm` 时，直接看「步骤四」即可，无需准备推理权重。**
+整网对比以 DeepSeek-V4（DSV4）为例。步骤四的训练命令生成器仅适用于旧字段 CLI；当前 0.4.0 应分别通过 Python recipe 运行训练，再比较 TensorBoard 完整精度指标。
 
 指标定义与验收要求见[数值对齐开发指南](../../docs/developer_guides/numerical_alignment.md)，完整参数见各入口的 `--help`。
 
@@ -87,8 +87,10 @@ HF 与 DCP 必须来自同一份权重。两种 attention 模式都要求 batch 
 
 ### 步骤四：训练 loss 和 grad_norm 对比
 
+本节 `loss_compare.py` 通过专用训练入口把比较控制项应用到 0.4.0 Python recipe。
+
 [`loss_compare.py`](loss_compare.py) 比较两个训练脚本或两个 Git 版本，从 TensorBoard 事件读取逐 step 的 `loss` 和 `grad_norm`。
-默认比较 100 步、序列长度 4096、训练 seed 42、开启确定性算法，默认入口为 `examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh`。
+默认比较 100 步、序列长度 4096、训练 seed 42、开启确定性算法，默认入口为 `scripts/run_train.sh`；模型和配置由 `MODULE`、`CONFIG` 选择。
 
 省略 Git ref 时直接使用当前工作区（含未提交改动）；指定两个 ref 时，两侧在独立 worktree 中运行，ref 须已存在于本地且改动已提交。
 两个 ref 须同时提供或同时省略，暂不支持单个 ref 与当前未提交改动的比较。
@@ -97,12 +99,35 @@ HF 与 DCP 必须来自同一份权重。两种 attention 模式都要求 batch 
 
 ```bash
 export HF_ASSETS_PATH=/path/to/tokenizer
-export CKPT_SAVE_LOAD_PATH=checkpoint
-export USE_GOLDEN=1
 
 # 比特一致对比：前后两个提交
 python scripts/numerical_alignment/loss_compare.py HEAD~1 HEAD
 ```
+
+#### 历史接口迁移示例（不适用于当前 HEAD）
+
+历史迁移曾比较 `93f956c`（TorchTitan `dc3985ad`，旧 `checkpoint` / `optimizer`）与采用 `ebdfc8c`、仍支持字段 CLI 的中间版本（`checkpointer` / `optim`）。下例需显式指定对应的中间版本提交，不能使用当前 0.4.0 的 `HEAD`。`native` 仅指中间版本的字段命名，不代表支持最终版 ConfigLoader。
+
+准备与两侧提交分别匹配的 TorchTitan 源码目录，使用可兼容的 CANN、PyTorch、torch-npu 与相同输入数据。从仓库根目录执行，先设置实际的中间版本提交：
+
+```bash
+export HF_ASSETS_PATH=/path/to/tokenizer
+export OLD_TORCHTITAN=/path/to/torchtitan-dc3985ad
+export NEW_TORCHTITAN=/path/to/torchtitan-ebdfc8c
+: "${INTERMEDIATE_REF:?Set the intermediate repository commit using ebdfc8c and field CLI}"
+export RUNNER=scripts/run_train.sh
+
+python scripts/numerical_alignment/loss_compare.py 93f956c "$INTERMEDIATE_REF" \
+    --runner "$RUNNER" --steps 100 --seq-len 4096 \
+    --baseline-config-api legacy --test-config-api native \
+    --baseline-upstream "$OLD_TORCHTITAN" --test-upstream "$NEW_TORCHTITAN"
+```
+
+DeepSeek-V4.1 使用 `scripts/run_train.sh`，通过 `MODULE`、`CONFIG` 选择对应 recipe。运行前按实际设备配置 `ASCEND_RT_VISIBLE_DEVICES` 和编译缓存路径。
+
+脚本从旧侧生成一份 FP32、仅模型的 seed DCP，两侧从该文件加载权重，并使用各自的空 checkpoint 输出目录，避免恢复其他训练状态。默认清理 seed DCP 和临时 worktree，保留 `seed.log`、两侧训练日志、TensorBoard 事件及 `comparison.json`。native 侧使用本工具的训练入口设置可选 checkpointer，不能同时指定自定义 `TRAIN_FILE`。
+
+短训练只能验证启动、前反向、更新和比较流程；精度验收仍需完整运行 100 步。指标不一致时返回 `1`，以报告中的逐项结果判定，不把「两侧训练完成」作为精度通过。
 
 #### 数值近似对比
 
@@ -121,8 +146,8 @@ python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
 
 ```bash
 python scripts/numerical_alignment/loss_compare.py \
-    --baseline-runner examples/deepseek_v4/debug/base.sh \
-    --test-runner examples/deepseek_v4/debug/test.sh
+    --baseline-runner scripts/run_train.sh \
+    --test-runner scripts/run_train.sh
 ```
 
 同样可在命令前加上两个 Git ref 来比较历史版本的代码；入口脚本始终从当前工作区读取，无需存在于被测提交中。
@@ -133,11 +158,9 @@ python scripts/numerical_alignment/loss_compare.py \
 
 #### 比较不同训练参数或 runner
 
-```bash
-# 只改 test 的学习率
-python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
-    --mode close --test-options=--optimizer.lr=2e-5
-```
+比较不同学习率时，在两侧 Python recipe 的对应 optimizer Config 中分别设置 `lr`。
+native 入口会将比较脚本生成的输出目录、步数、序列长度、seed 和 TensorBoard 选项应用到
+已加载的 Python recipe；额外的配置 override 使用上游支持的 `--override` 参数。
 
 常用参数：
 
@@ -157,11 +180,12 @@ python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
 默认使用 baseline 入口，以单进程 CPU 初始化完整权重并保存 seed checkpoint，两侧训练加载同一份权重。seed 阶段单独使用 `NGPU=1`，不改变两次训练本身的卡数。跨并行布局加载是否支持取决于模型的 checkpoint 实现；当前不支持恢复完整训练状态的续训比较。
 若两侧无法共用 seed checkpoint，可用 `--no-seed-checkpoint` 改为固定种子初始化。
 
+两侧默认使用 token 预算接口。迁移比较可分别选择序列长度参数：`--baseline-training-api legacy` 使用 `--training.seq-len`，`--test-training-api tokens` 使用 `--training.max-context-length`；长度仍由 `--seq-len` 统一指定。旧侧 local/global batch 与新侧 microbatch/train-step token 预算通过各自 options 显式传入，工具不推断数据并行度或梯度累积。`--baseline-upstream` / `--test-upstream` 可分别指定 TorchTitan 源码目录，并加入对应进程的 `PYTHONPATH`；解释器及依赖仍由各侧环境提供。
+
 #### 输出与清理
 
 默认在 `outputs/compare_results/` 下创建独立结果目录，可用 `--output-dir` 指定空目录或尚不存在的目录。
 控制台实时打印 seed 创建和两次训练日志，结束时打印误差摘要及 `PASS` / `FAIL`，详细结果写入 `comparison.json`。两侧指标须完整覆盖 `1..steps`；通过返回 `0`，否则返回 `1`。
-任一侧的 `loss` 或 `grad_norm` 含 NaN 或 Inf 时，该指标判为 `FAIL`，并在 `failed_metrics` 中记录 `non_finite`，不受容差设置影响。近似比较同时存在超差和非有限值时，`first_mismatch` 优先记录首个非有限值所在的 step。
 
 报告的 `baseline.npu_processes` / `test.npu_processes` 记录启动配置：`override` 为显式卡数覆盖值，`ngpu_env` 为传给 runner 的 `NGPU`（未设置时为 `null`），`source` 为 `override`、`environment` 或 `runner`。runner 可在内部覆盖环境变量，因此这些字段不代表实际运行卡数；`source=runner` 时由脚本自行决定。
 

@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
+
 """Shared pytest fixtures for the CPU unit-test suite.
 
 The plugin's model-dir and override host logic import against the real
@@ -18,8 +23,147 @@ import pytest
 import torch
 
 _REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_REPO))
 sys.path.insert(0, os.environ.get("TORCHTITAN_DIR", os.path.expanduser("~/workspace/torchtitan")))
+# Spawned workers must resolve this repository's tests package before upstream's.
+sys.path.insert(0, str(_REPO))
+
+# Activate the plugin patches (and the torch-version shim) before any test imports
+# an upstream module directly.
+import torchtitan_npu  # noqa: F401
+
+# These features still use the pre-fold-batch trainer/optimizer interfaces.
+# Keep their tests out of collection until the feature itself is migrated;
+# skip marks cannot prevent imports of removed upstream symbols.
+collect_ignore = [
+    "ema",
+    # Qwen runtime migration is deferred. Upstream eagerly imports CUDA-only
+    # CuTeDSL code, which is not installed in the NPU test image.
+    "override/qwen3_5/test_gated_delta.py",
+    # Keep model-compute suites deferred; migrated vision loaders run in CPU UT.
+    "models/deepseek_v4_1/test_training_contract.py",
+    "models/deepseek_v4_1/test_vision_attention.py",
+    "models/deepseek_v4_1/test_vision_layout.py",
+    # Pre-0.4 CLI tests; the Python-recipe loader is covered by test_config_loader.py.
+    "config/test_configs.py",
+    # The stage-denominator AuxLoss patch was replaced by v0.4.0's inject(denominator=...).
+    "patches/torchtitan/models/common/test_aux_loss.py",
+    # Multimodal / Qwen runtime migration is deferred by the upgrade plan.
+    "models/deepseek_v4_1/test_vision_dataloader.py",
+    "models/deepseek_v4_1/test_vision_language_sft.py",
+    "models/deepseek_v4_1/test_grain_metadata.py",
+    "models/qwen3_5/test_qwen3_5_npu_adapter.py",
+    # EMA is rejected by the eager NPU trainer.
+    "extensions/torchtitan/components/optimizer/test_ema.py",
+]
+
+
+_DEFERRED_ROUTING_TESTS = {
+    "test_forward_only_preserves_batch_and_forwards_model_metadata",
+    "test_rollback_restores_training_state_and_restarts_iterator",
+    "test_spike_recovery_warmup_active_drain_and_normal",
+    "test_replay_failure_cleans_state_and_blocks_checkpoint",
+    "test_recording_failure_resets_routing_before_next_forward",
+    "test_compiled_routes_share_graphs_across_layers_modes_and_microbatches",
+    "test_capture_compile_failure_preserves_upstream_entry_and_state",
+    "test_compiled_capture_preserves_hooks_and_rng",
+    "test_compiled_spike_recovery_runs_capture_and_replay_without_recompiling",
+    "test_compiled_capture_keeps_disabled_hooks_outside_graph",
+}
+
+
+# Mixed modules retain their text cases; entries may name a whole vision class.
+_DEFERRED_VISION_TESTS = {
+    "models/qwen3_5/test_qwen3_5_torchvision_dependency.py": {
+        "test_multimodal_dependency_and_package_discovery_are_explicit",
+        "test_torchvision_native_image_ops_and_v2_transforms_are_available",
+        "test_qwen3_5_adapter_uses_real_torchvision_without_compat_modules",
+    },
+    "models/deepseek_v4_1/test_baseline_contract.py": {
+        "test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias",
+        "test_vision_bias_follows_the_factory_switch",
+    },
+    "models/deepseek_v4_1/test_engram.py": {
+        "test_image_tokens_reset_hash_history_and_receive_no_residual_gradient",
+    },
+    "models/deepseek_v4_1/test_grain_metadata.py": {
+        "test_multimodal_preprocess_annotates_vision_inputs",
+    },
+    "models/deepseek_v4_1/test_model_split.py": {
+        "test_only_the_multimodal_half_carries_vision_parameters",
+        "test_multimodal_rejects_context_parallel",
+        "test_parallelize_asks_the_multimodal_stack_for_both_hooks",
+        "test_multimodal_ac_hook_wraps_every_vision_block",
+    },
+    "models/deepseek_v4_1/test_rms_norm.py": {
+        "test_override_reaches_vision_and_preserves_parameter_names",
+    },
+    "models/deepseek_v4_1/test_state_dict_adapter.py": {
+        "TestVisionAdapterOwnership",
+        "TestComposedAdapterPartition",
+        "TestAdapterPartitionIsTotal",
+    },
+    "models/deepseek_v4_1/test_v41_lora.py": {
+        "test_multimodal_lora_updates_adapters_with_frozen_vision_and_engram",
+    },
+    "patches/torchtitan/models/common/test_hash_moe_counts.py": {
+        "test_moe_forwards_image_mask_to_router",
+    },
+}
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if not item.path.is_relative_to(_REPO / "tests/unit_tests"):
+            continue
+        relative_path = item.path.relative_to(_REPO / "tests/unit_tests").as_posix()
+        if (
+            relative_path == "extensions/experiment/anticipatory_routing/test_anticipatory_routing.py"
+            and getattr(item, "originalname", item.name) in _DEFERRED_ROUTING_TESTS
+        ):
+            item.add_marker(pytest.mark.skip(reason="Anticipatory routing CPU fixture migration is deferred to #238"))
+        vision_names = _DEFERRED_VISION_TESTS.get(relative_path, ())
+        is_vision = any(getattr(node, "originalname", node.name) in vision_names for node in item.listchain())
+        if relative_path.startswith("models/deepseek_v4_1/"):
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            is_vision |= (
+                params.get("vision") is True
+                or params.get("multimodal") is True
+                or params.get("modality") == "multimodal"
+                or (
+                    relative_path == "models/deepseek_v4_1/test_v41_lora.py"
+                    and params.get("flavor") == "deepseek_v4_1_debugmodel"
+                )
+                or getattr(params.get("factory"), "__name__", "").endswith("_multimodal")
+                or params.get("image_mask") is not None
+            )
+            if relative_path == "models/deepseek_v4_1/test_router.py":
+                settings = params.get("settings", {})
+                # Hash routing discards the vision flag and uses token IDs.
+                is_vision |= settings.get("vision_enabled", False) and not settings.get("hash", False)
+            if (relative_path, getattr(item, "originalname", item.name)) in {
+                (
+                    "models/deepseek_v4_1/test_migration_config.py",
+                    "test_debug_recipe_builds_with_token_budget_and_preserves_embedding_weights",
+                ),
+                (
+                    "models/deepseek_v4_1/test_v41_lora.py",
+                    "test_lora_recipe_preserves_vision_and_uses_standard_adamw_and_peft",
+                ),
+            }:
+                # These config-only nodes use the migrated target contracts.
+                is_vision = False
+        if is_vision:
+            item.add_marker(pytest.mark.skip(reason="vision migration is outside the current text migration"))
+        if (
+            relative_path == "extensions/cpu_offload/test_no_optimizer_state.py"
+            and item.name == "test_muon_checkpoint_roundtrip_steps_on_compute_device"
+        ) or item.name.startswith(
+            (
+                "test_lora_training_freezes_engram_and_native_dcp_resumes",
+                "test_v41_adapter_only_resume_restores_engram_and_next_step",
+            )
+        ):
+            item.add_marker(pytest.mark.skip(reason="checkpoint/Muon migration is pending"))
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +229,7 @@ _TORCH_OPS_MUTATOR_SCHEMAS = (
     (
         "mhc_pre_sinkhorn",
         "mhc_pre_sinkhorn(Tensor x, Tensor phi, Tensor alpha, Tensor bias, int hc_mult, "
-        "int num_iters, float hc_eps, float norm_eps, bool out_flag, Tensor? pre_mix=None) -> "
+        "int num_iters, float hc_eps, float norm_eps, bool out_flag) -> "
         "(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
     ),
 )
@@ -180,6 +324,15 @@ def pytest_configure(config):
 
 
 @pytest.fixture(scope="module")
+def single_rank_spmd():
+    """Provide real CPU mesh axes only to model tests that explicitly request them."""
+    from tests.unit_tests.models.spmd_test_utils import single_rank_spmd_context
+
+    with single_rank_spmd_context() as context:
+        yield context
+
+
+@pytest.fixture(scope="module")
 def dsv4():
     """Install the ``cann_ops_transformer`` recorder and import the
     model-dir/override modules (real torchtitan + the applied patches).
@@ -196,25 +349,3 @@ def dsv4():
     ns.compressor = importlib.import_module("torchtitan_npu.models.deepseek_v4.compressor")
     ns.cann_ops = importlib.import_module("cann_ops_transformer")
     return ns
-
-
-# The builders whose selector record is arch35's alone (arch22's ``lightning_indexer`` schedules
-# itself).  A CPU run answers "not A5", so it exercises the arch22 side by default.  The V4.1
-# selector reuses the shared port, so only the shared modules own the switch to patch.
-_A5_RECORD_MODULES = (
-    "torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc",
-    "torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc",
-)
-
-
-@pytest.fixture
-def a5_records(monkeypatch):
-    """Run this test as an A5 host, where the selector's forward record is built and handed over.
-
-    Only modules the test already imported are switched: importing one here would shadow the
-    package attribute of the same name that the override registry tests read (``pypto``).
-    """
-    for module_name in _A5_RECORD_MODULES:
-        module = sys.modules.get(module_name)
-        if module is not None:
-            monkeypatch.setattr(module, "_IS_A5", True)

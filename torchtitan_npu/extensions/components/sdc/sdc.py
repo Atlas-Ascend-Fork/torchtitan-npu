@@ -112,14 +112,14 @@ class SDC(Configurable):
 
     @staticmethod
     def _validate_compiled_sdc_config(config: Trainer.Config) -> None:
-        compile_config = config.compile
-        if not (compile_config.enable and "model" in compile_config.components):
+        compile_config = getattr(config, "compile", None)
+        model_compile = getattr(compile_config, "model", None)
+        if model_compile is None:
             raise ValueError(
-                "compiled SDC requires compile.enable=true with 'model' in compile.components; "
-                "use NPU_ASD_CONFIG/NPU_ASD_ENABLE for eager SDC"
+                "compiled SDC requires compile.model to be configured; use NPU_ASD_CONFIG/NPU_ASD_ENABLE for eager SDC"
             )
-        if compile_config.backend != "inductor":
-            raise ValueError(f"compiled SDC requires compile.backend='inductor'; got {compile_config.backend!r}")
+        if model_compile.backend != "inductor":
+            raise ValueError(f"compiled SDC requires compile.backend='inductor'; got {model_compile.backend!r}")
         if int(config.parallelism.pipeline_parallel_degree) > 1:
             raise ValueError("compiled SDC does not support pipeline parallelism")
 
@@ -140,6 +140,11 @@ class SDC(Configurable):
                     f"typed compiled SDC cannot be combined with enabled {name}; "
                     "disable the native switch before importing torch-npu or disable typed SDC"
                 )
+
+    @torch.no_grad()
+    def discard_step(self) -> None:
+        """Discard a partial accumulation window without reading failed gradients."""
+        self._microbatch = 0
 
     @torch.no_grad()
     def finalize_sdc_step(self) -> None:
@@ -174,3 +179,23 @@ class SDC(Configurable):
                     continue
                 canonical = name if len(model_parts) == 1 else f"model_parts.{part_index}.{name}"
                 yield canonical, parameter
+
+
+def validate_sdc_replay_config(sdc_config: SDC.Config) -> None:
+    """Reject detector settings incompatible with SDC replay."""
+
+    if sdc_config.gradient_enabled or sdc_config.hccl_mode != 0:
+        raise ValueError("SDC replay cannot be combined with config.sdc detection")
+
+    # Match torch-npu: default false and the last enable entry wins.
+    native_gradient = "false"
+    for item in os.environ.get("NPU_ASD_CONFIG", "").split(","):
+        pair = item.split(":")
+        if len(pair) == 2 and pair[0] == "enable":
+            native_gradient = pair[1]
+    if native_gradient != "false" or os.environ.get("NPU_ASD_ENABLE", "0") != "0":
+        raise ValueError(
+            "SDC replay requires native SDC disabled: "
+            "NPU_ASD_CONFIG enable:false and NPU_ASD_ENABLE=0; "
+            "set these before importing torch-npu in a fresh worker"
+        )

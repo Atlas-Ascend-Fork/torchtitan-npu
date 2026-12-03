@@ -10,7 +10,7 @@ ST 审查只回答一个问题：现有 `tests/integration_tests` 是否覆盖�
 
 ### 2. 建立现有 integration testcase 清单
 
-读取目标分支的 [`tests/integration_tests/README.md`](../../../../tests/integration_tests/README.md)，再读取同目录的 `run_tests.py`、相关模型 case 定义和 `tests/assets/losses`。最后读取 `.ci/integration_test.sh` 及它 source 的 `.ci/common.sh`，确认 suite 注册、case 选择、NPU 数量和 CI 入口。README 只提供测试意图和矩阵说明，实际覆盖仍以代码和入口为准；README 中没有在代码和入口中落地的描述不能单独作为覆盖证据。
+读取目标分支的 [`tests/integration_tests/README.md`](../../../../tests/integration_tests/README.md)，再读取同目录的 `run_tests.py`、相关模型 case 定义和 `tests/assets/losses`。最后读取 `.ci/integration_test.sh` 及它 source 的 `.ci/setup_torchtitan.sh`，确认 suite 注册、case 选择、NPU 数量和 CI 入口。README 只提供测试意图和矩阵说明，实际覆盖仍以代码和入口为准；README 中没有在代码和入口中落地的描述不能单独作为覆盖证据。
 
 `.ci/integration_test.sh` 是既有 integration 执行入口，`.ci/smoke_test.sh` 只跑 `tests/smoke_tests` 的 smoke 阶段。审查或更新某个 PR 时不得为它们追加一次性模型命令、kernel pytest、selector 或其它默认流程；需要新模型时，应沿用现有 integration runner，把模型 case 接入 `run_tests.py` 的 `build_models_test_list`（并按需登记独立 suite），由 `OverrideDefinitions` 提供模型、配置、override、并行和资产参数。
 

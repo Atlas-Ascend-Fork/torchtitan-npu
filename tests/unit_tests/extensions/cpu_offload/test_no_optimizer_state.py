@@ -13,31 +13,34 @@ device with no per-step round trip.
 import pytest
 import torch
 import torch_npu
+from torchtitan.config.configs import DebugConfig
 
-from torchtitan_npu.config.configs import MuonOptimizerProfile, OptimizerConfig, TrainingConfig
+from torchtitan_npu.config.configs import OptimizerConfig, TrainingConfig
 from torchtitan_npu.extensions.cpu_offload.cpu_offload_adamw import CpuOffloadAdamW
+from torchtitan_npu.extensions.cpu_offload.runtime import GradientClipChannel
 from torchtitan_npu.extensions.cpu_offload.staging import CpuStaging
+from torchtitan_npu.extensions.torchtitan.components.optimizer.muon import DistMuon
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+from torchtitan_npu.override.common.optimizer import _CpuOffloadOptimizerConfig
 
 requires_npu = pytest.mark.skipif(not torch_npu.npu.is_available(), reason="NPU not available")
 
 
-def _muon_factory_kwargs(*, enable_hsdp_replica_dedup: bool) -> dict[str, object]:
-    config = OptimizerConfig(
-        name="Muon",
-        muon_enable_hsdp_replica_dedup=enable_hsdp_replica_dedup,
-        _muon_profile=MuonOptimizerProfile(
-            muon_pattern=r".*",
-            optimizer_factory_kwargs={
-                "DistMuon": {
-                    "compute_sharding_by_fqn": {},
-                    "bucket_configs": (),
-                }
-            },
+def _muon_factory_config(*, staging, enable_hsdp_replica_dedup: bool) -> _CpuOffloadOptimizerConfig:
+    return _CpuOffloadOptimizerConfig(
+        pattern=r".*",
+        optimizer=DistMuon.Config(
+            pattern=r".*",
+            compute_sharding_by_fqn={},
+            bucket_configs=(),
+            enable_hsdp_replica_dedup=enable_hsdp_replica_dedup,
+            lr=3e-3,
+            ns_steps=3,
         ),
+        staging=staging,
+        clip_channel=GradientClipChannel(),
+        offload_states=False,
     )
-    config.materialize()
-    return config.optimizer_factory_kwargs_by_name["DistMuon"]
 
 
 def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -> None:
@@ -65,40 +68,23 @@ def test_cpu_offload_muon_factory_consumes_disabled_replica_dedup(monkeypatch) -
     monkeypatch.setattr(cpu_offload_muon, "CpuOffloadDistributedMuon", FakeMuon)
     monkeypatch.setattr(cpu_offload_muon, "LocalPrefetchRuntime", FakeLocalPrefetchRuntime)
 
-    local_stream = object()
-
-    def create_stream(*, device):
-        captured["stream_device"] = device
-        return local_stream
-
-    monkeypatch.setattr(cpu_offload_muon.torch_npu.npu, "Stream", create_stream)
-    staging = type("FakeStaging", (), {"stream": object(), "device": torch.device("npu:2")})()
-    optimizer = cpu_offload_muon.build_cpu_offload_distributed_muon(
-        [],
-        staging=staging,
-        offload_states=False,
-        **_muon_factory_kwargs(enable_hsdp_replica_dedup=False),
-    )
+    staging = type("FakeStaging", (), {"stream": object()})()
+    config = _muon_factory_config(staging=staging, enable_hsdp_replica_dedup=False)
+    optimizer = config.build(params=[])
 
     assert isinstance(optimizer, FakeMuon)
     assert "enable_hsdp_replica_dedup" not in captured
-    assert captured["stream_device"] == torch.device("npu:2")
-    assert captured["local_stream"] is local_stream
-    assert captured["local_stream"] is not staging.stream
+    assert captured["lr"] == 3e-3
+    assert captured["ns_steps"] == 3
+    assert captured["compute_sharding_by_fqn"] == {}
+    assert captured["bucket_configs"] == ()
 
 
 def test_cpu_offload_muon_factory_rejects_enabled_replica_dedup() -> None:
-    from torchtitan_npu.extensions.cpu_offload.cpu_offload_muon import (
-        build_cpu_offload_distributed_muon,
-    )
+    config = _muon_factory_config(staging=None, enable_hsdp_replica_dedup=True)
 
     with pytest.raises(ValueError, match="not supported with CPU-offload Muon"):
-        build_cpu_offload_distributed_muon(
-            [],
-            staging=None,  # type: ignore[arg-type]
-            offload_states=False,
-            **_muon_factory_kwargs(enable_hsdp_replica_dedup=True),
-        )
+        config.build(params=[])
 
 
 def _step_sequence(offload_states: bool, grads: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, set[int], str]:
@@ -163,6 +149,7 @@ def test_enable_cpu_offload_defaults_to_npu_resident_state(monkeypatch) -> None:
         swap_optimizer,
     )
     from torchtitan_npu.patches.torch_npu import cpu_dtensor_init
+    from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
     class ReachedUpstreamError(Exception):
         pass
@@ -170,20 +157,23 @@ def test_enable_cpu_offload_defaults_to_npu_resident_state(monkeypatch) -> None:
     captured: dict[str, object] = {}
 
     def capture_runtime(self, runtime) -> None:
-        captured["optimizer"] = runtime.optimizer
+        captured["optimizer"] = runtime.optim.optimizer
         raise ReachedUpstreamError
 
     monkeypatch.setattr(trainer_module, "set_allow_hf32", lambda _: None)
     monkeypatch.setattr(cpu_dtensor_init, "install", lambda: None)
     monkeypatch.setattr(trainer_module.Trainer, "__init__", capture_runtime)
 
-    config = TrainerEx.Config(training=TrainingConfig(enable_cpu_offload=True))
+    config = TrainerEx.Config(
+        model=deepseek_v4_debugmodel().model,
+        training=TrainingConfig(enable_cpu_offload=True),
+        debug=DebugConfig(distinct_seed_mesh_axes=["dp_shard"]),
+    )
     # Config rebuilds keep the plain schema: the derive happens exactly once,
     # at trainer construction (regression: config.build() does replace(self),
     # which re-runs __post_init__ on the already-derived node).
     for cfg in (config, replace(config)):
-        assert type(cfg.optimizer) is OptimizerConfig
-        assert isinstance(cfg.optimizer.materialize(), type(None))
+        assert type(cfg.optim.optimizer) is OptimizerConfig
 
     with pytest.raises(ReachedUpstreamError):
         TrainerEx(config)
@@ -197,8 +187,8 @@ def test_enable_cpu_offload_defaults_to_npu_resident_state(monkeypatch) -> None:
     assert not isinstance(derived, CpuOffloadNpuStateOptimizersContainer.Config)
 
     # Without the offload switch the optimizer schema stays untouched.
-    plain = TrainerEx.Config()
-    assert type(plain.optimizer) is OptimizerConfig
+    plain = TrainerEx.Config(model=config.model)
+    assert type(plain.optim.optimizer) is OptimizerConfig
 
 
 @requires_npu
@@ -255,23 +245,8 @@ def test_adamw_restore_continues_on_compute_device() -> None:
     assert state["exp_avg_sq"].device.type == "npu"
 
 
-@pytest.fixture
-def _muon_cpu_mesh(tmp_path):
-    import torch.distributed as dist
-    from torch.distributed.device_mesh import init_device_mesh
-
-    owns_process_group = not dist.is_initialized()
-    if owns_process_group:
-        dist.init_process_group("gloo", init_method=(tmp_path / "muon-store").as_uri(), rank=0, world_size=1)
-    try:
-        yield init_device_mesh("cpu", (1,), mesh_dim_names=("dp_shard",))
-    finally:
-        if owns_process_group:
-            dist.destroy_process_group()
-
-
 @requires_npu
-def test_muon_checkpoint_roundtrip_steps_on_compute_device(_muon_cpu_mesh) -> None:
+def test_muon_checkpoint_roundtrip_steps_on_compute_device() -> None:
     """Save -> fresh optimizer -> real load_state_dict -> step again.
 
     Exercises the production restore chain: PyTorch's load cast sends the
@@ -280,12 +255,24 @@ def test_muon_checkpoint_roundtrip_steps_on_compute_device(_muon_cpu_mesh) -> No
     ``step()`` re-validates the momentum storage layout before the bucket
     pipeline runs.
     """
+    import os
+    import socket
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.tensor import Replicate, distribute_tensor
     from torchtitan.distributed.flex_shard.optimizer_reshard import BucketConfig, ComputeLayout, Owned
 
     from torchtitan_npu.extensions.cpu_offload.cpu_offload_muon import build_cpu_offload_distributed_muon
 
-    mesh = _muon_cpu_mesh
+    if not dist.is_initialized():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+        os.environ.setdefault("MASTER_PORT", str(port))
+        dist.init_process_group(backend="gloo", rank=0, world_size=1)
+    mesh = init_device_mesh("cpu", mesh_shape=(1,), mesh_dim_names=("dp_shard",))
     device = torch.device("npu", torch_npu.npu.current_device())
 
     def make_parameter():

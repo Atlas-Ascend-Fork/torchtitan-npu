@@ -6,41 +6,75 @@
 # ``CheckpointManager`` installs its upstream replacement at import time; keep
 # this import before the remaining extension dependencies.
 # ruff: noqa: I001
-from collections.abc import Callable, Iterator
+import logging
+from contextlib import nullcontext
 from copy import copy
-from dataclasses import dataclass, field, replace
-from functools import partial
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
 
-import torch
+from typing import TYPE_CHECKING, Annotated, ClassVar, cast
+
+import tyro
+from torchtitan.components.optim import DistMuon
+from torchtitan.components.checkpointer.base import BaseCheckpointManager
 from torchtitan.config import derive
-from torchtitan.distributed.activation_checkpoint import FullAC
-from torchtitan.tools.logging import logger
+from torchtitan.config.parallelism import ParallelismConfig as _BaseParallelismConfig
 from torchtitan.trainer import Trainer
+from torchtitan.training_engine import TrainingEngine
 
 from torchtitan_npu.config import manager as config_manager
 from torchtitan_npu.config.configs import (
+    CompileConfig,
     ExtensionConfig,
+    OptimConfig,
     OptimizerConfig,
     ParallelismConfig,
     TrainingConfig,
 )
 from torchtitan_npu.config.converters import TrainerConfigConverter
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
-from torchtitan_npu.extensions.components.sdc import SDC
+from torchtitan_npu.extensions.components.gradient_clipping import GradientClippingOptim  # noqa: F401
+from torchtitan_npu.extensions.components.sdc import SDC, validate_sdc_replay_config
 from torchtitan_npu.extensions.experiment.anticipatory_routing.config import (
     AnticipatoryRoutingConfig,
     validate_anticipatory_config,
 )
-from torchtitan_npu.extensions.experiment.anticipatory_routing.router import configure_router_override
 from torchtitan_npu.extensions.experiment.anticipatory_routing.schedule import AnticipatorySchedule
 
 from .tools.profiler import CANNProfiler
-from .distributed.cp_exchange import install as install_cp_exchange
-from .distributed.expert_replication import shard_experts_across_replicas
+
 
 if TYPE_CHECKING:
     from torchtitan_npu.extensions.cpu_offload.activation_offload import ActivationBoundaryOffload
+
+
+logger = logging.getLogger(__name__)
+
+
+def _validate_expert_replication(config: object) -> None:
+    """Validate routed-expert replica sharding across construction and recipe mutations."""
+    parallelism = getattr(config, "parallelism", None)
+    if parallelism is None or not getattr(parallelism, "disable_expert_replication", False):
+        return
+    if parallelism.data_parallel_replicate_degree <= 1:
+        raise ValueError("disable_expert_replication requires data_parallel_replicate_degree > 1")
+    if parallelism.expert_parallel_degree <= 1:
+        raise ValueError("disable_expert_replication requires expert_parallel_degree > 1")
+    if (
+        parallelism.tensor_parallel_degree != 1
+        or parallelism.context_parallel_degree != 1
+        or parallelism.pipeline_parallel_degree != 1
+    ):
+        raise ValueError("disable_expert_replication currently requires TP=CP=PP=1")
+    if getattr(config, "_supports_graph_compile", False):
+        raise ValueError("disable_expert_replication is not supported by GraphTrainer")
+    if not getattr(getattr(config, "model", None), "_supports_disable_expert_replication", False):
+        raise ValueError("disable_expert_replication currently requires DeepSeek-V4 or DeepSeek-V4.1")
+    optim = getattr(config, "optim", None)
+    optimizer_cfg = getattr(optim, "optimizer", None)
+    if any(
+        getattr(optimizer, "enable_hsdp_replica_dedup", False) for optimizer in getattr(optimizer_cfg, "optimizers", ())
+    ):
+        raise ValueError("disable_expert_replication is incompatible with enable_hsdp_replica_dedup")
 
 
 def set_allow_hf32(allow: bool) -> None:
@@ -53,61 +87,90 @@ def set_allow_hf32(allow: bool) -> None:
     torch_npu.npu.aclnn.allow_hf32 = allow
 
 
+class TrainingEngineEx(TrainingEngine):
+    """Upstream ``TrainingEngine`` with NPU microbatch hooks."""
+
+    anticipatory_schedule: AnticipatorySchedule | None = None
+    _sdc: SDC | None = None
+    activation_offload: "ActivationBoundaryOffload | None" = None
+
+    def _non_pp_forward_backward_microbatch(self, **kwargs):
+        if self.anticipatory_schedule is not None:
+            self.anticipatory_schedule.prepare_microbatch()
+        with self.activation_offload.microbatch() if self.activation_offload is not None else nullcontext():
+            result = super()._non_pp_forward_backward_microbatch(**kwargs)
+        if self.anticipatory_schedule is not None:
+            self.anticipatory_schedule.accumulate_microbatch_loss(result)
+        if self._sdc is not None:
+            self._sdc.finalize_sdc_step()
+        return result
+
+
 class TrainerEx(Trainer):
     """Base trainer for NPU-specific training features."""
 
+    engine_cls = TrainingEngineEx
+
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
+        _supports_graph_compile: ClassVar[bool] = False
         extension: ExtensionConfig = field(default_factory=ExtensionConfig)
-        optimizer: OptimizerConfig = field(  # pyrefly: ignore [bad-override]
-            default_factory=OptimizerConfig,
-        )
-        checkpoint: CheckpointManager.Config = field(  # pyrefly: ignore [bad-override]
-            default_factory=CheckpointManager.Config,
-        )
+        # These mutable schemas intentionally specialize upstream fields. The
+        # registered converter preserves concrete recipe owners, while defaults
+        # expose NPU fields to Tyro; recipes explicitly instantiate optional components.
+        optim: OptimConfig = field(default_factory=OptimConfig)  # pyrefly: ignore [bad-override]
+        checkpointer: Annotated[  # pyrefly: ignore [bad-override]
+            BaseCheckpointManager.Config | None, tyro.conf.AvoidSubcommands
+        ] = None
+        compile: Annotated[CompileConfig | None, tyro.conf.AvoidSubcommands] = None  # pyrefly: ignore [bad-override]
         profiler: CANNProfiler.Config = field(  # pyrefly: ignore [bad-override]
             default_factory=CANNProfiler.Config,
         )
         training: TrainingConfig = field(  # pyrefly: ignore [bad-override]
             default_factory=TrainingConfig,
         )
-        parallelism: ParallelismConfig = field(  # pyrefly: ignore [bad-override]
+        parallelism: _BaseParallelismConfig = field(
             default_factory=ParallelismConfig,
         )
         sdc: SDC.Config = field(default_factory=SDC.Config)
         anticipatory: AnticipatoryRoutingConfig = field(default_factory=AnticipatoryRoutingConfig)
 
-        def __post_init__(self) -> None:
+        def _validate_upstream_config(self) -> None:
             # ``slots=True`` dataclasses are recreated by the decorator, so a
             # zero-argument ``super()`` can retain the pre-decoration class cell.
             Trainer.Config.__post_init__(self)
+
+        def __post_init__(self) -> None:
+            self._validate_upstream_config()
+            if type(self.checkpointer).__module__ == "torchtitan.components.checkpointer.torch_checkpointing":
+                from torchtitan.components.checkpointer import torch_checkpointing as native
+
+                from torchtitan_npu.extensions.torchtitan.components import torch_checkpointing as npu_native
+
+                if type(self.checkpointer) is native.TorchCheckpointingManager.Config:
+                    self.checkpointer = derive(self.checkpointer, npu_native.TorchCheckpointingManager.Config)
+            if self.compile is not None and not self._supports_graph_compile:
+                raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
             # Single switch: ``--training.enable-cpu-offload`` drives both the
             # FSDP offload policy (read by parallelize) and, through this
             # carrier field, the optimizer-container selection in the
             # swap_optimizer override branch (applied inside Trainer.__init__).
-            # Only our OptimizerConfig carries the _cpu_offload carrier
-            # field; upstream containers (e.g. TorchFT) do not.
-            if hasattr(self.optimizer, "_cpu_offload"):
-                self.optimizer._cpu_offload = self.training.enable_cpu_offload
+            # NPU optimizer schemas carry this field, including configs already
+            # derived to an offload owner; upstream TorchFT containers do not.
+            if hasattr(self.optim.optimizer, "_cpu_offload"):
+                setattr(  # noqa: B010 - recipe-selected subtypes own the carrier
+                    self.optim.optimizer, "_cpu_offload", self.training.enable_cpu_offload
+                )
             self._post_init_optimizer()
+            _validate_expert_replication(self)
             validate_anticipatory_config(self)
-            if self.parallelism.extensions.disable_expert_replication:
-                from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
-
-                if self.model_spec is None or self.model_spec.name not in ("deepseek_v4", "deepseek_v4_1"):
-                    raise ValueError("disable_expert_replication currently requires DeepSeek-V4 or DeepSeek-V4.1")
-                if (
-                    isinstance(self.optimizer, OptimizerConfig)
-                    and self.optimizer.name == "Muon"
-                    and self.optimizer.muon_enable_hsdp_replica_dedup
-                ):
-                    raise ValueError("disable_expert_replication is incompatible with muon_enable_hsdp_replica_dedup")
-                if isinstance(self.compile, GraphTrainerCompileConfig):
-                    raise ValueError("disable_expert_replication is not supported by GraphTrainer")
+            if self.sdc_replayer is not None:
+                validate_sdc_replay_config(self.sdc)
 
         def _post_init_optimizer(self) -> None:
-            self.optimizer.materialize()
-            if self.optimizer.name == "Muon" and (
+            if not isinstance(self.optim.optimizer, OptimizerConfig):
+                return
+            if any(isinstance(optimizer, DistMuon.Config) for optimizer in self.optim.optimizer.optimizers) and (
                 self.parallelism.tensor_parallel_degree > 1 or self.parallelism.pipeline_parallel_degree > 1
             ):
                 raise ValueError(
@@ -134,7 +197,7 @@ class TrainerEx(Trainer):
         )
 
         seen: set[int] = set()
-        for model in self.model_parts:
+        for model in self.engine.model_parts:
             for module in model.modules():
                 state = _get_module_fsdp_state(module)
                 if state is None or id(state) in seen:
@@ -155,32 +218,20 @@ class TrainerEx(Trainer):
                         )
 
     def __init__(self, config: Config):
-        # CPU affinity early phase: bind main and every existing thread to
-        # this rank's device domain BEFORE the quantization converter, the
-        # pinned pools, and upstream Trainer.__init__ (model, DeepEP-dedicated
-        # HCCL group) allocate memory — first-touch locality, and native
-        # binding stays off so born threads inherit the domain.
-        from torchtitan_npu.extensions.affinity import AffinityExtension
+        if config.compile is not None and not config._supports_graph_compile:
+            raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
+        if getattr(getattr(config, "optim", None), "ema", None) is not None:
+            raise NotImplementedError("NPU EMA is not supported in the eager upgrade")
+        _validate_expert_replication(config)
+        self.activation_offload: ActivationBoundaryOffload | None = None
+        if getattr(config.training, "enable_activation_offload", False):
+            from torchtitan_npu.extensions.cpu_offload.activation_offload import configure_offload
 
-        self.affinity: AffinityExtension | None = AffinityExtension.early_start()
-
-        # Boundary for run-wide switches: a constructed-but-never-built config must not patch
-        # anything, and a later run in this process must not inherit this one's bound -- at the
-        # default degree `install` revokes it and the exchange falls back to the flat collective.
-        install_cp_exchange(config.parallelism.extensions.context_parallel_intra_degree)
-        if config.parallelism.extensions.disable_expert_replication:
+            policy = configure_offload(config)
             config = copy(config)
-            assert config.model_spec is not None
-            config.model_spec = replace(
-                config.model_spec,
-                parallelize_fn=partial(config.model_spec.parallelize_fn, decoder_fsdp=shard_experts_across_replicas),
-            )
+            config.activation_remat = policy
+            self.activation_offload = policy.manager
         quantization_config = config.extension.quantization
-        if (
-            quantization_config.all_to_all_quant_format is not None
-            and not quantization_config.enable_quantized_training
-        ):
-            quantization_config.validate()
         if quantization_config.enable_quantized_training:
             from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter
 
@@ -188,17 +239,16 @@ class TrainerEx(Trainer):
                 "Applying TorchAO-NPU quantization recipe=%s before Trainer initialization",
                 quantization_config.recipe,
             )
-            model_compile_enabled = config.compile.enable and "model" in config.compile.components
-            config.model_spec = apply_quantization_converter(
-                config.model_spec,
+            # GraphTrainer's pass pipeline compiles the training step, not individual model regions.
+            model_compile_enabled = getattr(config.compile, "model", None) is not None
+            config.model = apply_quantization_converter(
+                config.model,
                 quantization_config,
                 model_compile_enabled=model_compile_enabled,
                 override_config=config.override,
             )
 
         set_allow_hf32(config.training.extension.allow_hf32)
-        # Both parent initialization paths apply overrides before building the model.
-        configure_router_override(config)
         if getattr(config.training, "enable_cpu_offload", False):
             # CPU DTensor parameters need NPU-side initialization during
             # model materialization: Module._init_param fires inside
@@ -208,7 +258,7 @@ class TrainerEx(Trainer):
             from torchtitan_npu.patches.torch_npu import cpu_dtensor_init
 
             cpu_dtensor_init.install()
-            if hasattr(config.optimizer, "_cpu_offload"):
+            if hasattr(config.optim.optimizer, "_cpu_offload"):
                 # Default the optimizer container to NPU-resident state so
                 # ``--training.enable-cpu-offload`` works without listing an
                 # optimizer override; a listed ``swap_optimizer`` (applied
@@ -216,8 +266,8 @@ class TrainerEx(Trainer):
                 # state container, keeping optimizer-state offload opt-in.
                 # Deriving here rather than in Config.__post_init__ keeps
                 # config rebuilds (dataclasses.replace) on the plain schema,
-                # and materialize() has already baked the Muon profile into
-                # upstream param-group fields; the carrier-field guard keeps
+                # and recipes already provide the final optimizer groups;
+                # the carrier-field guard keeps
                 # foreign schemas (e.g. TorchFT) on their own containers.
                 from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
                     HostSparseOptimizersContainer,
@@ -228,14 +278,15 @@ class TrainerEx(Trainer):
                 )
 
                 target = CpuOffloadNpuStateOptimizersContainer.Config
-                if isinstance(config.optimizer, HostSparseOptimizersContainer.Config):
+                if isinstance(config.optim.optimizer, HostSparseOptimizersContainer.Config):
                     # HostSparse schemas carry the carrier through
                     # OptimizerConfig; deriving them to the plain container
                     # would silently drop the sparse-table lifecycle.
                     target = CpuOffloadHostSparseNpuStateOptimizersContainer.Config
                 config = copy(config)
+                config.optim = copy(config.optim)
                 # pyrefly: ignore [bad-argument-type, bad-assignment]
-                config.optimizer = derive(config.optimizer, target)
+                config.optim.optimizer = derive(config.optim.optimizer, target)
 
             # Carve the per-parameter pins (to_empty()'s _apply ->
             # reset_sharded_param pins the offloaded shards there, before
@@ -251,23 +302,21 @@ class TrainerEx(Trainer):
 
             pool = PinnedFlatPool("fsdp-offload")
             with pool.pinned_pin_window():
-                super().__init__(config)
+                self._initialize_trainer(config)
             self._carve_grad_slots(pool)
         else:
-            super().__init__(config)
-        self._window_attention_flops = 0
-        self._window_flops_tokens = 0
-        self._flops_window_started_at: float | None = None
-        self._parameter_flops_per_token: int | None = None
-        self._sdc = config.sdc.build(
+            self._initialize_trainer(config)
+        engine = cast("TrainingEngineEx", self.engine)
+        engine.activation_offload = self.activation_offload
+        engine._sdc = config.sdc.build(
             trainer_config=config,
-            model_parts=self.model_parts,
+            model_parts=self.engine.model_parts,
             gradient_accumulation_steps=self.gradient_accumulation_steps,
         )
         if getattr(config.training, "enable_cpu_offload", False):
             from torchtitan_npu.override.common.optimizer import CpuOffloadOptimizersContainer
 
-            if not isinstance(self.optimizers, CpuOffloadOptimizersContainer):
+            if not isinstance(self.engine.optim.optimizers, CpuOffloadOptimizersContainer):
                 raise ValueError(
                     "--training.enable-cpu-offload requires a CPU-offload optimizer "
                     "container, and this optimizer schema does not carry the NPU "
@@ -275,177 +324,50 @@ class TrainerEx(Trainer):
                     "derived for it automatically"
                 )
 
+        if digest := getattr(config.training, "replica_placement_digest", ""):
+            from torchtitan_npu.extensions.experiment.moe_offload.replica_routing import verify_replica_placement
+
+            mesh = engine.parallelism_context.get_optional_mesh("ep")
+            if mesh is None:
+                raise ValueError("A3 replicas require an expert-parallel mesh")
+            verify_replica_placement(digest, mesh.get_group(), engine.device)
+
         self.anticipatory_schedule = AnticipatorySchedule(self) if config.anticipatory.enable else None
+        engine.anticipatory_schedule = self.anticipatory_schedule
 
-        self.activation_offload: ActivationBoundaryOffload | None = None
-        if getattr(config.training, "enable_activation_offload", False):
-            from torchtitan_npu.extensions.cpu_offload import activation_offload
+    def _initialize_trainer(self, config: Config) -> None:
+        """Build the trainer while allowing experiments to own data partitioning."""
+        super().__init__(config)
 
-            if not isinstance(config.activation_checkpoint, FullAC.Config):
-                raise ValueError("--training.enable-activation-offload requires eager FullAC activation checkpointing")
-            if config.parallelism.pipeline_parallel_degree > 1:
-                raise ValueError("--training.enable-activation-offload does not support pipeline parallelism")
-            if config.compile.enable:
-                raise ValueError("--training.enable-activation-offload requires eager execution")
-            self.activation_offload = activation_offload.ActivationBoundaryOffload(
-                min_tensor_bytes=config.training.activation_offload_min_bytes,
-            )
-            self.activation_offload.install(self.model_parts)
-
-        # CPU affinity final phase: every runtime thread it manages (acl /
-        # release / watchdog / CANN internals) is born by now, so binding
-        # here cannot propagate a narrow mask to threads that do not exist
-        # yet. Later arrivals are healed by the daemon. When the early phase
-        # ran, this rebinds precisely on top of the domain-wide first-touch
-        # bind; mode 1 keeps the early bind as its final state.
-        if self.affinity is None:
-            from torchtitan_npu.extensions.affinity import AffinityExtension
-
-            self.affinity = AffinityExtension.start()
-        else:
-            self.affinity = self.affinity.finalize()
-
-    def forward_backward_step(self, *args: Any, **kwargs: Any) -> Any:
-        if self.anticipatory_schedule is not None:
-            self.anticipatory_schedule.prepare_microbatch()
-        activation_offload = getattr(self, "activation_offload", None)
-        if activation_offload is None:
-            result = super().forward_backward_step(*args, **kwargs)
-        else:
-            with activation_offload.microbatch():
-                result = super().forward_backward_step(*args, **kwargs)
-        if self.anticipatory_schedule is not None:
-            self.anticipatory_schedule.accumulate_microbatch_loss(result)
-        # Advancing SDC state after a failed or partial step would corrupt its
-        # accumulation window, so post-processing is intentionally success-only.
-        self._sdc.finalize_sdc_step()
-        return result
-
-    def _run_upstream_train_step(self, data_iterator):
+    def train_step(self, data_iterator):
         if self.anticipatory_schedule is not None:
             with self.anticipatory_schedule.training_step_context(data_iterator) as batches:
                 return super().train_step(self.step_batches(batches))
         return super().train_step(self.step_batches(data_iterator))
 
-    def train_step(self, data_iterator):
-        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
-        if estimate_attention is None:
-            return self._run_upstream_train_step(data_iterator)
-
-        window_started_at = self._flops_window_started_at
-        attention_flops = self._window_attention_flops
-        flops_tokens = self._window_flops_tokens
-        flops_per_token = self.metrics_processor.num_flops_per_token
-        try:
-            return self._run_upstream_train_step(data_iterator)
-        except Exception:
-            self._flops_window_started_at = window_started_at
-            self._window_attention_flops = attention_flops
-            self._window_flops_tokens = flops_tokens
-            self.metrics_processor.num_flops_per_token = flops_per_token
-            raise
-
     def step_batches(self, batches):
         """Adapt this step's batches after any anticipatory scheduling."""
-        estimate_attention = getattr(getattr(self, "model_config", None), "attention_flops_for_documents", None)
-        if estimate_attention is None:
-            return batches
-        return self._count_document_flops(batches, estimate_attention)
+        return batches
 
-    # Temporary adapter for https://github.com/pytorch/torchtitan/pull/6325
-    # and https://github.com/pytorch/torchtitan/pull/6372 on TorchTitan 0.3.
-    # Remove with the DeepSeek-V4 estimator once upstream batch FLOPs are available.
-    def _count_document_flops(
-        self,
-        batches: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]],
-        estimate_attention: Callable[[list[int]], int],
-    ) -> Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]:
-        # Validation also starts a new throughput window between training logs.
-        if self._flops_window_started_at != self.metrics_processor.time_last_log:
-            self._window_attention_flops = self._window_flops_tokens = 0
-            self._flops_window_started_at = self.metrics_processor.time_last_log
-        num_batches = self.gradient_accumulation_steps * self.num_pipeline_parallel_microbatches
-        should_log = self.metrics_processor.should_log(self.step)
-        for batch_index, (inputs, labels) in enumerate(batches, start=1):
-            self._window_attention_flops += self._batch_attention_flops(inputs, labels, estimate_attention)
-            self._window_flops_tokens += labels.numel()
-            if should_log and batch_index == num_batches:
-                self.metrics_processor.num_flops_per_token = self._document_flops_per_token(
-                    self._window_attention_flops, self._window_flops_tokens, estimate_attention
-                )
-                self._window_attention_flops = 0
-                self._window_flops_tokens = 0
-            yield inputs, labels
-
-    @staticmethod
-    def _batch_attention_flops(
-        inputs: dict[str, torch.Tensor],
-        labels: torch.Tensor,
-        estimate_attention: Callable[[list[int]], int],
-    ) -> int:
-        from itertools import pairwise
-
-        positions = inputs.get("positions")
-        row_length = labels.size(-1)
-        if positions is None:
-            document_lengths = [row_length] * (labels.numel() // row_length)
-        else:
-            starts = positions.reshape(-1, row_length) == 0
-            starts[:, 0] = True
-            offsets = starts.flatten().nonzero().flatten().tolist()
-            offsets.append(labels.numel())
-            document_lengths = [end - start for start, end in pairwise(offsets)]
-
-        # The pinned data pipeline carries aligned positions, without a padding mask.
-        return estimate_attention(document_lengths)
-
-    def _document_flops_per_token(
-        self,
-        attention_flops: int,
-        tokens: int,
-        estimate_attention: Callable[[list[int]], int],
-        *,
-        extra_pg: torch.distributed.ProcessGroup | None = None,
-    ) -> int:
-        if self._parameter_flops_per_token is None:
-            seq_len = self.config.training.seq_len
-            static_attention = estimate_attention([seq_len]) // seq_len
-            self._parameter_flops_per_token = self.metrics_processor.num_flops_per_token - static_attention
-
-        if self.parallel_dims.dp_enabled or extra_pg is not None:
-            from torchtitan.distributed.utils import dist_sum_tensor
-
-            # Raw batches are replicated across CP, TP and PP. Sum only over DP
-            # and, for TorchFT, across the active replicas.
-            batch_mesh = self.parallel_dims.get_mesh("batch") if self.parallel_dims.dp_enabled else None
-            flops_per_mflop = 1_000_000
-            totals = torch.tensor([attention_flops // flops_per_mflop, tokens], dtype=torch.int64, device=self.device)
-            attention_mflops, tokens = dist_sum_tensor(totals, batch_mesh, extra_pg).tolist()
-            attention_flops = attention_mflops * flops_per_mflop
-
-        return self._parameter_flops_per_token + attention_flops // tokens
-
-    def batch_generator(self, data_iterable):
+    def microbatch_generator(self, data_iterable):
         if self.anticipatory_schedule is not None:
             if data_iterable is not self.dataloader:
                 raise ValueError("Anticipatory mode requires the trainer's own resumable dataloader")
             return self.anticipatory_schedule.data
-        return super().batch_generator(data_iterable)
+        return super().microbatch_generator(data_iterable)
 
     def close(self) -> None:
-        activation_offload = getattr(self, "activation_offload", None)
-        if activation_offload is not None:
-            activation_offload.close()
-        super().close()
-        affinity = getattr(self, "affinity", None)
-        if affinity is not None:
-            affinity.stop()
-        # ``train.py`` calls ``trainer.close()`` on both the normal and the
-        # exception path; give optimizer containers (e.g. the CPU-offload
-        # runtime owner) a chance to release their resources there.
-        optimizers = getattr(self, "optimizers", None)
-        if optimizers is not None and hasattr(optimizers, "close"):
-            optimizers.close()
+        offload = getattr(self, "activation_offload", None)
+        optimizers = getattr(getattr(getattr(self, "engine", None), "optim", None), "optimizers", None)
+        first_error: Exception | None = None
+        for close in (getattr(offload, "close", None), super().close, getattr(optimizers, "close", None)):
+            if close is not None:
+                try:
+                    close()
+                except Exception as exc:
+                    first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
 
 
 config_manager.register_config_converter(
@@ -453,11 +375,11 @@ config_manager.register_config_converter(
     TrainerConfigConverter(
         target_type=TrainerEx.Config,
         component_types={
-            "optimizer": OptimizerConfig,
-            "checkpoint": CheckpointManager.Config,
+            "optim": OptimConfig,
+            "optim.optimizer": OptimizerConfig,
+            "checkpointer": CheckpointManager.Config,
             "profiler": CANNProfiler.Config,
             "training": TrainingConfig,
-            "parallelism": ParallelismConfig,
         },
     ),
 )

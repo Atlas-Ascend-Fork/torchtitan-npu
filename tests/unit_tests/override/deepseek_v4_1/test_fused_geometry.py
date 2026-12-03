@@ -23,9 +23,9 @@ from dataclasses import fields
 
 import pytest
 
-from torchtitan_npu.models.deepseek_v4_1 import config_registry
+from torchtitan_npu_recipes.tests.models import deepseek_v4_1 as config_registry
 from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
-from torchtitan_npu.override.deepseek_v4.asc_metadata import AicpuGeometry
+from torchtitan_npu.override.deepseek_v4_1.metadata import AicpuGeometry
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn import asc
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc import AscV41SparseAttention
 
@@ -73,16 +73,17 @@ def _model_numbers(config) -> tuple[int, ...]:
             layer.attention.indexer.num_index_heads,
             layer.attention.indexer.index_head_dim,
         )
-        for layer in config.model_spec.model.layers
+        for layer in config.model.layers
     }
     assert len(numbers) == 1, f"the stack mixes geometries, which one port config cannot describe: {numbers}"
     return numbers.pop()
 
 
 def _registered(name: str):
-    """A published config, or a skip where this environment cannot build its vision tower."""
+    """A published flavor's trainer config, or a skip where this environment cannot build it."""
     try:
-        return getattr(config_registry, name)()
+        factory = getattr(config_registry, name, None)
+        return factory() if factory is not None else config_registry._make_trainer_config(name)
     except RuntimeError as error:  # pragma: no cover - the vision tower needs torchvision
         if "torchvision" in str(error):
             pytest.skip("this environment cannot build the vision tower (torchvision mismatch)")
@@ -187,7 +188,7 @@ def test_a_flavor_of_other_widths_states_them() -> None:
 
     # Stated, the port matches the model it runs: the metadata is sized from the same numbers the
     # layer reads, which is what makes a mismatch a build-time error rather than a lookup miss.
-    inner = config.model_spec.model.layers[0].attention.inner_attention
+    inner = config.model.layers[0].attention.inner_attention
     port = asc(
         inner,
         num_heads=DEBUG[0],

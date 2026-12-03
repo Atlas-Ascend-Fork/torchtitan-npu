@@ -25,11 +25,11 @@ Supersedes: `./2026-10-21-temporary-head-tail-removal.md`（已删除）
 
 CP 的布局定义为整行的**一个置换**：rank `r` 的窗口是每篇文档的 chunk `r`（rank-major、文档内顺序）。
 
-- 布局以 load balancer 的形式进 `cp_shard`：`DocChunkCPLoadBalancer`
+- 布局以 load balancer 的形式进 `cp_shard`：`DocChunkLoadBalancer`
   （`--parallelism.context-parallel-load-balancer doc_chunk`）由**切分前**的整行 positions 构造，
-  `generate_permutation` 自己算置换。切分即重排，零通信；调用方只交整行，不预算置换。
-- 布局由 config **显式**命名（两栈的 registry 都写 `doc_chunk`），`_cp_shard` 与 MTP 深度读同一个值；
-  没有"留空则从 metadata 反查"的默认。pinned 布局（headtail / ptrr / `None`）行为不变，只有边界驱动的
+  `_generate_indices` 自己算置换。切分即重排，零通信；调用方只交整行，不预算置换。
+- 留空（`None`）解析成该栈 metadata 声明的 `cp_layout`（两栈都是 `doc_chunk`），且这个解析对**所有**
+  `cp_shard` 调用点一致（含 MTP 深度那一次）。pinned 布局（headtail / ptrr / 真 `None`）行为不变，只有边界驱动
   布局要求调用方交 positions。
 - 查询从输入到输出都不移动；只有 key 投影读的那份 hidden 由 `RestorePlan` 从 chunk 行恢复到本 rank 的 slab。
   KV 与压缩 KV 始终是整行，由内核边界的声明式 `S(1) -> R` gather 取得。
@@ -42,12 +42,11 @@ CP 的布局定义为整行的**一个置换**：rank `r` 的窗口是每篇文�
 ## Consequences
 
 - 两栈共用一套 metadata：`cu_seq_q` / `cu_seq_k` / `positions_q` / `exchange` 这类别名一起删掉，改成
-  `q` / `swa_k` / `cmp_k` 三个 frame 加 `position_k`（V4.1 另有 `restore`）。`varlen_cp.CPVarlenMetadata.from_global`
-  只剩 V3.2 用。
+  `q` / `swa_k` / `cmp_k` 三个 frame 加 `position_k`（V4.1 另有 `restore`）。
 - CLI 取值 `chunk_r` 改名 `doc_chunk`，示例脚本与数值对齐脚本同步；`parallelize` 侧不再为 CP 准备 batch 维搬移。
 - arch22（910）+ CP>1 不再编译：融合 metadata 带 device 行数（key 压实的 `nonzero`），编译区无法 guard。判为
   不可编译时告警并跑 eager，训练照常；代价是 arch22 上开编译跑 CP 的作业会变慢。
-- 逐位判据（详见 `docs/developer_guides/context_parallel.md` §7）：同一 degree、改动前后逐位（910 双卡）；
+- 逐位判据（详见 `docs/feature_guides/context_parallel.md` §7）：同一 degree、改动前后逐位（910 双卡）；
   跨 degree 在 A5 单卡模拟器上逐位，CP=1 与 CP=2 的 logits、step 1 `loss` 相同，挂 Engram 的用例同样如此。
   arch22 上跨 degree 只有 V4.1 逐位，V4 因 ratio-4 carry 与长归约在该 arch 上没有确定性档位、落到不同内核
   路径而不逐位——改动前既有，不是这次引入的。

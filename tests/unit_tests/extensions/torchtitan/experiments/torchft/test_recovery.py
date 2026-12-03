@@ -21,25 +21,33 @@ from torchtitan_npu.extensions.torchtitan.experiments.torchft.recovery.hccl impo
 
 
 def test_cpu_snapshot_survives_optimizer_counter_and_nested_metadata_updates():
-    state = {"step": torch.tensor(2.0), "groups": [{"lr": 0.1}]}
+    state = {"step": torch.tensor(2.0), "groups": [{"lr": 0.1, "eps": 0.001}]}
     snapshot = _snapshot_to_cpu(state)
     state["step"].add_(1)
     state["groups"][0]["lr"] = 0.01
+    state["step"] = state.pop("step")
+    state["groups"][0]["lr"] = state["groups"][0].pop("lr")
     restored = _restore_tensor_leaves(snapshot, state)
     restored["step"].add_(1)
 
     assert snapshot["step"].item() == 2
-    assert snapshot["groups"] == [{"lr": 0.1}]
+    assert snapshot["groups"] == [{"lr": 0.1, "eps": 0.001}]
     assert restored["step"].item() == 3
-    assert restored["groups"] == [{"lr": 0.1}]
+    assert restored["groups"] == [{"lr": 0.1, "eps": 0.001}]
 
 
 def test_recovery_rejects_mismatched_tensor_shape_before_loading():
     with pytest.raises(ValueError, match="shape or dtype"):
         _restore_tensor_leaves({"weight": torch.ones(2)}, {"weight": torch.zeros(3)})
+    with pytest.raises(ValueError, match="structure"):
+        _restore_tensor_leaves({"old": 1, "keep": 2}, {"keep": 2, "new": 1})
+    with pytest.raises(ValueError, match="structure"):
+        _restore_tensor_leaves({"items": [1, 2]}, {"items": (1, 2)})
 
 
 def test_reset_failed_iteration_clears_cached_fsdp_gradients(monkeypatch):
+    from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+
     class FakeFSDPModule(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -47,13 +55,9 @@ def test_reset_failed_iteration_clears_cached_fsdp_gradients(monkeypatch):
             self.sharded.grad = torch.ones(1)
             unsharded = torch.nn.Parameter(torch.ones(1))
             unsharded.grad = torch.ones(1)
-            self.fsdp_param = SimpleNamespace(
-                _unsharded_param=unsharded,
-                unsharded_accumulated_grad=torch.ones(1),
-            )
-            self.state = SimpleNamespace(
-                _is_root=True, _fsdp_param_groups=[SimpleNamespace(fsdp_params=[self.fsdp_param])]
-            )
+            self.fsdp_param = object.__new__(FSDPParam)
+            self.fsdp_param._unsharded_param = unsharded
+            self.state = SimpleNamespace(_fsdp_param_groups=[SimpleNamespace(fsdp_params=[self.fsdp_param])])
             self.reset_count = 0
 
         def _get_fsdp_state(self):
@@ -79,7 +83,8 @@ def test_rejected_step_clears_moe_token_counts(monkeypatch):
     class FakeMoE(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.register_buffer("tokens_per_expert_E", torch.tensor([3.0, 5.0]))
+            self.router = torch.nn.Module()
+            self.router.register_buffer("tokens_per_expert_E", torch.tensor([3.0, 5.0]))
 
     monkeypatch.setattr(step_recovery, "MoE", FakeMoE)
     model = torch.nn.Module()
@@ -87,7 +92,7 @@ def test_rejected_step_clears_moe_token_counts(monkeypatch):
 
     step_recovery.reset_rejected_moe_state([model])
 
-    assert torch.count_nonzero(model.moe.tokens_per_expert_E).item() == 0
+    assert torch.count_nonzero(model.moe.router.tokens_per_expert_E).item() == 0
 
 
 @pytest.fixture

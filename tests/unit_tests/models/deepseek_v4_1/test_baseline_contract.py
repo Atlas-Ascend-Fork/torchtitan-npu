@@ -3,12 +3,14 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 from tests.unit_tests.models.mtp_test_utils import build_cpu_model
-from torchtitan_npu.models.deepseek_v4_1 import _LINEAR_INIT, _make_v41_moe_config
-from torchtitan_npu.models.deepseek_v4_1.config_registry import deepseek_v4_1_debugmodel_multimodal
+from torchtitan_npu.models.deepseek_v4_1.flavors import _LINEAR_INIT, _make_v41_moe_config
+from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_multimodal
 
 
 def test_plain_weights_use_routed_experts_and_track_empty_experts():
@@ -23,7 +25,6 @@ def test_plain_weights_use_routed_experts_and_track_empty_experts():
         route_norm=True,
         load_balance_coeff=1e-3,
         moe_comm_backend="standard",
-        non_blocking_capacity_factor=None,
         vision_enabled=False,
     )
     with torch.random.fork_rng(devices=[]):
@@ -34,15 +35,14 @@ def test_plain_weights_use_routed_experts_and_track_empty_experts():
     calls = []
     handle = moe.routed_experts.register_forward_hook(lambda module, args, output: calls.append(output))
     try:
-        x = torch.linspace(-1, 1, 24).reshape(1, 3, 8).requires_grad_()
+        x = torch.linspace(-1, 1, 24).reshape(3, 8).requires_grad_()
         out = moe(x)
         assert len(calls) == 1
-        torch.testing.assert_close(moe.tokens_per_expert_E, torch.tensor([3.0, 3.0, 0.0, 0.0]))
+        torch.testing.assert_close(moe.router.tokens_per_expert_E, torch.tensor([3.0, 3.0, 0.0, 0.0]))
         out.square().mean().backward()
         for parameter in (
-            moe.routed_experts.inner_experts.w1_EFD,
-            moe.routed_experts.inner_experts.w2_EDF,
-            moe.routed_experts.inner_experts.w3_EFD,
+            moe.routed_experts.w13.weight,
+            moe.routed_experts.w2.weight,
         ):
             assert parameter.grad is not None
             assert torch.count_nonzero(parameter.grad[2:]) == 0
@@ -75,7 +75,6 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
         route_norm=True,
         load_balance_coeff=1e-3,
         moe_comm_backend="standard",
-        non_blocking_capacity_factor=None,
         vision_enabled=True,
     )
     assert config.router.vision_enabled and config.router.sorted_topk
@@ -101,10 +100,10 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
         top_k=2,
         score_func="sigmoid",
     )
-    assert not plain.vision_enabled and not plain.sorted_topk
+    assert type(plain) is TokenChoiceTopKRouter.Config
     with torch.random.fork_rng(devices=[]):
         plain_router = build_cpu_model(plain)
-    assert plain_router.bias_vl is None
+    assert not hasattr(plain_router, "bias_vl")
 
     x_BLD = torch.linspace(-1, 1, 24).reshape(1, 3, 8)
     image_mask = torch.tensor([[True, False, True]])
@@ -116,29 +115,27 @@ def test_v41_moe_rides_the_common_stack_with_an_opt_in_vision_bias():
 def test_baseline_rejects_tensor_parallel():
     config = deepseek_v4_1_debugmodel_multimodal()
     config.parallelism.tensor_parallel_degree = 2
-    with pytest.raises(NotImplementedError, match="TP=1"):
-        config.model_spec.model.update_from_config(config=config)
+    with pytest.raises(NotImplementedError, match="TP=PP=1"):
+        with torch.device("meta"):
+            model = config.model.build()
+        model.parallelize(parallelism=config.parallelism)
 
 
-def test_trainer_config_rejects_a_ratio_table_shorter_than_the_stack():
+def test_model_config_rejects_a_ratio_table_shorter_than_the_stack():
     # Positive control: the registered table is accepted by the same entry point, so a
     # check that always raised would not pass this test.
     registered = deepseek_v4_1_debugmodel_multimodal()
-    registered.training.seq_len = 512
-    registered.model_spec.model.update_from_config(config=registered)
+    assert replace(registered.model).n_layers == 40
 
     config = deepseek_v4_1_debugmodel_multimodal()
-    config.training.seq_len = 512
-    model_config = config.model_spec.model
-    model_config.compress_ratios = model_config.compress_ratios[:-1]
     with pytest.raises(ValueError, match="compress_ratios must match n_layers"):
-        model_config.update_from_config(config=config)
+        replace(config.model, compress_ratios=config.model.compress_ratios[:-1])
 
 
 def test_vision_bias_follows_the_factory_switch():
     """``vision_enabled`` is the MoE factory's parameter, and it is the only thing that
     decides whether the router builds a ``bias_vl`` parameter at all."""
-    from torchtitan_npu.models.deepseek_v4_1 import _make_v41_moe_config
+    from torchtitan_npu.models.deepseek_v4_1.flavors import _make_v41_moe_config
 
     def build(vision_enabled: bool):
         config = _make_v41_moe_config(
@@ -152,7 +149,6 @@ def test_vision_bias_follows_the_factory_switch():
             route_norm=True,
             load_balance_coeff=1e-3,
             moe_comm_backend="standard",
-            non_blocking_capacity_factor=None,
             vision_enabled=vision_enabled,
         )
         with torch.random.fork_rng(devices=[]):

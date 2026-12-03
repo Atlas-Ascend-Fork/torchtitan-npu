@@ -6,12 +6,12 @@
 import pytest
 import torch
 
-from torchtitan_npu.models.deepseek_v4_1 import (
+from torchtitan_npu.models.deepseek_v4_1.flavors import (
     V41_CANDIDATE_SOURCE_LAYER,
     V41_FULL_COMPRESS_RATIOS,
     V41_FULL_INDEX_SOURCE_LAYERS,
     V41_KV_SOURCE_LAYERS,
-    model_registry,
+    build_model_config,
 )
 from torchtitan_npu.models.deepseek_v4_1.attention import Attention
 from torchtitan_npu.models.deepseek_v4_1.indexer import (
@@ -82,10 +82,10 @@ def test_student_logits_rescore_a_document_local_selection() -> None:
     cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
     cu_seqlens_k = torch.tensor([0, 2, 4], dtype=torch.int32)
     num_tokens, heads, dim, topk = 8, 2, 3, 2
-    torch.manual_seed(0)
-    idx_q = torch.randn(1, num_tokens, heads, dim, dtype=torch.float64)
-    idx_k = torch.randn(1, cu_seqlens_k[-1].item(), dim, dtype=torch.float64)
-    weights = torch.randn(1, num_tokens, heads, dtype=torch.float64)
+    generator = torch.Generator().manual_seed(0)
+    idx_q = torch.randn(num_tokens, heads, dim, dtype=torch.float64, generator=generator, requires_grad=True)
+    idx_k = torch.randn(cu_seqlens_k[-1].item(), dim, dtype=torch.float64, generator=generator, requires_grad=True)
+    weights = torch.randn(num_tokens, heads, dtype=torch.float64, generator=generator, requires_grad=True)
 
     # Per row, ``(local id, the pool entry it names)``: padding in both slots and documents.
     picks = [
@@ -98,28 +98,33 @@ def test_student_logits_rescore_a_document_local_selection() -> None:
         [(1, 3), (1, 3)],
         [(0, 2), (1, 3)],
     ]
-    local_BLK = torch.tensor([[[local for local, _ in row] for row in picks]])
+    local_BLK = torch.tensor([[local for local, _ in row] for row in picks])
 
     scores_BLK = _student_logits(idx_q, idx_k, weights, local_BLK, cu_seqlens, cu_seqlens_k)
 
-    expected_BLK = torch.full((1, num_tokens, topk), -torch.inf, dtype=torch.float64)
+    expected_BLK = torch.full((num_tokens, topk), -torch.inf, dtype=torch.float64)
     for token, row in enumerate(picks):
         for slot, (local, entry) in enumerate(row):
             if local < 0:
                 continue
-            dot = torch.einsum("hd,d->h", idx_q[0, token], idx_k[0, entry])
-            expected_BLK[0, token, slot] = (dot.relu() * weights[0, token]).sum()
+            dot = torch.einsum("hd,d->h", idx_q[token], idx_k[entry])
+            expected_BLK[token, slot] = (dot.relu() * weights[token]).sum()
 
     torch.testing.assert_close(scores_BLK, expected_BLK, rtol=1e-12, atol=1e-12)
+    upstream = torch.arange(1, num_tokens * topk + 1, dtype=torch.float64).reshape(num_tokens, topk)
+    actual_gradients = torch.autograd.grad(scores_BLK, (idx_q, idx_k, weights), upstream, retain_graph=True)
+    expected_gradients = torch.autograd.grad(expected_BLK, (idx_q, idx_k, weights), upstream)
+    for actual, expected in zip(actual_gradients, expected_gradients, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
     # Marking agrees with the indices slot for slot: ``-1`` is the only un-scored slot.
     assert torch.equal(torch.isfinite(scores_BLK), local_BLK >= 0)
     # Row 4 is document 1's first token: reading its local 0 row-wide would score entry 0.
-    row_wide = (torch.einsum("hd,d->h", idx_q[0, 4], idx_k[0, 0]).relu() * weights[0, 4]).sum()
-    assert not torch.isclose(scores_BLK[0, 4, 0], row_wide)
+    row_wide = (torch.einsum("hd,d->h", idx_q[4], idx_k[0]).relu() * weights[4]).sum()
+    assert not torch.isclose(scores_BLK[4, 0], row_wide)
 
 
 def test_v41_config_uses_specialized_attention_with_explicit_ownership() -> None:
-    config = model_registry("deepseek_v4_1_debugmodel").model
+    config = build_model_config("deepseek_v4_1_debugmodel")
 
     assert not hasattr(config, "hc_head")
     assert config.kv_source_layers == V41_KV_SOURCE_LAYERS
@@ -177,28 +182,28 @@ def test_candidate_pool_roles_are_declared_per_indexer_layer() -> None:
     layers.  A layer outside the hierarchy spells the pool off with the kernels' negative
     sentinel rather than a local zero.
     """
-    config = model_registry("deepseek_v4_1_debugmodel").model
+    config = build_model_config("deepseek_v4_1_debugmodel")
     # The frozen debug recipe: one pool built at layer 20, consumed by every later
     # index source, over blocks of 8 slots.
     pool_consumers = {24, 28, 32, 36}
 
     for layer_id, layer in enumerate(config.layers):
         indexer = layer.attention.indexer
-        inner_indexer = indexer.inner_indexer
+        selector = indexer.inner_indexer
         if layer_id == V41_CANDIDATE_SOURCE_LAYER:
             # The Full Mode source is the only layer that builds the pool.
             assert indexer.mode is FULL
-            assert inner_indexer.candidate_topk_blocks == 4
-            assert inner_indexer.candidate_block_size == 8
+            assert selector.candidate_topk_blocks == 4
+            assert selector.candidate_block_size == 8
         elif layer_id in pool_consumers:
             # A Reindex Mode layer after the source searches the shared pool.
             assert indexer.mode is REINDEX
-            assert inner_indexer.candidate_topk_blocks == 4
-            assert inner_indexer.candidate_block_size == 8
+            assert selector.candidate_topk_blocks == 4
+            assert selector.candidate_block_size == 8
         else:
             # Everything else scores every visible entry, or checks nothing at all.
-            assert inner_indexer.candidate_topk_blocks == -1
-            assert inner_indexer.candidate_block_size == -1
+            assert selector.candidate_topk_blocks == -1
+            assert selector.candidate_block_size == -1
 
     assert config.layers[V41_CANDIDATE_SOURCE_LAYER].attention.indexer.mode is FULL
     assert config.layers[24].attention.indexer.mode is REINDEX
@@ -236,7 +241,7 @@ def test_candidate_pool_roles_are_declared_per_indexer_layer() -> None:
 )
 def test_invalid_reuse_topology_is_rejected(overrides, match, monkeypatch) -> None:
     """A consumer derives its plan from its own ratio, so a mismatched source fails at build."""
-    import torchtitan_npu.models.deepseek_v4_1 as registry
+    import torchtitan_npu.models.deepseek_v4_1.flavors as registry
 
     make_config = registry._make_v41_config
 
@@ -245,4 +250,4 @@ def test_invalid_reuse_topology_is_rejected(overrides, match, monkeypatch) -> No
 
     monkeypatch.setattr(registry, "_make_v41_config", invalid_config)
     with pytest.raises(ValueError, match=match):
-        registry.model_registry("deepseek_v4_1_debugmodel_text")
+        registry.build_model_config("deepseek_v4_1_debugmodel_text")

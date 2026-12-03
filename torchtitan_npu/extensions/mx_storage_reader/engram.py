@@ -102,7 +102,14 @@ class EngramHuggingFaceStorageReader(SafetensorsReaderMixin, QuantizedHuggingFac
         # An orphan F8 weight with no scale pair would copy raw codes into the
         # float target as garbage; only mapped MX pairs may fall through.
         dtype = f.get_slice(name).get_dtype()
-        if dtype in ("F8_E4M3", "F8_E5M2", "F8_E8M0") and name not in self._weight_scale_mapping:
+        packed = (
+            dtype in ("I8", "U8")
+            and ".ffn.experts." in name
+            and name.endswith((".w1.weight", ".w2.weight", ".w3.weight"))
+        )
+        if (
+            packed or dtype in ("F8_E4M3", "F8_E5M2", "F8_E8M0", "F4", "F4_E2M1")
+        ) and name not in self._weight_scale_mapping:
             raise ValueError(
                 f"Quantized tensor {name} stored as {dtype} has no MX .scale coverage; refusing to load "
                 "raw quantized codes as plain values"

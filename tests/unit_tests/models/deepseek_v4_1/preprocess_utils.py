@@ -8,10 +8,8 @@
 ``Decoder.preprocess_inputs`` is the seam under test: it builds the per-layer
 attention-metadata map out of the attention backends' builders and, under context
 parallelism, shards the inputs.  A CPU unit test has no process group, so the framework's
-CP entry cannot run: :func:`install_doc_chunk_cp_shard` reproduces what it does for a run with the
-doc-chunk layout -- permute the replicated row, then one even slice per rank -- which is the
-configuration both DeepSeek stacks run; the map's own CP transform is ``Decoder._cp_shard``'s
-and runs after it.
+The geometry map is produced by the model's shared metadata seam. Context parallelism is deferred
+for this upgrade.
 """
 
 import importlib
@@ -19,13 +17,13 @@ from types import SimpleNamespace
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType
+from torchtitan.distributed.spmd_types import spmd_dense_mesh
 
 from tests.unit_tests.models.mtp_test_utils import build_cpu_model
-from torchtitan_npu.models.deepseek_v4.cp_layout import DOC_CHUNK_LAYOUT, DOC_ZIGZAG_LAYOUT
 
 # ``preprocess_inputs`` takes the parallelism context; these models run a single process
 # with no CP and the default SPMD backend.
-_NO_CP_DIMS = SimpleNamespace(cp_enabled=False, get_mesh=lambda name: None)
+_NO_CP_DIMS = SimpleNamespace(cp_enabled=False, get_mesh=lambda name: None, spmd_dense_mesh=spmd_dense_mesh)
 _NO_SPMD = SimpleNamespace(
     spmd_backend="partial_dtensor",
     context_parallel_load_balancer=None,
@@ -33,14 +31,14 @@ _NO_SPMD = SimpleNamespace(
 )
 
 
-def tiny_v41_model(monkeypatch, *, configure=None):
+def tiny_v41_model(monkeypatch, *, configure=None, flavor="deepseek_v4_1_debugmodel_text"):
     """The registered debug flavor at CPU-sized widths, entered through the registry.
 
     ``configure`` runs on the config tree before the build, which is where a test swaps
     the attention backend the way an override factory does.
     """
     monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
-    registry = importlib.import_module("torchtitan_npu.models.deepseek_v4_1")
+    registry = importlib.import_module("torchtitan_npu.models.deepseek_v4_1.flavors")
     make_config = registry._make_v41_config
 
     def tiny_config(**kwargs):
@@ -62,7 +60,10 @@ def tiny_v41_model(monkeypatch, *, configure=None):
         return make_config(**kwargs)
 
     monkeypatch.setattr(registry, "_make_v41_config", tiny_config)
-    config = registry.model_registry("deepseek_v4_1_debugmodel").model
+    from torchtitan.models.common import decoder as decoder_module
+
+    monkeypatch.setattr(decoder_module, "annotate_input_spmd_types", lambda _ctx, batch, _layouts: batch)
+    config = registry.build_model_config(flavor)
     config.vocab_size = config.tok_embeddings.num_embeddings = config.lm_head.out_features = 64
     if configure is not None:
         configure(config)
@@ -71,22 +72,26 @@ def tiny_v41_model(monkeypatch, *, configure=None):
     return model, config
 
 
-def preprocess(model, tokens, labels, positions, *, parallel_dims=None, parallelism=None, **batch):
+def preprocess(
+    model, tokens, labels, positions, *, parallel_dims=None, parallelism=None, global_routing_token_counts=None, **batch
+):
     """Run the model's own input preprocessing and return its forward arguments.
 
-    The metadata is the seam's product: the model builds one object per
+    The metadata is the seam's product: the model no longer builds one object for every
     layer, so what a migrated stack must reach its forward through is the **map**
     (``attention_metadata``), not the pinned single ``attention_masks``.
 
     ``batch`` carries the dataloader's other keys (the modality tensors, say) straight into
     ``input_dict``, exactly as the trainer hands them over.
     """
-    inputs, labels, extra_kwargs = model.preprocess_inputs(
-        {"input": tokens, "positions": positions, **batch},
-        labels,
-        parallel_dims=_NO_CP_DIMS if parallel_dims is None else parallel_dims,
-        device=tokens.device,
+    if global_routing_token_counts is None:
+        padding = batch.get("padding_mask")
+        global_routing_token_counts = torch.tensor([tokens.numel()]) if padding is None else (~padding).sum().reshape(1)
+    inputs, labels, extra_kwargs, _ = model.preprocess_inputs(
+        {"input": tokens, "labels": labels, "positions": positions, **batch},
+        parallelism_context=_NO_CP_DIMS if parallel_dims is None else parallel_dims,
         parallelism=_NO_SPMD if parallelism is None else parallelism,
+        global_routing_token_counts=global_routing_token_counts,
     )
     assert "attention_metadata" in extra_kwargs, "expected the attention backends to build the metadata map"
     return inputs, labels, extra_kwargs
@@ -118,38 +123,4 @@ class FakeCpMesh:
 def cp_parallel_dims(cp_size: int, cp_rank: int) -> SimpleNamespace:
     """A parallelism context with CP on, over :class:`FakeCpMesh`."""
     mesh = FakeCpMesh(cp_size, cp_rank)
-    return SimpleNamespace(cp_enabled=True, get_mesh=lambda name: mesh)
-
-
-def install_doc_chunk_cp_shard(monkeypatch) -> None:
-    """Stand in for the framework's CP input shard, on CPU.
-
-    With the doc-chunk layout the framework permutes the replicated row by the order its balancer
-    states and slices it evenly, so rank ``r`` holds chunk ``r`` of every document; this reproduces
-    that without a device mesh or a collective, reading the permutation the shard is handed.
-    Only the shard is stubbed: the map's own CP transform is ``Decoder._cp_shard``'s, and it
-    runs after this returns, on the pre-shard positions, which is the geometry the transform
-    derives this rank's copy from.
-    """
-    import torchtitan_npu.patches.torchtitan.models.common.decoder as decoder_patch
-
-    def shard(
-        cp_mesh,
-        inputs,
-        attention_masks,
-        load_balancer_type=None,
-        input_seq_dim=1,
-        ptrr_mask_key=None,
-        *,
-        permutation=None,
-    ):
-        del attention_masks, ptrr_mask_key
-        if load_balancer_type not in (DOC_CHUNK_LAYOUT, DOC_ZIGZAG_LAYOUT) or permutation is None:
-            raise AssertionError("the CPU stand-in only reproduces the per-document layouts")
-        slab = inputs[0].size(input_seq_dim) // cp_mesh.size()
-        lo = cp_mesh.get_local_rank() * slab
-        held = permutation[0][lo : lo + slab]
-        moved = tuple(torch.index_select(tensor, input_seq_dim, held) for tensor in inputs)
-        return moved, None
-
-    monkeypatch.setattr(decoder_patch, "cp_shard", shard)
+    return SimpleNamespace(cp_enabled=True, get_mesh=lambda name: mesh, spmd_dense_mesh=spmd_dense_mesh)

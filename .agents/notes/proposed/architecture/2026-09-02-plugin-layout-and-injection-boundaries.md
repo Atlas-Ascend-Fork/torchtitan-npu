@@ -2,7 +2,7 @@
 
 Status: proposed
 Created: 2026-09-02
-Last updated: 2026-11-18
+Last updated: 2026-10-12
 Tracking: PR #688
 
 ## Context
@@ -24,8 +24,6 @@ Tracking: PR #688
 - `config/` 作为公开配置 schema 与转换基础层保留，但其包导入不得隐式安装 patch。
 - `torchtitan_npu/compile/`、`torchtitan_npu/distributed/`、`torchtitan_npu/interfaces/` 和 `torchtitan_npu/patches/workaround/` 已迁移或删除；可安装的 checkpoint 转换工具放在 `torchtitan_npu/tools/`，与根目录仓库维护脚本区分。
 - `experiments/torchao-npu/` 在它仍以独立实验包发布时保留现位置；不将独立 Python distribution 嵌入 `torchtitan_npu/extensions/experiment/`。
-
-`extensions/torchtitan/config/override.py` 是 `apply_overrides` 配置观察包装的唯一 owner，在 EP process-group 扩展之后、trainer 扩展之前激活，并刷新已加载的 config、trainer、TorchFT 同名捕获绑定。它委托 `patches/torchtitan/config/override.py` 中的 TorchTitan v0.3.0 补丁执行替换并合并 `[Override]` 成功日志，在扩展里保留零命中候选、解析失败/冲突分类以及最终 Config owner、量化和几何汇总。`[Override configured]` 仅表示构建前选定实现，不表示设备 kernel 已执行；不修改工厂执行次数或张量计算。
 
 ### Migration baseline
 
@@ -49,6 +47,8 @@ Tracking: PR #688
 
 ownership debt manifest、目录布局检查和 extension ownership 检查脚本当前只保存在代码仓外的本地阶段工具目录，不属于本 PR，也不是仓库或 CI 的有效门禁。后续如需引入，必须重新设计、补充自测并作为独立变更评审。
 
+TorchFT engine 绑定由 opt-in 包入口独占，保持根包自动导入链不变；owner 与激活顺序见[架构说明](../../../../docs/architecture.md#torchft-engine)。
+
 ### Current dependency debt
 
 以下边不符合目标单向依赖，但当前代码仍依赖它们。`scripts/check_architecture_boundaries.py` 以 `.ci/architecture_import_baseline.json` 记录直接 import 基线并阻止新增；它不是债务已经清零的证明。
@@ -59,7 +59,7 @@ ownership debt manifest、目录布局检查和 extension ownership 检查脚本
 | DeepSeek-V4/V4.1 模型配置、并行化与 checkpoint 适配 | `extensions/` 与 `override/` | 提炼公开模型/配置接口后逐项替换，不改变训练、checkpoint 或数值语义 |
 | Qwen3.5 模型模块 | 模型专属 `override/` | 通过明确注册或调用边界消除反向依赖 |
 | `extensions/torchtitan/trainer.py`、checkpoint extension | `extensions/components/` | 在 loader 和组件注册表稳定后改为按需接线 |
-| TorchAO adaptor、CV Parallel 与 TorchFT extension | `models/`、`override/`、`ops/` 或 patch 私有符号 | 用公开 adaptor/extension 接口分阶段替换 |
+| TorchAO adaptor 与 TorchFT extension | `models/`、`override/`、`ops/` 或 patch 私有符号 | 用公开 adaptor/extension 接口分阶段替换 |
 | `patches/torchtitan/models/qwen3_5/vision_encoder.py` | `extensions/torchtitan/eager_flex.py` | 将 eager 兼容逻辑移到单向可激活层，消除 patch 反向依赖 |
 
 `patches/torchtitan/` 的新增文件使用 `Upstream-PR:` 头部。现有文件含历史 `Pending upstream PR`/`Upstream PR` 标记和基线中已登记的缺失项；当前门禁只禁止新增元数据债务，统一整理另行完成。
@@ -114,3 +114,7 @@ torchtitan_npu.distributed.utils
 ## Risks
 
 上游 API 漂移、导入顺序变化和错误的依赖判断都可能导致注册时机、checkpoint、分布式路径、性能或数值回归。
+
+## Muon 配置归属
+
+V4/V4.1 的 Muon 参数匹配、compute layout 和 bucket 配置生成函数放在对应模型的 recipe 文件，沿用上游 recipe 组织方式。仅迁移配置定义和调用路径，不改变分组、布局、超参数及更新行为。通用 layout 构造能力和 Engram 优化器类型留在插件，插件不反向导入 recipe。

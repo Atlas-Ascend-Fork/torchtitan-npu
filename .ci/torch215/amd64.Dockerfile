@@ -32,4 +32,12 @@ python3.12 -m pip install --no-cache-dir --no-compile ./*.whl numpy==1.26.4 torc
     -r requirements.txt -r /mnt/requirements/requirements-dev.txt
 BASH
 
+# The shared redis-cache action invokes sudo and this ccache path.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ccache libhiredis-dev redis-tools sudo \
+    && mkdir -p /usr/local/ccache/bin \
+    && ln -sf /usr/bin/ccache /usr/local/ccache/bin/ccache \
+    && rm -rf /var/lib/apt/lists/*
+
 CMD ["bash"]

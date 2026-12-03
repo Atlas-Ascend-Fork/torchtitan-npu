@@ -61,6 +61,9 @@ class HostOffloadEngramTable(HostEngramTable):
         num_max_tokens_per_rank: int
         pin_memory: bool = True
 
+    def validate_graph_training(self) -> None:
+        raise NotImplementedError("GraphTrainer supports Torch Host Engram lookup; ElasticBuffer is not supported.")
+
     def __init__(self, config: Config):
         super().__init__(config)
         if config.num_max_tokens_per_rank <= 0:
@@ -203,11 +206,11 @@ class HostOffloadEngramTable(HostEngramTable):
             raise RuntimeError("Engram registered scale was replaced; rebuild the model with a new communicator.")
         return self._elastic_buffer
 
-    def parallelize(self, parallel_dims) -> None:
-        ep_mesh = parallel_dims.get_optional_mesh("ep")
+    def _parallelize(self, parallelism_context) -> None:
+        ep_mesh = parallelism_context.get_optional_mesh("ep")
         if ep_mesh is None or ep_mesh.size() <= 1:
             raise ValueError("AscendC Host Engram requires expert_parallel_degree > 1.")
-        super().parallelize(parallel_dims)
+        super()._parallelize(parallelism_context)
 
     def _init_self_parameters(self) -> None:
         super()._init_self_parameters()
@@ -237,12 +240,16 @@ class HostOffloadEngramTable(HostEngramTable):
         with record_function("engram::sparse_accum"):
             self.accumulate_sparse_gradient(unique_local_entry, grad_unique)
 
-    def _distributed_lookup(self, row_ids_N: torch.Tensor) -> torch.Tensor:
+    def _distributed_lookup(
+        self, row_ids: torch.Tensor, *, gradient_anchor: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if gradient_anchor is not None:
+            raise NotImplementedError("GraphTrainer supports Torch Host Engram lookup; ElasticBuffer is not supported.")
         if torch.compiler.is_compiling():
-            return compiled_lookup(self, row_ids_N)
-        flat_ids = row_ids_N.reshape(-1)
+            return compiled_lookup(self, row_ids)
+        flat_ids = row_ids.reshape(-1)
         return _EngramFetchSparseOffload.apply(self.weight, flat_ids, self, self._grad_keepalive).view(
-            *row_ids_N.shape, self.embedding_dim
+            *row_ids.shape, self.embedding_dim
         )
 
 

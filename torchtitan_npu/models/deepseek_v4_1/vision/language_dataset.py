@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -7,26 +8,34 @@
 
 import base64
 import json
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import dataclass, replace
+from glob import escape
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from datasets import load_dataset
-from datasets.distributed import split_dataset_by_node
 from PIL import Image
 from torch.nn.utils.rnn import pad_sequence
-from torchtitan.components.dataloader import ParallelAwareDataloader
+from torchtitan.components.data import GrainDataLoader
+from torchtitan.components.data.collators import Collator
+from torchtitan.components.data.dataset import GrainDataset, SampleProcessor, SingleDatasetConfig
+from torchtitan.components.data.sources import HuggingFaceStreamingSource
+from torchtitan.components.data.types import DatasetBuildContext, DatasetIterationPolicy, TokenizedTrainingMicrobatch
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
+from torchtitan_npu.models.common.alignment import validate_alignment
+
 from .data import TEXT, ImagePatchProcessor, build_image_token_layout
-from .dataloader import _MultiModalDataset
 from .language_encoder import (
     DeepSeekV41VisionLanguageEncoder,
     ReasoningEffort,
     ThinkingMode,
 )
+
+if TYPE_CHECKING:
+    import grain.python as grain
 
 _STACKED_INPUT_KEYS = (
     "input",
@@ -150,7 +159,9 @@ class DeepSeekV41VisionLanguageProcessor:
                     raise ValueError("LLaVA message value must be text")
                 parts = split_text(value)
             else:
-                content = message.get("content_blocks", message.get("content"))
+                content = message.get("content_blocks")
+                if content is None:
+                    content = message.get("content")
                 parts = []
                 if isinstance(content, str):
                     parts = split_text(content)
@@ -222,7 +233,11 @@ class DeepSeekV41VisionLanguageProcessor:
             if any(not isinstance(message, dict) for message in context):
                 raise ValueError("context messages must be objects")
             context = [
-                {**message, "role": aliases.get(message.get("role"), message.get("role"))} for message in context
+                {
+                    **message,
+                    "role": aliases.get(message.get("role"), message.get("role")),
+                }
+                for message in context
             ]
         _, text_ids, text_mask, image_positions, image_sources = (
             self.vision_language_encoder.encode_messages_with_assistant_mask(
@@ -305,7 +320,7 @@ class DeepSeekV41VisionLanguageProcessor:
         types.extend([TEXT] * (len(text_ids) - cursor))
         indices.extend([-1] * (len(text_ids) - cursor))
         target_mask.extend(text_mask[cursor:])
-        if not any(target_mask):
+        if not any(target_mask[1:]):
             raise ValueError("V4.1 chat SFT requires an assistant response")
         if len(ids) > self.seq_len:
             return None
@@ -317,6 +332,9 @@ class DeepSeekV41VisionLanguageProcessor:
         tokens = torch.tensor(ids + [self.tokenizer.eos_id] * pad, dtype=torch.long)
         token_types = torch.tensor(types + [TEXT] * pad, dtype=torch.long)
         feature_indices = torch.tensor(indices + [-1] * pad, dtype=torch.long)
+        padding_mask = torch.zeros(self.seq_len, dtype=torch.bool)
+        if pad:
+            padding_mask[-pad:] = True
         labels = torch.full((self.seq_len,), -100, dtype=torch.long)
         for position, target in enumerate(target_mask):
             if target and position:
@@ -328,8 +346,9 @@ class DeepSeekV41VisionLanguageProcessor:
             "image_grid": torch.tensor(grids),
             "token_types": token_types,
             "image_feature_indices": feature_indices,
+            "padding_mask": padding_mask,
         }
-        return inputs, labels
+        return cast("tuple[dict[str, torch.Tensor], torch.Tensor]", (inputs, labels))
 
     def __call__(
         self, row: dict | None = None, *, sample: dict | None = None, **_kwargs
@@ -344,116 +363,133 @@ class DeepSeekV41VisionLanguageProcessor:
         return {**inputs, "input_ids": inputs["input"], "labels": labels}
 
 
-class DeepSeekV41VisionLanguageDataset(_MultiModalDataset):
-    """Adapt an SFT source while inheriting the existing V4.1 lifecycle."""
-
-    def __init__(self, source, processor, tokenizer, batch_size, seq_len, dp_rank, dp_world_size, infinite):
-        self._data = split_dataset_by_node(source, dp_rank, dp_world_size)
-        self.sample_processor = processor
-        self._tokenizer = tokenizer
-        self.batch_size = batch_size
-        self.seq_len = seq_len
-        self.enable_packing = False
-        self.infinite = infinite
-        self._sample_idx = 0
-        self._hf_state_restored = False
-
-        image_processor = processor.processor
-        self.patch_size = image_processor.patch_size
-        self.temporal_patch_size = 1
-        self.spatial_merge_size = image_processor.downsample_ratio
-        self.min_pixels = image_processor.min_pixels
-        self.max_pixels = 0
-        self.image_mean = image_processor.mean
-        self.image_std = image_processor.std
-        self.resize_fn = image_processor.target_grid
-        self.max_patches = image_processor.max_n_token
-        self.max_patches_per_side = 0
-        self.video_dir = ""
-        self.video_fps = 2.0
-        self.video_min_frames = 0
-        self.video_max_frames = 0
-
-
-class _SFTCollator:
-    def __call__(self, batch: list[dict[str, Any]]):
-        (sample,) = batch
-        inputs = {key: torch.as_tensor(sample[key]).unsqueeze(0) for key in _STACKED_INPUT_KEYS}
-        inputs["pixel_values"] = torch.as_tensor(sample["pixel_values"])
-        inputs["image_grid"] = torch.as_tensor(sample["image_grid"])
-        inputs["image_feature_indices"] = torch.as_tensor(sample["image_feature_indices"]).unsqueeze(0)
-        return inputs, torch.as_tensor(sample["labels"]).unsqueeze(0)
-
-
-class DeepSeekV41VisionLanguageDataLoader(ParallelAwareDataloader):
+class _GrainSFTProcessor(SampleProcessor):
     @dataclass(kw_only=True, slots=True)
-    class Config(ParallelAwareDataloader.Config):
-        image_root: str = ""
-        infinite: bool = True
-        thinking_mode: ThinkingMode = "chat"
-        drop_thinking: bool = True
-        add_default_bos_token: bool = True
-        reasoning_effort: ReasoningEffort | None = None
+    class Config(SampleProcessor.Config):
+        dataset_path: str
+        image_root: str
+        thinking_mode: ThinkingMode
+        drop_thinking: bool
+        add_default_bos_token: bool
+        reasoning_effort: ReasoningEffort | None
+        per_doc_alignment: int = 1
 
-    def __init__(
-        self,
-        config: Config,
-        *,
-        tokenizer: HuggingFaceTokenizer,
-        dp_world_size: int,
-        dp_rank: int,
-        seq_len: int,
-        local_batch_size: int,
-        snapshot_every_n_steps: int | None = 1,
-        **kwargs,
-    ):
-        if local_batch_size != 1:
-            raise ValueError("DeepSeek V4.1 uses one sequence per data-parallel rank (local_batch_size=1)")
-        if not config.dataset_path:
-            raise ValueError("set --dataloader.dataset-path to a JSON, JSONL, or Parquet SFT dataset")
-        dataset_path = str(Path(config.dataset_path).resolve())
-        suffix = Path(dataset_path).suffix.lower()
-        if suffix not in (".json", ".jsonl", ".parquet"):
-            raise ValueError("vision SFT dataset must be JSON, JSONL, or Parquet")
-        vision_language_encoder = DeepSeekV41VisionLanguageEncoder(
-            str(Path(tokenizer.tokenizer_path) / "encoding" / "encoding.py"),
+    def __init__(self, config: Config, *, context):
+        validate_alignment(config.per_doc_alignment, context=context)
+        if context.num_tokens_per_microbatch != context.max_context_length:
+            raise ValueError("vision SFT requires num_tokens_per_microbatch == max_context_length (one chat context)")
+        encoder = DeepSeekV41VisionLanguageEncoder(
+            str(Path(context.tokenizer.tokenizer_path) / "encoding" / "encoding.py"),
             thinking_mode=config.thinking_mode,
             drop_thinking=config.drop_thinking,
             add_default_bos_token=config.add_default_bos_token,
             reasoning_effort=config.reasoning_effort,
         )
-        processor = DeepSeekV41VisionLanguageProcessor(
-            dataset_path=dataset_path,
+        self.processor = DeepSeekV41VisionLanguageProcessor(
+            dataset_path=config.dataset_path,
             image_root=config.image_root,
-            tokenizer=tokenizer,
-            vision_language_encoder=vision_language_encoder,
-            seq_len=seq_len,
+            tokenizer=context.tokenizer,
+            vision_language_encoder=encoder,
+            seq_len=context.max_context_length,
         )
-        source = load_dataset(
-            "parquet" if suffix == ".parquet" else "json",
-            data_files={"train": dataset_path},
-            split="train",
-            streaming=True,
+
+    def __call__(self, sample, rng):
+        del rng
+        return self.processor(sample)
+
+
+class _SFTCollator(Collator):
+    @dataclass(kw_only=True, slots=True)
+    class Config(Collator.Config):
+        pass
+
+    def __init__(self, config: Config, *, context):
+        del config, context
+
+    def __call__(self, batch: list[dict[str, Any]]):
+        (sample,) = batch
+        # Preserve structural padding separately from the prompt loss mask:
+        # image and user tokens can legitimately have IGNORE_INDEX labels.
+        inputs: dict[str, Any] = {
+            key: torch.as_tensor(sample[key])
+            for key in (
+                *_STACKED_INPUT_KEYS,
+                "padding_mask",
+                "pixel_values",
+                "image_grid",
+                "image_feature_indices",
+            )
+        }
+        labels = torch.as_tensor(sample["labels"])
+        padding_mask = inputs.pop("padding_mask")
+        return TokenizedTrainingMicrobatch(
+            input=inputs.pop("input"),
+            labels=labels,
+            positions=inputs.pop("positions"),
+            padding_mask=padding_mask,
+            loss_token_counts=(labels != -100).sum(),
+            # Upstream keeps routing counts one-dimensional (one entry per routing objective);
+            # ``aux_loss_denominators[0]`` in the model indexes that vector.
+            routing_token_counts=(~padding_mask).sum().reshape(1),
+            model_kwargs=inputs,
         )
-        dataset = DeepSeekV41VisionLanguageDataset(
-            source,
-            processor,
-            tokenizer,
-            local_batch_size,
-            seq_len,
-            dp_rank,
-            dp_world_size,
-            config.infinite,
-        )
-        super().__init__(
-            dataset,
-            dp_rank=dp_rank,
-            dp_world_size=dp_world_size,
-            num_workers=config.num_workers,
-            persistent_workers=config.persistent_workers,
-            pin_memory=config.pin_memory,
-            prefetch_factor=config.prefetch_factor,
-            snapshot_every_n_steps=snapshot_every_n_steps,
-            batch_size=local_batch_size,
-            collate_fn=_SFTCollator(),
-        )
+
+
+class _VisionLanguageStreamConfig(SingleDatasetConfig):
+    def build(self, *, context: DatasetBuildContext, dataset_iteration_policy: DatasetIterationPolicy) -> GrainDataset:
+        policy = dataset_iteration_policy
+        if not policy.repeat or not isinstance(self.source, HuggingFaceStreamingSource.Config):
+            return super().build(context=context, dataset_iteration_policy=policy)
+
+        # A stream has no row count. Check a finite pass before enabling its native repeat.
+        finite_policy = replace(policy, repeat=False, shuffle=False)
+        shard = cast("grain.IterDataset", super().build(context=context, dataset_iteration_policy=finite_policy))
+        with closing(iter(shard)) as iterator:
+            if next(iterator, None) is None:
+                raise ValueError(f"SFT data shard {policy.dp_rank}/{policy.dp_world_size} has no valid samples")
+        return super().build(context=context, dataset_iteration_policy=policy)
+
+
+def sft_dataloader_config(
+    *,
+    dataset_path: str,
+    image_root: str = "",
+    thinking_mode: ThinkingMode = "chat",
+    drop_thinking: bool = True,
+    add_default_bos_token: bool = True,
+    reasoning_effort: ReasoningEffort | None = None,
+    per_doc_alignment: int = 1,
+    seed: int = 42,
+    shuffle: bool = False,
+    repeat: bool = True,
+) -> GrainDataLoader.Config:
+    """Compose one assistant-masked chat context per native Grain batch."""
+    if not dataset_path:
+        raise ValueError("vision SFT requires a JSON, JSONL, or Parquet dataset")
+    dataset_path = str(Path(dataset_path).resolve())
+    suffix = Path(dataset_path).suffix.lower()
+    if suffix not in (".json", ".jsonl", ".parquet"):
+        raise ValueError("vision SFT dataset must be JSON, JSONL, or Parquet")
+    return GrainDataLoader.Config(
+        dataset=_VisionLanguageStreamConfig(
+            source=HuggingFaceStreamingSource.Config(
+                path="parquet" if suffix == ".parquet" else "json",
+                split="train",
+                load_dataset_kwargs={"data_files": {"train": escape(dataset_path)}},
+            ),
+            processor=_GrainSFTProcessor.Config(
+                dataset_path=dataset_path,
+                image_root=image_root,
+                thinking_mode=thinking_mode,
+                drop_thinking=drop_thinking,
+                add_default_bos_token=add_default_bos_token,
+                reasoning_effort=reasoning_effort,
+                per_doc_alignment=per_doc_alignment,
+            ),
+            post_filters=(lambda sample: sample is not None,),
+        ),
+        collator=_SFTCollator.Config(),
+        seed=seed,
+        shuffle=shuffle,
+        repeat=repeat,
+    )

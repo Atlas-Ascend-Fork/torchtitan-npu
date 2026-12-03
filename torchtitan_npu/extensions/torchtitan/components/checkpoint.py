@@ -5,30 +5,37 @@
 
 """Checkpoint manager extension with NPU-aware save and hash verification."""
 
+import logging
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
-import torchtitan.components.checkpoint
+import torchtitan.components.checkpointer
 from torch.distributed.checkpoint.state_dict_saver import AsyncSaveResponse
-from torchtitan.components.checkpoint import (
-    MODEL,
+from torchtitan.components.checkpointer import (
     AsyncMode,
 )
-from torchtitan.components.checkpoint import (
+from torchtitan.components.checkpointer import (
     CheckpointManager as _CheckpointManager,
 )
+from torchtitan.components.checkpointer.base import MODEL
 from torchtitan.observability import structured_logger as sl
-from torchtitan.tools.logging import logger
-from torchtitan.tools.utils import GarbageCollection
+from torchtitan.tools.garbage_collector import GarbageCollector
 
 from torchtitan_npu.extensions.components.validation import (
     mark_checkpoint_manifest_pending,
     verify_checkpoint_manifest,
     write_checkpoint_manifest,
 )
+
+logger = logging.getLogger(__name__)
+
+# Standard PyTorch ``torch.distributed.checkpoint.CheckpointableTensor`` protocol
+# attributes that declare local-to-global shard layout on plain ``torch.Tensor`` objects.
+_CHECKPOINTABLE_TENSOR_ATTRS = ("global_shape", "global_offsets", "local_offsets", "local_sizes")
 
 
 @dataclass(kw_only=True, slots=True)
@@ -59,36 +66,53 @@ class CheckpointManager(_CheckpointManager):
         # overlaps their copy with training, which can reuse those buffers.
         if (
             not getattr(optimizers, "supports_async_with_pinned_mem", True)
-            and config.enable
             and config.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM.value
         ):
             raise ValueError(
-                "checkpoint.async_mode='async_with_pinned_mem' is unsupported "
+                "checkpointer.async_mode='async_with_pinned_mem' is unsupported "
                 "with swap_optimizer; use 'disabled' or 'async'"
             )
 
         self.verify_hash_manifest = config.extensions.verify_hash_manifest
+        self._metadata_pg = None
         super().__init__(config=config, **kwargs)
+        if config.async_mode == AsyncMode.DISABLED.value and dist.is_initialized() and dist.get_backend() == "hccl":
+            # TODO(CANN): Remove this Gloo metadata group and the matching sync
+            # dcp.save/dcp.load overrides below once the HCCL AICPU scatter path
+            # no longer fails on DCP plan metadata. Current symptom on A3:
+            # AICPU errcode 11002 (open so failed for libhccl_aicpu_kernel.so /
+            # HcclLaunchAicpuKernelA3), followed by ACL 507018, when the default
+            # HCCL group scatters DCP plan objects. Re-check after a matched
+            # CANN / driver / torch_npu upgrade, then drop the workaround if a
+            # large DCP save/load no longer reproduces it.
+            self._metadata_pg = dist.new_group(backend="gloo")
+
+    def _close(self):
+        group = getattr(self, "_metadata_pg", None)
+        self._metadata_pg = None
+        try:
+            super()._close()
+        finally:
+            if group is not None and dist.is_initialized():
+                dist.destroy_process_group(group)
 
     @torch.no_grad()
     def _save_last_step(self, curr_step: int) -> None:
-        if self.last_save_in_hf:
-            assert self.last_save_model_only, "Only model can be saved when saving in HF safetensors format."
         if not self.last_save_model_only:
             return super()._save_last_step(curr_step)
 
-        # TorchTitan 0.3.0 drops row-shard attributes during dtype conversion.
+        # TorchTitan 0.4.0 drops PyTorch CheckpointableTensor attributes during dtype conversion.
         # Recheck this model-only branch when upgrading the upstream checkpointer.
         states = dict(self.states[MODEL].state_dict())
         for key, value in states.items():
             if not isinstance(value, torch.Tensor) or not value.is_floating_point() or value.dtype == self.export_dtype:
                 continue
             converted = value.to(self.export_dtype)
-            for name in ("global_shape", "global_offsets", "local_offsets", "local_sizes"):
+            for name in _CHECKPOINTABLE_TENSOR_ATTRS:
                 if hasattr(value, name):
                     setattr(converted, name, getattr(value, name))
             states[key] = converted
-        logger.info(f"Saving a model only checkpoint in {self.export_dtype} at last step, step {curr_step}.")
+        logger.info("Saving a model only checkpoint in %s at last step, step %s.", self.export_dtype, curr_step)
         self.dcp_save(
             states,
             checkpoint_id=self._create_checkpoint_id(curr_step),
@@ -115,15 +139,14 @@ class CheckpointManager(_CheckpointManager):
                 to_hf=to_hf,
             )
 
-        dcp.save(
-            state_dict,
-            storage_writer=dcp.FileSystemWriter(
-                checkpoint_id,
-                per_thread_copy_ahead=0,
-            ),
-        )
+        writer = dcp.FileSystemWriter(checkpoint_id, per_thread_copy_ahead=0)
+        group = getattr(self, "_metadata_pg", None)
+        if group is None:
+            dcp.save(state_dict, storage_writer=writer)
+        else:
+            dcp.save(state_dict, storage_writer=writer, process_group=group)
         if enable_garbage_collection:
-            GarbageCollection.collect("GC collection invoked by checkpointer.")
+            GarbageCollector.collect("GC collection invoked by checkpointer.")
         return None
 
     @sl.log_trace_span("checkpoint_save")
@@ -139,16 +162,23 @@ class CheckpointManager(_CheckpointManager):
 
         return result
 
-    def dcp_load(self, state_dict, checkpoint_id, from_hf=False, from_quantized=False):
+    def _load_checkpoint(self, states, checkpoint_id, *, from_hf: bool, from_quantized: bool) -> None:
         if self.verify_hash_manifest:
             verify_checkpoint_manifest(checkpoint_id)
 
-        return super().dcp_load(
-            state_dict,
-            checkpoint_id,
-            from_hf,
-            from_quantized,
-        )
+        group = getattr(self, "_metadata_pg", None)
+        if from_hf or group is None:
+            return super()._load_checkpoint(
+                states,
+                checkpoint_id,
+                from_hf=from_hf,
+                from_quantized=from_quantized,
+            )
+
+        state_dict = self._flattened_model_states_sd(states)
+        dcp.load(state_dict, checkpoint_id=checkpoint_id, process_group=group)
+        if MODEL in states:
+            states[MODEL].load_state_dict(state_dict)
 
 
-torchtitan.components.checkpoint.CheckpointManager = CheckpointManager
+torchtitan.components.checkpointer.CheckpointManager = CheckpointManager

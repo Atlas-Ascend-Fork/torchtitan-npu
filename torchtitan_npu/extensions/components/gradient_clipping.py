@@ -2,49 +2,43 @@
 # All rights reserved.
 # This source code is licensed under the BSD-style license found in the LICENSE file.
 
-"""Instance-level clipping adapter for TorchTitan 0.3's module-level clip call.
+"""Connect optimizer-owned sparse gradients to the upstream clipper seam."""
 
-Reuse the installed training step, including NPU patches, with a private globals
-namespace. Remove this adapter when TorchTitan provides an instance clipping hook.
-"""
+from torchtitan.components.optim import GradientClipper, Optim
 
-from collections.abc import Iterator
-from types import FunctionType
-
-import torch
-from torchtitan.distributed import utils as dist_utils
-from torchtitan.trainer import Trainer
+from torchtitan_npu.config.configs import OptimConfig
 
 
-class _ClippingUtils:
-    def __init__(self, clipper):
-        self.clip_grad_norm_ = clipper
+class _SparseAwareGradientClipper(GradientClipper):
+    """Delegate to the optimizer container's clipper when it owns external gradients.
 
-    def __getattr__(self, name):
-        return getattr(dist_utils, name)
+    The Host sparse-table container accumulates gradients outside autograd and
+    exposes ``clip_grad_norm``; using it keeps those sparse gradients in the
+    same global norm. Otherwise this behaves exactly like the upstream clipper.
+    """
 
+    def __init__(self, clipper, optimizers):
+        self._clipper = clipper
+        self._optimizers = optimizers
 
-class GradientClippingTrainer(Trainer):
-    """Place after TrainerEx in the MRO so its step context wraps this adapter."""
-
-    def clip_grad_norm(self, parameters, max_norm, **kwargs):
-        return dist_utils.clip_grad_norm_(parameters, max_norm, **kwargs)
-
-    def train_step(self, data_iterator: Iterator[tuple[dict[str, torch.Tensor], torch.Tensor]]):
-        parent_step = super().train_step.__func__
-        # Fail explicitly if a TorchTitan upgrade changes the clipping entry point.
-        if (
-            parent_step.__globals__.get("dist_utils") is not dist_utils
-            or "clip_grad_norm_" not in parent_step.__code__.co_names
-            or "clip_grad_norm_" in parent_step.__globals__
-        ):
-            raise RuntimeError("TorchTitan train_step changed; update the instance gradient clipping adapter.")
-        step = FunctionType(
-            parent_step.__code__,
-            parent_step.__globals__ | {"dist_utils": _ClippingUtils(self.clip_grad_norm)},
-            name=parent_step.__name__,
-            argdefs=parent_step.__defaults__,
-            closure=parent_step.__closure__,
+    def clip_grad_norm_(self, parameters, max_norm, *, parallelism_context):
+        clip = getattr(self._optimizers, "clip_grad_norm", None)
+        if clip is None:
+            return self._clipper.clip_grad_norm_(parameters, max_norm, parallelism_context=parallelism_context)
+        return clip(
+            parameters,
+            max_norm,
+            clipper=lambda params, norm, norm_type, **kwargs: self._clipper.clip_grad_norm_(
+                params, norm, parallelism_context=parallelism_context
+            ),
         )
-        step.__kwdefaults__ = parent_step.__kwdefaults__
-        return step(self, data_iterator)
+
+
+class GradientClippingOptim(Optim):
+    """Preserve upstream update checks while clipping externally owned gradients."""
+
+    Config = OptimConfig
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config, **kwargs)
+        self.gradient_clipper = _SparseAwareGradientClipper(self.gradient_clipper, self.optimizers)

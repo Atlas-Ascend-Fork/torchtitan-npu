@@ -9,6 +9,7 @@ import sys
 
 CHECKBOX_RE = re.compile(r"^\s*[-*+]\s*\[([ xX])\]\s*(.+?)\s*$")
 HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
 PROMPTS = [
     "请提供此Pull Request的预期功能",
     "简要描述测试方案",
@@ -21,16 +22,20 @@ def read_text(path):
     return pathlib.Path(path).read_text(encoding="utf-8-sig")
 
 
-def heading_entries(text):
-    lines = text.splitlines()
-    entries = []
+def unfenced_lines(text):
     in_fence = False
-    for index, line in enumerate(lines):
+    for index, line in enumerate(text.splitlines()):
         if line.strip().startswith("```"):
             in_fence = not in_fence
             continue
-        if in_fence:
-            continue
+        if not in_fence:
+            yield index, line
+
+
+def heading_entries(text):
+    lines = text.splitlines()
+    entries = []
+    for index, line in unfenced_lines(text):
         match = HEADING_RE.match(line)
         if match:
             entries.append((index, match.group(1), match.group(2)))
@@ -44,10 +49,15 @@ def extract_headings(text):
 
 def extract_section(text, heading):
     lines, entries = heading_entries(text)
-    for position, (index, _, name) in enumerate(entries):
-        if name == heading:
-            end = entries[position + 1][0] if position + 1 < len(entries) else len(lines)
-            return "\n".join(lines[index + 1 : end])
+    for position, (index, level, name) in enumerate(entries):
+        if name != heading:
+            continue
+        end = len(lines)
+        for next_index, next_level, _ in entries[position + 1 :]:
+            if len(next_level) <= len(level):
+                end = next_index
+                break
+        return "\n".join(lines[index + 1 : end])
     return None
 
 
@@ -67,10 +77,7 @@ def has_content(text, heading):
     section = extract_section(text, heading)
     if section is None:
         return False
-    for line in section.splitlines():
-        if line.strip() and not HEADING_RE.match(line) and not CHECKBOX_RE.match(line):
-            return True
-    return False
+    return any(line.strip() and not ANY_HEADING_RE.match(line.strip()) for line in section.splitlines())
 
 
 def validate(template_path, body_path):
@@ -86,8 +93,15 @@ def validate(template_path, body_path):
     for key in template_headings:
         try:
             position = body_headings.index(key, position + 1)
+            continue
+        except ValueError:
+            pass
+        try:
+            position = body_headings.index(key)
         except ValueError:
             errors.append(f"missing or out-of-order heading: {key[0]} {key[1]}")
+            continue
+        errors.append(f"out-of-order heading: {key[0]} {key[1]}")
 
     template_h2 = {name for level, name in template_headings if level == "##"}
     for level, name in body_headings:
@@ -118,8 +132,9 @@ def validate(template_path, body_path):
         if not has_content(body, section_name):
             errors.append(f"section has no content: {section_name}")
 
+    unfenced_body = "\n".join(line for _, line in unfenced_lines(body))
     for prompt in PROMPTS:
-        if prompt in body:
+        if prompt in unfenced_body:
             errors.append(f"template prompt remains: {prompt}")
 
     return errors, warnings

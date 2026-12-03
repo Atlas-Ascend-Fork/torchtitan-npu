@@ -2,33 +2,33 @@
 
 NPU Auto Overlap 用于 TorchTitan GraphTrainer 的双 chunk MoE 通信掩盖自动调度。它在 NPU 上测量计算和通信耗时，再以依赖安全、跨 rank 一致为约束重排图，使双 chunk 的计算和通信互相掩盖。
 
-该特性复用原生 EP overlap 的切图、process-group 隔离、结构校验和符号 shape 处理，将 `ep_overlap_schedule_pass` 的固定调度替换为基于实测 cost 的自动调度。使用时需要：
+该特性复用原生 EP overlap 的 eager chunking、process-group 隔离和结构校验，将 `ep_overlap_schedule_pass` 的固定调度替换为基于实测 cost 的自动调度。使用条件如下。
 
 1. 设置 `TORCHINDUCTOR_USE_TORCH_PROFILER_BENCHMARKER=1`；
 2. 设置 `TORCHINDUCTOR_USE_EXPERIMENTAL_BENCHMARKER=0`；
 3. 开启 EP overlap，并选择对应的 Auto Overlap pipeline。
 
-完整配置参考 [`deepseek_v4_flash_8p_cpt_4k_a3_graphtrainer.sh`](../../examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3_graphtrainer.sh)：该脚本同时设置 EP overlap、两个 Inductor benchmark 环境变量和 NPU auto overlap pipeline。
+[A3 八卡 GraphTrainer 配方](../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L103) 在图配置中启用 EP overlap 和 NPU Auto Overlap pipeline。两个 Inductor benchmark 环境变量需在进程启动前设置。
 
 ## 1. 整体流程
 
 ### 1.1 与原生 EP overlap 的关系
 
-原生 EP overlap 将目标 MoE 区域切成两个 chunk，并以固定规则重排节点。NPU Auto Overlap 保留切图结果，等动态 shape 具体化后再根据 NPU 实测 cost 调度：
+TorchTitan v0.4.0 在 FX 捕获之前包装 MoE forward，将输入分成两个 chunk。捕获联合图后，`populate_eager_chunk_metadata_pass` 读取切分标注并生成调度所需的 chunk metadata。
 
 ```text
 原生 EP overlap
-  chunk metadata -> EP chunk -> 固定调度 -> shape 具体化 -> 后续编译
+  eager chunking -> FX 捕获 -> chunk metadata -> 固定调度 -> 后续编译
 
 NPU Auto Overlap
-  chunk metadata -> EP chunk -> EP 结构校验 -> shape 具体化 -> 自动调度 -> 后续编译
+  eager chunking -> FX 捕获 -> chunk metadata -> EP 结构校验 -> 自动调度 -> 后续编译
 ```
 
 启用时，pipeline 组合逻辑执行以下操作：
 
 1. 从完整的原生 GraphTrainer pipeline 开始。
 2. 将原生 EP 调度 pass 替换为结构校验的 `ep_overlap_validate_pass`，不应用原生固定调度。
-3. 在 EP chunk shape 具体化之后插入 NPU Auto Overlap pass。
+3. 在结构校验后运行 `npu_moe_auto_overlap_pass`。这两个 pass 占用原固定调度的位置，均在 chunk metadata 生成之后。
 4. 保持其他 pass 的内容和相对顺序不变。
 
 如果必要的 EP pass 缺失、目标 pass 重复，或者当前正在加载预编译产物，则不改写 pipeline。
@@ -67,8 +67,6 @@ NPU Auto Overlap
 
 Auto Overlap 采用负载均衡假设：保留可确定的总 token 数，并将 routed tokens 尽量均匀分配给 experts 和 EP ranks，使同一 chunk 内的通信和计算看到一致、合法的 workload。
 
-这里的负载均衡只是 benchmark 输入的构造假设，不等于 `--debug.moe-force-load-balance` 调试开关；仓内 GraphTrainer 脚本默认不配置该开关，需要均衡路由时在命令行显式追加。
-
 ### 2.2 计算算子
 
 普通计算节点从 FakeTensor metadata 恢复 shape、stride、dtype、device 和非 tensor 参数，并生成相同布局的随机 tensor。只有纯函数、输入 metadata 完整且 tensor 值不决定算子合法性的节点才使用通用物化；包含 index、mask、offset 或 split 信息的整数/布尔 tensor 不会被任意随机化。
@@ -101,7 +99,7 @@ CANN 路径会先按 workload 去重和查询缓存，再逐个测量缺失的�
 
 ### 2.4 单算子 cost 的跨 rank 对齐
 
-首轮 benchmark 基于尚未调度的 MoE 区域。非均匀切分可能引入 rank 独有的节点，为此，每个本地节点使用不依赖本地编号的语义 key，信息包含：
+首轮 benchmark 基于尚未调度的 MoE 区域。因为非均匀切分可能引入 rank 独有的节点，为此，每个本地节点使用不依赖本地编号的语义 key，信息包含：
 
 - 计算节点使用所在 MoE region、前向/反向、chunk、module scope、算子类型、输入/输出 tensor metadata，以及相同签名的出现次序；
 - 通信节点额外使用逻辑通信组序号、通信类型和 count/dispatch/combine 角色。
@@ -126,7 +124,7 @@ CANN 路径会先按 workload 去重和查询缓存，再逐个测量缺失的�
 
 每轮校准复用模型和首个 batch，不额外消耗 dataloader 数据。执行前复制输入 tensor，执行后恢复模型 buffer 和 CPU/NPU RNG 状态；不修改 parameter 或 gradient。
 
-在整图 profiling 采集前，各卡会进行同步并 warmup，之后再执行被测整图。
+在整图 profiling 采集前，各卡会对进行同步并 warmup，之后再执行被测整图。
 
 ### 3.3 CANN cost 获取
 
@@ -139,7 +137,7 @@ CANN 路径会先按 workload 去重和查询缓存，再逐个测量缺失的�
 
 ### 3.4 cost 跨 rank 对齐
 
-每个本地节点使用与 [2.4 节](#24-单算子-cost-的跨-rank-对齐)相同的语义信息作为 key，各 rank 交换“语义 key → cost”映射。只有所有 ranks 都存在的 key 才采用本轮整图 cost，并取各 rank 的最小值；仅部分 ranks 测得的节点统一回退到上一轮，避免下一轮调度因 cost 来源不同而分叉。通信执行前还会校验每个逻辑通信组中的通信类型和数量，防止不一致的通信图进入校准执行。
+每个本地节点使用同 [2.4 节](#24-单算子-cost-的跨-rank-对齐)的语义信息作为 key，各 rank 交换“语义 key -> cost”映射。只有所有 ranks 都存在的 key 才采用本轮整图 cost，并取各 rank 的最小值；仅部分 ranks 测得的节点统一回退到上一轮，避免下一轮调度因 cost 来源不同而分叉。通信执行前还会校验每个逻辑通信组中的通信类型和数量，防止不一致的通信图进入校准执行。
 
 ## 4. 自动调度
 
@@ -199,7 +197,7 @@ count0 -> count1 -> D2H0/D2H1/D2H2 async -> D2H3 sync -> dispatch0/1
 - 第一段通信完成后会解锁多少后续计算；
 - 避免重复计算两个候选共同的准备工作。
 
-只有所有 ranks 都认为交换合法，且跨 rank 平均收益为正，才接受交换，保证通信顺序相同。
+只有所有 ranks 都认为交换合法、且跨 rank 平均收益为正，才接受交换，保证通信顺序相同。
 
 确定好下个通信后，按如下优先级下发算子：
 
@@ -231,11 +229,13 @@ count0 -> count1 -> D2H0/D2H1/D2H2 async -> D2H3 sync -> dispatch0/1
 
 ## 5. 调试与实现索引
 
-设置 `--compile.debug-graph-passes` 后，除原生 graph pass 调试信息外，auto overlap 还会：
+在 Python recipe 返回的 NPU GraphTrainer 配置上设置 `config.npu_auto_overlap_debug = True` 可开启以下诊断。该字段默认关闭。
 
 - 保留内部 CANN profiling 目录，位于 `$TMPDIR` 或系统临时目录；
-- 保存自动调度前后的可读 FX 图，位于 `./fx_graphs/` 目录；
+- 在 `./fx_graphs/` 下为每个 rank 保存 `auto_overlap_before_rank<N>.py` 和 `auto_overlap_after_rank<N>.py`；
 - 日志打印单算子本地/对齐 cost、整图应用 cost 和逐步调度决策。
+
+需要查看整个 pass pipeline 时，可用 `TORCH_TRACE` 采集并使用 `tlparse` 查看上游记录的各 pass 前后 FX 图。
 
 相关代码：
 

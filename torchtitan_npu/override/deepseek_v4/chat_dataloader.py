@@ -1,41 +1,59 @@
-# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
-# Copyright (c) Meta Platforms, Inc. and affiliates.
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-#
-# This source code is licensed under the BSD-style license found in the
-# LICENSE file in the root directory of this source tree.
 
-"""Select the DeepSeek-V4 chat dataloader without adding model recipes."""
+import os
+from dataclasses import replace
+from glob import escape
+from pathlib import Path
 
-from torchtitan.config import derive, override
-from torchtitan.hf_datasets.text_datasets import HuggingFaceTextDataLoader
-
-from torchtitan_npu.models.deepseek_v4.chat_dataset import DeepSeekV4ChatDataLoader
-from torchtitan_npu.models.deepseek_v4.chat_encoder import DSV4EncoderConfig, ReasoningEffort, ThinkingMode
-from torchtitan_npu.patches.torchtitan.hf_datasets.text_datasets import AlignedHuggingfaceDataloader
-
-
-@override(
-    target=AlignedHuggingfaceDataloader.Config,
-    fqns=["dataloader"],
-    exact=True,
-    description="Use structured DeepSeek-V4 chat data for SFT (per-document aligned)",
+from torchtitan.components.data import (
+    ConcatThenSplitPackingConfig,
+    FirstFitPackingConfig,
+    GrainDataLoader,
+    HuggingFaceRandomAccessSource,
+    IndexedJsonlSource,
+    SingleDatasetConfig,
 )
+from torchtitan.config import override
+
+from torchtitan_npu.models.common.alignment import AlignedTextProcessor
+from torchtitan_npu.models.common.sft_shard import SFTMapDatasetConfig
+from torchtitan_npu.models.deepseek_v4.chat_encoder import DSV4EncoderConfig, ReasoningEffort, ThinkingMode
+from torchtitan_npu.models.deepseek_v4.chat_processor import DeepSeekV4ChatProcessor
+
+
+@override(target=GrainDataLoader.Config, fqns=["dataloader"], exact=True, description="DeepSeek V4 chat SFT")
 def sft(
-    cfg: HuggingFaceTextDataLoader.Config,
+    cfg: GrainDataLoader.Config,
     *,
+    dataset_path: str | None = None,
     thinking_mode: ThinkingMode = "thinking",
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: ReasoningEffort | None = None,
-) -> DeepSeekV4ChatDataLoader.Config:
-    if not cfg.dataset_path or cfg.dataset_path == "json":
-        raise ValueError("SFT requires a JSONL or JSON file via --dataloader.dataset-path")
-    return derive(
-        cfg,
-        DeepSeekV4ChatDataLoader.Config,
-        dataset_path="json",
-        data_files=cfg.dataset_path,
+) -> GrainDataLoader.Config:
+    packed = cfg.dataset
+    if not isinstance(packed, ConcatThenSplitPackingConfig) or not isinstance(packed.dataset, SingleDatasetConfig):
+        raise ValueError("DeepSeek V4 chat SFT requires the CPT text data recipe")
+    samples = packed.dataset
+    if not isinstance(samples.processor, AlignedTextProcessor.Config):
+        raise ValueError("DeepSeek V4 chat SFT requires the CPT text processor")
+
+    dataset_path = dataset_path or os.environ.get("DATASET_PATH")
+    path = Path(dataset_path).resolve() if dataset_path else None
+    suffix = path.suffix.lower() if path else ""
+    if path is None or suffix not in (".jsonl", ".json"):
+        raise ValueError("Set DATASET_PATH to a DeepSeek V4 chat JSONL or JSON file")
+    pattern = escape(str(path))
+    source = (
+        IndexedJsonlSource.Config(patterns=(pattern,))
+        if suffix == ".jsonl"
+        else HuggingFaceRandomAccessSource.Config(
+            path="json", split="train", load_dataset_kwargs={"data_files": pattern}
+        )
+    )
+    processor = DeepSeekV4ChatProcessor.Config(
+        per_doc_alignment=samples.processor.per_doc_alignment,
         chat_encoder=DSV4EncoderConfig(
             thinking_mode=thinking_mode,
             drop_thinking=drop_thinking,
@@ -43,3 +61,7 @@ def sft(
             reasoning_effort=reasoning_effort,
         ),
     )
+    dataset = SFTMapDatasetConfig(
+        source=source, pre_filters=samples.pre_filters, processor=processor, post_filters=samples.post_filters
+    )
+    return replace(cfg, dataset=FirstFitPackingConfig(dataset=dataset))

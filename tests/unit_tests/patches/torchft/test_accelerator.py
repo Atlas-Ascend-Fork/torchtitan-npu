@@ -3,19 +3,12 @@
 
 import subprocess
 import sys
-from importlib.metadata import PackageNotFoundError, distribution
-from importlib.util import find_spec
 
 import pytest
 
 
 def test_patch_rebinds_preloaded_consumers_and_is_idempotent():
-    if find_spec("torchft") is None:
-        try:
-            distribution("torchft")
-        except PackageNotFoundError:
-            pytest.skip("TorchFT is optional; install it with pip install -e '.[torchft]'")
-
+    pytest.importorskip("torchft")
     program = """
 from unittest.mock import Mock, patch
 import sys
@@ -50,15 +43,14 @@ with patch.object(accelerator.dist.Backend, 'register_backend') as register, \\
     assert group._register('dp_replicate') == 'torchft-hccl:dp_replicate'
     assert register.call_args.kwargs['devices'] == ['cpu', 'npu']
 """
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=120)
-    assert result.returncode == 0, result.stderr
+    subprocess.run([sys.executable, "-c", program], check=True, capture_output=True, text=True, timeout=120)
 
 
 def test_plain_import_does_not_require_torchft_and_opt_in_explains_installation():
     program = """
 import importlib.abc
 import sys
-from torchtitan.config import ConfigManager
+from torchtitan.config import ConfigLoader
 
 class BlockTorchFT(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -71,13 +63,13 @@ from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 
 assert not any(name == 'torchft' or name.startswith('torchft.') for name in sys.modules)
 common_args = [
-    '--module', 'torchtitan_npu.models.deepseek_v4',
-    '--config', 'deepseek_v4_flash_43layers_16experts',
+    '--module', 'torchtitan_npu_recipes.models.deepseek_v4',
+    '--config', 'deepseek_v4_flash_cpt_4k_a3',
 ]
-config = ConfigManager().parse_args(common_args)
+config = ConfigLoader().load(common_args)
 assert isinstance(config, TrainerEx.Config)
 assert not any(name == 'torchft' or name.startswith('torchft.') for name in sys.modules)
-from torchtitan_npu.models.deepseek_v4.config_registry import deepseek_v4_flash_torchft
+from torchtitan_npu_recipes.torchft.deepseek_v4 import deepseek_v4_flash_torchft
 try:
     deepseek_v4_flash_torchft()
 except ModuleNotFoundError as error:

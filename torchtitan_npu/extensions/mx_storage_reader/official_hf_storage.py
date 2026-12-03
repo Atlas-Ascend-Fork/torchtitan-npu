@@ -118,9 +118,9 @@ class OfficialMxHuggingFaceStorageReader(HuggingFaceStorageReader):
                 other_requests.append(req)
 
         if mx_requests:
-            self._mx_reader.read_data(LoadPlan(mx_requests), planner)
+            self._mx_reader.read_data(LoadPlan(mx_requests), planner).wait()
         if other_requests:
-            self._engram_reader.read_data(LoadPlan(other_requests), planner)
+            self._engram_reader.read_data(LoadPlan(other_requests), planner).wait()
 
         future: Future[None] = Future()
         future.set_result(None)

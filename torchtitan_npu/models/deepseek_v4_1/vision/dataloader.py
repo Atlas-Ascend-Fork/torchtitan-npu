@@ -8,22 +8,25 @@
 The image token protocol and packed batching over TorchTitan's multimodal stack;
 the sample parser reads the CC12M WebDataset ``jpg``/``txt`` fields (``cc12m`` /
 ``cc12m-test``).  Each document is padded to the model's per-document pooling
-alignment, so a compressor group never straddles a document edge (see the
-``text_datasets`` patch)."""
+alignment, so a compressor group never straddles a document edge."""
 
-import functools
-from dataclasses import dataclass
+import copy
+from dataclasses import dataclass, replace
 from io import BytesIO
+from typing import Any
 
+import grain.python as grain
+import numpy as np
 import torch
 from PIL import Image
 from torch.nn.utils.rnn import pad_sequence
-from torchtitan.components.dataloader import ParallelAwareDataloader
-from torchtitan.hf_datasets.multimodal.mm_datasets import HuggingFaceMultiModalDataset
-from torchtitan.hf_datasets.multimodal.utils.image import resize_to_pixel_budget
-from torchtitan.hf_datasets.multimodal.utils.packing import MMSamplePacker
+from torchtitan.components.data import GrainDataLoader, HuggingFaceStreamingSource
+from torchtitan.components.data.collators import Collator
+from torchtitan.components.data.dataset import SampleProcessor
+from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS, MMSamplePackingConfig
+from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
-from torchtitan_npu.patches.torchtitan.hf_datasets.text_datasets import pad_segments_to_multiple
+from torchtitan_npu.models.common.alignment import validate_alignment
 
 from .data import TEXT, ImagePatchProcessor, build_image_token_layout
 
@@ -46,39 +49,20 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
     # pad stays inside its own document (positions continue; the next BOS still
     # resets) and is unsupervised, so it only rounds the document up to a whole
     # number of pooling groups.
-    ids, labels = pad_segments_to_multiple((ids, labels), multiple=per_doc_alignment)
+    padding = -ids.numel() % per_doc_alignment
+    padding_mask = torch.zeros(ids.numel() + padding, dtype=torch.bool)
+    if padding:
+        padding_mask[-padding:] = True
+    ids = torch.nn.functional.pad(ids, (0, padding))
+    labels = torch.nn.functional.pad(labels, (0, padding), value=-100)
     return {
         "input_ids": ids,
         "labels": labels,
         "positions": torch.arange(ids.numel()),
+        "padding_mask": padding_mask,
         # The upstream packer preserves this ordered list for every document.
         "pixel_values": [(patches, grid)],
     }
-
-
-class _BufferedSamplePacker(MMSamplePacker):
-    """Use upstream packing with bounded admission even without an exact fit."""
-
-    def add_sample(self, sample):
-        super().add_sample(sample)
-        if len(self._sample_buffer) >= self.buffer_size:
-            self.flush()
-
-
-class _MultiModalDataset(HuggingFaceMultiModalDataset):
-    """Advance HF streaming epochs as TorchTitan's text dataset does.
-
-    TorchTitan 0.3.0's multimodal iterator omits this step, so a restored
-    HF starting state would otherwise be replayed on every subsequent epoch.
-    """
-
-    def _get_data_iter(self):
-        yield from super()._get_data_iter()
-        self._data.set_epoch(self._data.epoch + 1)
-
-    def load_state_dict(self, state_dict):
-        self._data.set_epoch(state_dict["hf_dataset_state"]["epoch"])
-        super().load_state_dict(state_dict)
 
 
 @dataclass
@@ -86,10 +70,21 @@ class _V41Collator:
     seq_len: int
     vocab_size: int
 
-    def _row(self, sample):
+    def __call__(self, batch) -> tuple[dict[str, Any], torch.Tensor]:
+        # The current model uses one document-packed stream per DP rank.
+        (sample,) = batch
         ids, labels, positions = (sample[k] for k in ("input_ids", "labels", "positions"))
+        sample_padding_mask = sample.get("padding_mask", torch.zeros_like(ids, dtype=torch.bool))
         images = sample["pixel_values"]
-        starts = (positions == 0).nonzero().flatten().tolist()
+        real_length = sample.get("packed_length", ids.numel())
+        sample_padding_mask = sample_padding_mask.clone()
+        if real_length < ids.numel():
+            sample_padding_mask[real_length:] = True
+        # Grain zero-fills the packed row tail. Reconstruct one padding segment
+        # from its segment IDs rather than treating every zero as a document.
+        positions = positions.clone()
+        positions[real_length:] = torch.arange(ids.numel() - real_length)
+        starts = (positions[:real_length] == 0).nonzero().flatten().tolist()
         types = torch.full_like(ids, TEXT)
         indices = torch.full_like(ids, -1)
         feature_base = 0
@@ -105,117 +100,138 @@ class _V41Collator:
         tokens = torch.nn.functional.pad(ids, (0, pad))
         token_types = torch.nn.functional.pad(types, (0, pad), value=TEXT)
         feature_indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
+        padding_mask = torch.nn.functional.pad(sample_padding_mask, (0, pad), value=True)
         # BOS labels are already masked, so shifting a pack never supervises
         # EOS -> the next document's BOS. Padding is a separate document.
         targets = torch.nn.functional.pad(labels[1:], (0, pad + 1), value=-100)
-        positions = torch.cat((positions, torch.arange(pad)))
-        return tokens, positions, token_types, feature_indices, targets, images, feature_base
-
-    def __call__(self, batch):
-        rows = [self._row(sample) for sample in batch]
-        offsets = []
-        total_features = 0
-        for row in rows:
-            offsets.append(total_features)
-            total_features += row[6]
-        tokens, positions, token_types, feature_indices, targets = [], [], [], [], []
-        all_images = []
-        for offset, (row_tokens, row_positions, row_types, row_indices, row_targets, images, _) in zip(
-            offsets, rows, strict=True
-        ):
-            tokens.append(row_tokens)
-            positions.append(row_positions)
-            token_types.append(row_types)
-            feature_indices.append(torch.where(row_indices >= 0, row_indices + offset, row_indices))
-            targets.append(row_targets)
-            all_images.extend(images)
+        positions = torch.cat((positions, torch.arange(ids.numel() - real_length, self.seq_len - real_length)))
         return {
-            "input": torch.stack(tokens),
-            "positions": torch.stack(positions),
-            "token_types": torch.stack(token_types),
-            "image_feature_indices": torch.stack(feature_indices),
-            "pixel_values": pad_sequence([p for p, _ in all_images], batch_first=True),
-            "image_grid": torch.stack([g for _, g in all_images]),
-        }, torch.stack(targets)
+            "input": tokens,
+            "positions": positions,
+            "padding_mask": padding_mask,
+            "token_types": token_types,
+            "image_feature_indices": feature_indices,
+            "pixel_values": pad_sequence([p for p, _ in images], batch_first=True),
+            "image_grid": torch.stack([g for _, g in images]),
+        }, targets
 
 
-class DeepSeekV41DataLoader(ParallelAwareDataloader):
-    """Reuse upstream HF sharding, packing, cycling and checkpoint state."""
+class _GrainV41Collator(Collator):
+    @dataclass(kw_only=True, slots=True)
+    class Config(Collator.Config):
+        pass
+
+    def __init__(self, config: Config, *, context):
+        del config
+        self.collate = _V41Collator(context.num_tokens_per_microbatch, context.tokenizer.get_vocab_size())
+
+    def __call__(self, rows):
+        inputs, labels = self.collate(rows)
+        padding_mask = inputs.pop("padding_mask")
+        return TokenizedTrainingMicrobatch(
+            input=inputs.pop("input"),
+            labels=labels,
+            positions=inputs.pop("positions"),
+            padding_mask=padding_mask,
+            loss_token_counts=(labels != -100).sum(),
+            # Upstream keeps routing counts one-dimensional (one entry per routing objective);
+            # ``aux_loss_denominators[0]`` in the model indexes that vector.
+            routing_token_counts=(~padding_mask).sum().reshape(1),
+            model_kwargs=inputs,
+        )
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _V41PackingConfig(MMSamplePackingConfig):
+    def build(self, *, context, dataset_iteration_policy):
+        dataset = self.dataset.build(context=context, dataset_iteration_policy=dataset_iteration_policy)
+        dataset = dataset.filter(lambda sample: len(sample["input_ids"]) <= context.max_context_length)
+        dataset = dataset.map(_packing_input)
+        if isinstance(dataset, grain.MapDataset):
+            dataset = dataset.to_iter_dataset(read_options=context.read_options)
+        dataset = grain.experimental.FirstFitPackIterDataset(
+            dataset,
+            length_struct=dict.fromkeys(
+                ("input_ids", "labels", "positions", "padding_mask"),
+                context.num_tokens_per_microbatch,
+            ),
+            padding_struct={
+                "input_ids": 0,
+                "labels": -100,
+                "positions": 0,
+                "padding_mask": True,
+            },
+            num_packing_bins=self.num_packing_bins,
+            meta_features=("labels", "positions", "padding_mask", "pixel_values"),
+            seed=dataset_iteration_policy.seed,
+            shuffle_bins=dataset_iteration_policy.shuffle,
+        )
+        return dataset.map(_packed_sample)
+
+
+def _packing_input(sample):
+    return {
+        **{key: np.asarray(sample[key]) for key in ("input_ids", "labels", "positions", "padding_mask")},
+        "pixel_values": sample["pixel_values"],
+    }
+
+
+def _packed_sample(sample):
+    return {
+        **{key: torch.from_numpy(sample[key]) for key in ("input_ids", "labels", "positions", "padding_mask")},
+        "pixel_values": [image for images in sample["pixel_values"] for image in images],
+        "packed_length": int(np.count_nonzero(sample["input_ids_segment_ids"])),
+    }
+
+
+class CaptionProcessor(SampleProcessor):
+    """Decode aligned image-caption documents before Grain packing."""
 
     @dataclass(kw_only=True, slots=True)
-    class Config(ParallelAwareDataloader.Config):
-        dataset: str = "cc12m-test"
-        packing_buffer_size: int = 0
-        infinite: bool = True
+    class Config(SampleProcessor.Config):
         per_doc_alignment: int = 1
-        """Per-document pooling granularity (the model's compression alignment);
-        the recipe derives it from the model spec."""
 
-    def _build_dataset(self, config, tokenizer, *, dp_world_size, dp_rank, seq_len, local_batch_size):
-        processor = ImagePatchProcessor()
-        dataset = _MultiModalDataset(
-            dataset_name=config.dataset,
-            dataset_path=config.dataset_path,
-            tokenizer=tokenizer,
-            batch_size=local_batch_size,
-            seq_len=seq_len,
-            patch_size=processor.patch_size,
-            temporal_patch_size=1,
-            spatial_merge_size=processor.downsample_ratio,
-            min_pixels=processor.min_pixels,
-            max_pixels=0,
-            image_mean=processor.mean,
-            image_std=processor.std,
-            packing_buffer_size=config.packing_buffer_size,
-            resize_fn=resize_to_pixel_budget,
-            max_patches=0,
-            max_patches_per_side=0,
-            dp_rank=dp_rank,
-            dp_world_size=dp_world_size,
-            infinite=config.infinite,
-        )
-        # Instance-local adaptation: no global dataset registry mutation, and
-        # iteration/packing/state remain entirely owned by upstream TorchTitan.
-        dataset.sample_processor = functools.partial(_process_mm_sample, per_doc_alignment=config.per_doc_alignment)
-        if dataset.enable_packing:
-            dataset.packer = _BufferedSamplePacker(
-                max_seq_length=seq_len, buffer_size=config.packing_buffer_size, batch_size=1
-            )
-        return dataset
+    def __init__(self, config: Config, *, context):
+        validate_alignment(config.per_doc_alignment, context=context)
+        self.tokenizer = context.tokenizer
+        self.max_context_length = context.max_context_length
+        self.per_doc_alignment = config.per_doc_alignment
 
-    def __init__(
-        self,
-        config: Config,
-        *,
-        tokenizer,
-        dp_world_size: int,
-        dp_rank: int,
-        seq_len: int,
-        local_batch_size: int,
-        **kwargs,
-    ):
-        if config.per_doc_alignment < 1:
-            raise ValueError("per_doc_alignment must be positive")
-        if seq_len % config.per_doc_alignment:
-            raise ValueError(
-                f"seq_len ({seq_len}) must be a multiple of per_doc_alignment ({config.per_doc_alignment})"
-            )
-        dataset = self._build_dataset(
-            config,
-            tokenizer,
-            dp_world_size=dp_world_size,
-            dp_rank=dp_rank,
-            seq_len=seq_len,
-            local_batch_size=local_batch_size,
-        )
-        super().__init__(
-            dataset,
-            dp_rank=dp_rank,
-            dp_world_size=dp_world_size,
-            batch_size=local_batch_size,
-            collate_fn=_V41Collator(seq_len, tokenizer.get_vocab_size()),
-            num_workers=config.num_workers,
-            persistent_workers=config.persistent_workers,
-            pin_memory=config.pin_memory,
-            prefetch_factor=config.prefetch_factor,
-        )
+    def __call__(self, sample, rng):
+        del rng
+        processed = _process_mm_sample(sample, self.tokenizer, per_doc_alignment=self.per_doc_alignment)
+        if processed is not None and len(processed["input_ids"]) > self.max_context_length:
+            return None
+        return processed
+
+
+def caption_dataloader_config(
+    *,
+    dataset: str = "cc12m-test",
+    dataset_path: str | None = None,
+    num_packing_bins: int = 0,
+    per_doc_alignment: int = 1,
+    seed: int = 42,
+    shuffle: bool = False,
+    repeat: bool = True,
+) -> GrainDataLoader.Config:
+    """Compose the caption source, processor and collator for the native loader."""
+    if dataset not in ("cc12m", "cc12m-test"):
+        raise ValueError("V4.1 caption data requires cc12m or cc12m-test jpg/txt samples")
+    if num_packing_bins < 0:
+        raise ValueError("num_packing_bins must be nonnegative (zero disables packing)")
+    samples = copy.deepcopy(MM_DATASETS[dataset])
+    if dataset_path is not None:
+        source = samples.source
+        assert isinstance(source, HuggingFaceStreamingSource.Config)
+        samples = replace(samples, source=replace(source, path=dataset_path))
+    samples = replace(samples, processor=CaptionProcessor.Config(per_doc_alignment=per_doc_alignment))
+    return GrainDataLoader.Config(
+        dataset=(
+            _V41PackingConfig(dataset=samples, num_packing_bins=num_packing_bins) if num_packing_bins else samples
+        ),
+        collator=_GrainV41Collator.Config(),
+        seed=seed,
+        shuffle=shuffle,
+        repeat=repeat,
+    )

@@ -19,19 +19,25 @@ r"""比较两个训练脚本或 Git 版本的 loss 和 grad norm。
 TensorBoard 读取每个 step 的 loss 和 grad_norm → 按 bitwise 或 close 模式判定
 → 将结果写入 comparison.json。
 
-默认在创建 seed checkpoint 和两次训练时设置 `--training.seq-len=4096`、
+默认在创建 seed checkpoint 和两次训练时设置 `--training.max-context-length=4096`、
 `--debug.seed=42`，并启用 `--debug.deterministic`。其他序列长度通过 `--seq-len` 统一指定，
 步数通过 `--steps` 指定，`--no-deterministic` 可关闭确定性算法。这些由脚本控制的选项及固定的
 随机种子、TensorBoard 配置不能放入 `--baseline-options` / `--test-options`。
 `--no-seed-checkpoint` 可跳过共享 checkpoint。
+旧版本可使用 `--baseline-training-api legacy`，将 baseline 的长度参数改为 `--training.seq-len`。
+`--baseline-upstream` / `--test-upstream` 分别指定独立的 TorchTitan 源码目录。
+checkpoint 配置接口通过 `--baseline-config-api` / `--test-config-api` 独立选择：
+默认 `native` 对应可选 checkpointer 与嵌套 optim；`legacy` 对应旧 checkpoint 与 optimizer。
+对比 `93f956c HEAD` 时使用 `--baseline-config-api legacy`，两侧训练长度 API 均保持默认 tokens。
+native 侧由本工具的训练入口构造 DCP checkpointer，不修改模型 recipe；不支持自定义 TRAIN_FILE。
 
 用法示例：
 
 1. 比较自行准备的两个训练脚本
 
     python scripts/numerical_alignment/loss_compare.py \
-        --baseline-runner examples/deepseek_v4/debug/base.sh \
-        --test-runner examples/deepseek_v4/debug/test.sh
+        --baseline-runner scripts/run_train.sh \
+        --test-runner scripts/run_train.sh
 
 两侧均从当前仓库根目录启动，相对路径以仓库根目录为基准，脚本无需提交。
 模型配置、数据路径和 override 等可直接写入各自脚本；脚本必须将 "$@" 追加到
@@ -46,8 +52,8 @@ TensorBoard 读取每个 step 的 loss 和 grad_norm → 按 bitwise 或 close �
 也可用当前工作区准备的脚本启动历史版本的代码，脚本无需存在于被测提交中：
 
     python scripts/numerical_alignment/loss_compare.py branch1 branch2 \
-        --baseline-runner examples/deepseek_v4/debug/base.sh \
-        --test-runner examples/deepseek_v4/debug/test.sh
+        --baseline-runner scripts/run_train.sh \
+        --test-runner scripts/run_train.sh
 
 上述相对入口路径会先基于当前仓库根目录转为绝对路径，再从对应 worktree 执行，无需写为绝对路径。
 入口脚本须沿用该工作目录，以相对路径启动训练，例如 `bash scripts/run_train.sh "$@"`。
@@ -58,12 +64,12 @@ TensorBoard 读取每个 step 的 loss 和 grad_norm → 按 bitwise 或 close �
 
 默认入口脚本为：
 
-    examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh
+    scripts/run_train.sh
 
 通过 --runner 可指定其他入口脚本：
 
     python scripts/numerical_alignment/loss_compare.py main HEAD \
-        --runner examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5.sh
+        --runner scripts/run_train.sh
 
 这里的 --runner 为相对路径，两侧分别读取各自 ref 中的 A5 脚本，因此两个 ref 都须包含该文件。
 若脚本仅存在于当前工作区，使用前述 --baseline-runner / --test-runner 指定。
@@ -81,8 +87,8 @@ TensorBoard 读取每个 step 的 loss 和 grad_norm → 按 bitwise 或 close �
 5. 比较不同训练参数或 override
 
     python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
-        --baseline-options='--override.imports baseline.factory' \
-        --test-options='--override.imports candidate.factory'
+        --baseline-options='--override baseline.factory' \
+        --test-options='--override candidate.factory'
 
     runner 通过环境变量选择 override 组时，可用 --baseline-env / --test-env
     为两侧注入不同环境（例如 debug_deepseek_v4_1p.sh 的 USE_GOLDEN）：
@@ -99,7 +105,7 @@ TensorBoard 读取每个 step 的 loss 和 grad_norm → 按 bitwise 或 close �
 - --baseline-runner / --test-runner：分别指定两侧入口，覆盖 --runner。
   相对路径始终使用当前工作区根目录中的文件，不受 Git ref 影响；
   绝对路径直接使用指定文件，入口脚本无需提交。
-- --runner：两侧入口的默认值；未指定时使用上述 DeepSeek-V4 mini 脚本。
+- --runner：两侧入口的默认值；未指定时使用 `scripts/run_train.sh`，模型和配置由环境变量选择。
   指定 Git ref 时，相对路径分别使用对应 ref 中的脚本；绝对路径两侧共用。
 - --seq-len：seed 和两侧训练的序列长度，默认 4096；例如 `--seq-len 2048`。
 - --ngpus：可选的两侧 NPU 进程数覆盖值；默认沿用环境变量和各自 runner 的卡数设置。
@@ -124,6 +130,7 @@ import os
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -148,7 +155,7 @@ FIXED_TRAINING_OPTIONS = (
     "--metrics.log_freq=1",
 )
 TENSORBOARD_FOLDER = "tensorboard"
-DEFAULT_RUNNER = Path("examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh")
+DEFAULT_RUNNER = Path("scripts/run_train.sh")
 RELATIVE_ERROR_FLOOR = 1e-4
 
 
@@ -312,9 +319,9 @@ def resolve_runner(repo_root: Path, runner: Path) -> Path:
     return path
 
 
-def _fixed_training_options(*, deterministic: bool, seq_len: int) -> list[str]:
+def _fixed_training_options(*, deterministic: bool, seq_len: int, training_api: str = "tokens") -> list[str]:
     return [
-        f"--training.seq-len={seq_len}",
+        f"--training.{'max-context-length' if training_api == 'tokens' else 'seq-len'}={seq_len}",
         *(option for option in FIXED_TRAINING_OPTIONS if deterministic or option != "--debug.deterministic"),
     ]
 
@@ -325,26 +332,32 @@ def build_seed_command(
     *,
     deterministic: bool = True,
     seq_len: int = DEFAULT_SEQ_LEN,
+    training_api: str = "tokens",
+    config_api: str = "native",
 ) -> list[str]:
-    # Seed creation skips parallelize_fn but still builds an optimizer. Use
-    # AdamW here because DistMuon requires DTensor parameters. Only model
-    # weights are saved; training keeps the runner's optimizer selection.
+    # Seed creation uses the selected Python recipe. The native entry point
+    # switches the optimizer and mesh to a single-process seed setup after
+    # loading the recipe, so the launcher does not need legacy CLI overrides.
     return [
         str(runner),
-        f"--dump_folder={dump_folder}",
-        "--checkpoint.create_seed_checkpoint",
-        "--checkpoint.enable",
-        "--checkpoint.no-load-only",
-        f"--checkpoint.folder={dump_folder / 'checkpoint'}",
-        "--checkpoint.last-save-model-only",
-        "--optimizer.name=AdamW",
-        "--parallelism.data-parallel-replicate-degree=1",
-        "--parallelism.data-parallel-shard-degree=1",
-        "--parallelism.tensor-parallel-degree=1",
-        "--parallelism.pipeline-parallel-degree=1",
-        "--parallelism.context-parallel-degree=1",
-        "--parallelism.expert-parallel-degree=1",
-        *_fixed_training_options(deterministic=deterministic, seq_len=seq_len),
+        f"--output-dir={dump_folder}",
+        *(
+            [
+                "--comparison-create-seed-checkpoint",
+                f"--comparison-checkpoint-folder={dump_folder / 'checkpoint'}",
+            ]
+            if config_api == "native"
+            else [
+                "--checkpoint.create_seed_checkpoint",
+                "--checkpoint.enable",
+                "--checkpoint.no-load-only",
+                f"--checkpoint.folder={dump_folder / 'checkpoint'}",
+                "--checkpoint.last-save-model-only",
+                "--checkpoint.export-dtype=float32",
+                "--optimizer.name=AdamW",
+            ]
+        ),
+        *_fixed_training_options(deterministic=deterministic, seq_len=seq_len, training_api=training_api),
     ]
 
 
@@ -357,21 +370,26 @@ def build_training_command(
     seed_checkpoint: Path | None,
     deterministic: bool = True,
     seq_len: int = DEFAULT_SEQ_LEN,
+    training_api: str = "tokens",
+    config_api: str = "native",
 ) -> list[str]:
     command = [
         str(runner),
-        f"--dump_folder={dump_folder}",
+        f"--output-dir={dump_folder}",
         *shlex.split(options),
-        *_fixed_training_options(deterministic=deterministic, seq_len=seq_len),
+        *_fixed_training_options(deterministic=deterministic, seq_len=seq_len, training_api=training_api),
         f"--training.steps={steps}",
         f"--metrics.save_tb_folder={TENSORBOARD_FOLDER}",
     ]
     if seed_checkpoint is not None:
         command.extend(
-            [
+            [f"--comparison-initial-load-path={seed_checkpoint}"]
+            if config_api == "native"
+            else [
                 "--checkpoint.enable",
                 "--checkpoint.load_only",
-                "--checkpoint.export_dtype=bfloat16",
+                "--checkpoint.initial-load-model-only",
+                f"--checkpoint.folder={dump_folder / 'checkpoint'}",
                 f"--checkpoint.initial_load_path={seed_checkpoint}",
             ]
         )
@@ -453,13 +471,32 @@ def run_with_realtime_output(
         raise subprocess.CalledProcessError(return_code, command)
 
 
-def training_env(ngpus: int | None, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def training_env(
+    ngpus: int | None,
+    extra_env: Mapping[str, str] | None = None,
+    *,
+    upstream: Path | None = None,
+    repo_root: Path | None = None,
+    config_api: str | None = None,
+) -> dict[str, str]:
+    if upstream is not None and not (upstream / "torchtitan" / "__init__.py").is_file():
+        raise ValueError(f"TorchTitan source root does not contain torchtitan/__init__.py: {upstream}")
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     if extra_env:
         env.update(extra_env)
     if ngpus is not None:
         env["NGPU"] = str(ngpus)
+    roots = [str(root.resolve()) for root in (repo_root, upstream) if root is not None]
+    if roots:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (*roots, env.get("PYTHONPATH", ""))))
+    if config_api == "native":
+        if env.get("TRAIN_FILE") not in (None, "torchtitan_npu.train", "scripts.numerical_alignment.train"):
+            raise ValueError(
+                "native comparison requires TRAIN_FILE=scripts.numerical_alignment.train; "
+                "unset the custom TRAIN_FILE or select the legacy config API"
+            )
+        env["TRAIN_FILE"] = "scripts.numerical_alignment.train"
     return env
 
 
@@ -531,18 +568,21 @@ def compare_metric(
     test_extra_steps = tuple(sorted(test_steps - expected))
     errors: list[tuple[int, float, float, float, float]] = []
     first_mismatch: dict[str, float | int] | None = None
-    has_nonfinite = False
 
     for step in sorted(baseline_steps & test_steps):
         baseline_value = baseline[step]
         test_value = test[step]
         finite = math.isfinite(baseline_value) and math.isfinite(test_value)
-        has_nonfinite |= not finite
         abs_diff = abs(test_value - baseline_value) if finite else math.inf
-        rel_diff = abs_diff / max(abs(baseline_value), RELATIVE_ERROR_FLOOR) if finite else math.inf
+        denominator = max(abs(baseline_value), RELATIVE_ERROR_FLOOR)
+        rel_diff = abs_diff / denominator
         errors.append((step, baseline_value, test_value, abs_diff, rel_diff))
 
-        if first_mismatch is None and (not finite or (mode == "bitwise" and test_value != baseline_value)):
+        if (
+            mode == "bitwise"
+            and first_mismatch is None
+            and not (finite and struct.pack("!d", test_value) == struct.pack("!d", baseline_value))
+        ):
             first_mismatch = {
                 "step": step,
                 "baseline": baseline_value,
@@ -564,10 +604,8 @@ def compare_metric(
     effective_thresholds = thresholds if mode == "close" else BITWISE_THRESHOLDS
     limits = asdict(effective_thresholds)
     failed_metrics = tuple(name for name, value in values.items() if value > limits[name])
-    if has_nonfinite:
-        failed_metrics += ("non_finite",)
 
-    if mode == "close" and failed_metrics and errors and first_mismatch is None:
+    if mode == "close" and failed_metrics and errors:
         if "max_re" in failed_metrics:
             mismatch = next(item for item in errors if item[4] > thresholds.max_re)
         elif "mean_ae" in failed_metrics:
@@ -591,7 +629,12 @@ def compare_metric(
         max_re=max_re,
         mean_re=mean_re,
         passed=not (
-            baseline_missing_steps or baseline_extra_steps or test_missing_steps or test_extra_steps or failed_metrics
+            baseline_missing_steps
+            or baseline_extra_steps
+            or test_missing_steps
+            or test_extra_steps
+            or failed_metrics
+            or (mode == "bitwise" and first_mismatch is not None)
         ),
         failed_metrics=failed_metrics,
         missing_steps=missing_steps,
@@ -671,6 +714,7 @@ def write_report(
     mode: str,
     thresholds: MetricThresholds,
     comparisons: Sequence[MetricComparison],
+    runtime_options: Mapping[str, Any] | None = None,
 ) -> None:
     report: dict[str, Any] = {
         "baseline": {
@@ -691,6 +735,7 @@ def write_report(
         "thresholds": asdict(thresholds),
         "passed": all(result.passed for result in comparisons),
         "metrics": [asdict(result) for result in comparisons],
+        "runtime_options": dict(runtime_options or {}),
     }
     with (output_dir / "comparison.json").open("w") as output:
         json.dump(report, output, indent=2)
@@ -790,6 +835,22 @@ def parse_args() -> argparse.Namespace:
         "keep baseline/test training outputs and the comparison report "
         "(default: enabled; --no-cleanup-after-test keeps all artifacts)",
     )
+    for side in ("baseline", "test"):
+        parser.add_argument(
+            f"--{side}-config-api",
+            choices=("legacy", "native"),
+            default="native",
+            help="trainer control API: legacy checkpoint/optimizer (dc3985ad), or native "
+            "optional checkpointer/optim (ebdfc8c, default); independent of the sequence-length API",
+        )
+        parser.add_argument(
+            f"--{side}-training-api",
+            choices=("legacy", "tokens"),
+            default="tokens",
+            help="sequence-length CLI: legacy seq-len or folded max-context-length; "
+            "pass batch/token budgets in side options",
+        )
+        parser.add_argument(f"--{side}-upstream", type=Path, help="independent TorchTitan source root for this side")
     parser.add_argument("--baseline-options", default="")
     parser.add_argument("--test-options", default="")
     parser.add_argument(
@@ -827,9 +888,10 @@ def parse_args() -> argparse.Namespace:
         option.partition("=")[0].replace("_", "-")
         for option in _fixed_training_options(deterministic=True, seq_len=args.seq_len)
     }
-    managed_keys.update(("--training.steps", "--metrics.save-tb-folder"))
+    managed_keys.update(("--training.steps", "--metrics.save-tb-folder", "--training.seq-len"))
     option_hints = {
         "--training.seq-len": "use --seq-len for seed and both runs",
+        "--training.max-context-length": "use --seq-len for seed and both runs",
         "--training.steps": "use --steps for both runs",
         "--debug.deterministic": "use --no-deterministic to disable deterministic algorithms for both runs",
         "--debug.seed": "the seed is fixed at 42 for seed creation and both runs",
@@ -879,8 +941,8 @@ def main() -> None:
     log_info(f"Test: {test_ref} ({test_commit})")
     base_n = args.baseline_ngpus if args.baseline_ngpus is not None else args.ngpus
     test_n = args.test_ngpus if args.test_ngpus is not None else args.ngpus
-    baseline_env = training_env(base_n, _merged_env(args.baseline_env))
-    test_env = training_env(test_n, _merged_env(args.test_env))
+    baseline_env = training_env(base_n, _merged_env(args.baseline_env), upstream=args.baseline_upstream)
+    test_env = training_env(test_n, _merged_env(args.test_env), upstream=args.test_upstream)
     baseline_npu_processes = describe_npu_processes(base_n, baseline_env)
     test_npu_processes = describe_npu_processes(test_n, test_env)
     log_info(f"Mode: {args.mode}; steps: {args.steps}")
@@ -903,6 +965,20 @@ def main() -> None:
             add_worktree(repo_root, test_worktree, test_commit)
             added_worktrees.append(test_worktree)
             log_success("Git worktrees are ready")
+        baseline_env = training_env(
+            base_n,
+            _merged_env(args.baseline_env),
+            upstream=args.baseline_upstream,
+            repo_root=baseline_worktree,
+            config_api=args.baseline_config_api,
+        )
+        test_env = training_env(
+            test_n,
+            _merged_env(args.test_env),
+            upstream=args.test_upstream,
+            repo_root=test_worktree,
+            config_api=args.test_config_api,
+        )
         baseline_runner = resolve_runner(
             repo_root if args.baseline_runner is not None else baseline_worktree,
             args.baseline_runner or args.runner,
@@ -945,10 +1021,18 @@ def main() -> None:
                     seed_dump,
                     deterministic=not args.no_deterministic,
                     seq_len=args.seq_len,
+                    training_api=args.baseline_training_api,
+                    config_api=args.baseline_config_api,
                 ),
                 cwd=baseline_worktree,
-                env=training_env(1, _merged_env(args.baseline_env)),
-                log_file=seed_dump / "training.log",
+                env=training_env(
+                    1,
+                    _merged_env(args.baseline_env),
+                    upstream=args.baseline_upstream,
+                    repo_root=baseline_worktree,
+                    config_api=args.baseline_config_api,
+                ),
+                log_file=output_dir / "seed.log",
             )
             seed_checkpoint = seed_dump / "checkpoint" / "step-0"
             if not seed_checkpoint.is_dir():
@@ -965,6 +1049,8 @@ def main() -> None:
                 baseline_dump,
                 steps=args.steps,
                 options=args.baseline_options,
+                training_api=args.baseline_training_api,
+                config_api=args.baseline_config_api,
                 seed_checkpoint=seed_checkpoint,
                 deterministic=not args.no_deterministic,
                 seq_len=args.seq_len,
@@ -990,6 +1076,8 @@ def main() -> None:
                 test_dump,
                 steps=args.steps,
                 options=args.test_options,
+                training_api=args.test_training_api,
+                config_api=args.test_config_api,
                 seed_checkpoint=seed_checkpoint,
                 deterministic=not args.no_deterministic,
                 seq_len=args.seq_len,
@@ -1032,6 +1120,15 @@ def main() -> None:
             mode=args.mode,
             thresholds=(thresholds if args.mode == "close" else BITWISE_THRESHOLDS),
             comparisons=comparisons,
+            runtime_options={
+                side: {
+                    "training_api": getattr(args, f"{side}_training_api"),
+                    "config_api": getattr(args, f"{side}_config_api"),
+                    "upstream": str(getattr(args, f"{side}_upstream")) if getattr(args, f"{side}_upstream") else None,
+                    "options": getattr(args, f"{side}_options"),
+                }
+                for side in ("baseline", "test")
+            },
         )
         log_success(f"Report written: {output_dir / 'comparison.json'}")
         if not all(result.passed for result in comparisons):

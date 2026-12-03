@@ -160,7 +160,7 @@ import 名与发行包名的区别见影响地图。
   文档；无直接 import 不足以判定依赖多余，还要检查动态加载、插件、外部命令及传递依赖。
   区分不同发行包，不能把 `torchao` 已声明当作 `torchao-npu` 已安装；
 - 测试或开发工具：检查 `requirements-dev.txt`，并核对 `.ci/setup_torchtitan.sh`、
-  `.ci/common.sh`、各 `.ci/*_test.sh` entrypoint、`.ci/gitcode.dockerfile`，以及
+  各 `.ci/*_test.sh` entrypoint、`.ci/gitcode.dockerfile`，以及
   `.gitcode/` 下 workflow 与包装脚本的实际安装和调用路径；
 - 文档构建 plugin：只有构建配置或插件真的变化时才改
   `.github/mkdocs/requirements_gh_pages.txt`，普通 Markdown 修改不碰；

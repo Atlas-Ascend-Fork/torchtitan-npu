@@ -7,7 +7,7 @@
 # LICENSE file in the root directory of this source tree.
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 __all__ = [
     "OverrideDefinitions",
@@ -20,7 +20,8 @@ class OverrideDefinitions:
     This class is used to define the override definitions for the integration tests.
     """
 
-    override_args: Sequence[Sequence[str]] = ((" ",),)
+    # One sequence of native launch options per phase. Training settings live in the recipe.
+    override_args: Sequence[Sequence[str]] = ((),)
     test_descr: str = "default"
     test_name: str = "default"
     ngpu: int = 4
@@ -29,21 +30,16 @@ class OverrideDefinitions:
     timeout: int | None = None
     nnodes: int = 1
     env_vars: Mapping[str, str] | None = None
-    use_golden: bool = True
     check_loss: bool = True
     # Model-specific launchers may provide their own dataset/assets defaults.
     train_script: str = "scripts/run_train.sh"
-    train_args: Sequence[str] | None = None
     expected_steps: Sequence[Sequence[int]] | None = None
     check_resume: bool = False
     verify_ema_checkpoint: bool = False
-    # CI resource/asset requirements; ordinary integration cases need no site profile.
-    device: str | None = None
-    required_env: Sequence[str] = ()
-    check_grad_norm: bool = False
-    unset_env: Sequence[str] = ()
-    ci_kind: str = "train"
-    ci_overrides: Mapping[str, str] = field(default_factory=dict)
+    check_resume_state: bool = False
+    required_checkpoint_keys: tuple[str, ...] = ()
+    require_indexer_audit: bool = False
+    skip_reason: str | None = None
 
     def __repr__(self):
         return self.test_descr

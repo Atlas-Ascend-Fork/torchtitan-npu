@@ -17,11 +17,13 @@ from typing import Any
 import pytest
 import torch.distributed as dist
 import torchtitan.trainer
+from torchtitan.config import ConfigLoader
 from torchtitan.config.configurable import Configurable
 
 import torchtitan_npu  # noqa: F401
-from torchtitan_npu.models.deepseek_v4.config_registry import deepseek_v4_debugmodel
+from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.patches.torchtitan.config.format import fold_indexed_paths, format_config
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
 pytestmark = pytest.mark.cpu
 
@@ -184,6 +186,33 @@ def test_format_config_preserves_sibling_config_subclasses() -> None:
     assert "layers.2.ffn.num_experts" not in expanded
 
 
+def test_package_import_patches_config_loader_print_config(capsys) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        ConfigLoader().load(
+            [
+                "--module",
+                "torchtitan_npu_recipes.tests.models.deepseek_v4",
+                "--config",
+                "deepseek_v4_debugmodel",
+                "--print-config",
+            ]
+        )
+
+    assert exc_info.value.code == 0
+    stdout = capsys.readouterr().out
+    assert " at 0x" not in stdout
+    folded = json.loads(stdout)
+    expanded = _expand_folded(folded)
+
+    ref_cfg = deepseek_v4_debugmodel()
+    assert ref_cfg.model is not None
+    layers = ref_cfg.model.layers
+    assert len(folded) < len(expanded)
+    assert expanded["__class__"] == TrainerEx.Config.__qualname__
+    for idx, layer in enumerate(layers):
+        assert expanded[f"model.layers.{idx}.__class__"] == type(layer).__qualname__
+
+
 def test_package_import_patches_trainer_maybe_log_and_keeps_full_saved_json(tmp_path, caplog, monkeypatch) -> None:
     cfg = deepseek_v4_debugmodel()
     cfg.dump_folder = str(tmp_path)
@@ -203,16 +232,16 @@ def test_package_import_patches_trainer_maybe_log_and_keeps_full_saved_json(tmp_
     logged = json.loads(log_msg.split(marker, 1)[1])
     expanded = _expand_folded(logged)
 
-    assert cfg.model_spec is not None
-    layers = cfg.model_spec.model.layers
+    assert cfg.model is not None
+    layers = cfg.model.layers
     assert len(logged) < len(expanded)
     assert expanded["__class__"] == type(cfg).__qualname__
     for idx, layer in enumerate(layers):
-        assert expanded[f"model_spec.model.layers.{idx}.__class__"] == type(layer).__qualname__
+        assert expanded[f"model.layers.{idx}.__class__"] == type(layer).__qualname__
 
     saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
-    assert isinstance(saved["model_spec"]["model"]["layers"], list)
-    assert len(saved["model_spec"]["model"]["layers"]) == len(layers)
+    assert isinstance(saved["model"]["layers"], list)
+    assert len(saved["model"]["layers"]) == len(layers)
 
 
 def test_fold_indexed_paths_folds_contiguous_and_gapped_ranges() -> None:

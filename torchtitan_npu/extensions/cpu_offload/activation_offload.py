@@ -7,7 +7,7 @@
 
 The scheduler owns only logical activation tokens. NovaSwap owns the CPU
 buffer, transfer streams, events and storage release. Candidate tensors are
-captured while the checkpoint wrapper saves its input; registration and D2H
+captured when torch_remat packs a transformer block input; registration and D2H
 are submitted only after the layer forward returns.
 """
 
@@ -17,15 +17,14 @@ import logging
 import weakref
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from types import MethodType
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch_remat as remat
 from torch import Tensor
-from torch.autograd.graph import saved_tensors_hooks
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 from torch.utils._pytree import tree_flatten
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
 from torchtitan_npu.extensions.novaswap import swap_api
 
@@ -70,7 +69,7 @@ class ActivationBoundaryOffload:
         self._running = False
         self._stats: Counter[str] = Counter()
         self._skips: Counter[str] = Counter()
-        self._patched_forwards: list[tuple[CheckpointWrapper, Any]] = []
+        self._handles: list[torch.utils.hooks.RemovableHandle] = []
 
     @contextmanager
     def microbatch(self) -> Iterator[None]:
@@ -109,50 +108,41 @@ class ActivationBoundaryOffload:
         try:
             self._cleanup()
         finally:
-            for module, original_forward in reversed(self._patched_forwards):
-                module.forward = original_forward
-                if getattr(module, "_activation_boundary_offload", False):
-                    delattr(module, "_activation_boundary_offload")
-            self._patched_forwards.clear()
+            for handle in self._handles:
+                handle.remove()
+            self._handles.clear()
             self._closed = True
 
-    def install(self, model_parts: list[torch.nn.Module]) -> int:
-        """Patch existing FullAC wrappers without changing module hierarchy."""
-        installed = 0
-        for model in model_parts:
-            for module in model.modules():
-                if not isinstance(module, CheckpointWrapper):
-                    continue
-                if getattr(module, "_activation_boundary_offload", False):
-                    continue
-                original_forward = module.forward
+    def hooks_for_block(self, block: torch.nn.Module, _fqn: str):
+        """Track the block lifetime while torch_remat owns packing and unpacking."""
 
-                def wrapped_forward(
-                    wrapped_self: CheckpointWrapper,
-                    *args: Any,
-                    _original_forward=original_forward,
-                    **kwargs: Any,
-                ) -> Any:
-                    if not self._running:
-                        return _original_forward(*args, **kwargs)
-                    group = self._begin_group()
-                    try:
-                        with saved_tensors_hooks(self.pack, self.unpack):
-                            output = _original_forward(*args, **kwargs)
-                    except Exception:
-                        self._discard_group(group)
-                        raise
+        def start(_block, _args):
+            if self._running:
+                self._begin_group()
+
+        def finish(_block, _args, output):
+            group = self._active_group
+            if group is not None:
+                if output is None:
+                    self._discard_group(group)
+                else:
                     self._finish_group(group, output)
-                    return output
 
-                module.forward = MethodType(wrapped_forward, module)
-                module._activation_boundary_offload = True  # type: ignore[attr-defined]
-                self._patched_forwards.append((module, original_forward))
-                installed += 1
-        if installed == 0:
-            raise ValueError("activation offload requires at least one FullAC CheckpointWrapper")
-        logger.info("Installed activation boundary offload on %d FullAC layers", installed)
-        return installed
+        self._handles.append(block.register_forward_pre_hook(start))
+        self._handles.append(block.register_forward_hook(finish, always_call=True))
+        return self._pack_remat, self.unpack
+
+    def _pack_remat(self, value: Tensor):
+        if self._active_group is None:
+            return value
+        if remat.current_saved_tensor_info().kind is remat.SavedTensorKind.CHECKPOINT_INPUT:
+            return self.pack(value)
+        # A retained region can alias a block input. Its saved tensor must stay
+        # usable by the region even if the checkpoint input itself is packed.
+        for token in self._active_group.tokens:
+            if token.tensor is not None and self._output_aliases(value, token.tensor):
+                token.duplicate = True
+        return value
 
     def _begin_group(self) -> _ActivationGroup:
         if self._active_group is not None:
@@ -180,8 +170,8 @@ class ActivationBoundaryOffload:
         # with their base; rejecting every view disables offload under FSDP.
         try:
             base = value
-            while base._base is not None:
-                base = base._base
+            while (parent := base._base) is not None:
+                base = parent
             if isinstance(value, torch.nn.Parameter) or isinstance(base, torch.nn.Parameter):
                 return False
             if not value.is_contiguous() or value.storage_offset() != 0:
@@ -317,10 +307,12 @@ class ActivationBoundaryOffload:
             if not token.duplicate and token.tensor is not None:
                 candidates.append((token, token.tensor))
         if candidates:
-            selected, tensor = max(candidates, key=lambda item: item[1].numel())
+            selected, tensor = max(candidates, key=lambda item: item[1].nbytes)
             if not self._output_aliases(output, tensor):
                 try:
-                    swap_api.register_tensor(tensor, selected.name)
+                    # NovaSwap retires storage in place. Own the swap payload so that
+                    # saved views and aliases in later blocks keep their original storage.
+                    swap_api.register_tensor(tensor.clone(), selected.name)
                 except ValueError:
                     # SwapRegistry uses ValueError for an unsupported candidate;
                     # retain the tensor on device and continue the layer.
@@ -346,6 +338,7 @@ class ActivationBoundaryOffload:
                     if self._generation == 1:
                         self._stats["d2h"] += 1
                         self._stats["bytes"] += tensor.numel() * tensor.element_size()
+                    selected.tensor = None
                     selected.state = "offloaded"
                     group.selected = selected
                     group.selected_index = len(self._groups)
@@ -372,3 +365,29 @@ class ActivationBoundaryOffload:
                 self._live_names.discard(name)
         if cleanup_error is not None:
             raise RuntimeError("Failed to clean one or more activation swaps") from cleanup_error
+
+
+@dataclass(kw_only=True, slots=True)
+class OffloadedFullRemat(FullActivationRematConfig):
+    """Attach per-block saved tensor hooks at native remat application time."""
+
+    manager: ActivationBoundaryOffload = field(init=False, repr=False, compare=False)
+
+    def apply(self, model, *, saved_tensors_hooks=None):
+        if saved_tensors_hooks is not None:
+            raise ValueError("FullAC activation offload cannot replace additional saved tensor hooks")
+        super(OffloadedFullRemat, self).apply(model, saved_tensors_hooks=self.manager.hooks_for_block)
+
+
+def configure_offload(config):
+    """Build an offload-aware policy without mutating the input recipe."""
+    if not isinstance(config.activation_remat, FullActivationRematConfig):
+        raise ValueError("activation offload requires FullActivationRematConfig")
+    if config.parallelism.pipeline_parallel_degree > 1 or config.compile is not None:
+        raise ValueError("activation offload requires eager execution without pipeline parallelism")
+    if getattr(getattr(config, "model", None), "local_compile_regions", None):
+        raise ValueError("activation offload requires eager model regions")
+    settings = {f.name: getattr(config.activation_remat, f.name) for f in fields(FullActivationRematConfig) if f.init}
+    policy = OffloadedFullRemat(**settings)
+    policy.manager = ActivationBoundaryOffload(min_tensor_bytes=config.training.activation_offload_min_bytes)
+    return policy

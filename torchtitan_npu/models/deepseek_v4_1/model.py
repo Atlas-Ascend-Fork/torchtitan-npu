@@ -6,7 +6,7 @@
 """DeepSeek V4.1 backbones: the text stack and its multimodal extension.
 
 Shape legend for this file:
-    B = batch, L = sequence length, D = model dimension, hc = ``hc_mult`` residual
+    T = folded tokens, D = model dimension, hc = ``hc_mult`` residual
     branches.
 
 :class:`DeepSeekV41Model` is the text-only backbone — a plain
@@ -31,24 +31,27 @@ norm.
 
 Packed documents are described by :class:`DeepSeekV41Metadata`: one frame per addressed
 tensor, whose packed boundaries are the only varlen metadata there is.  Both consumers read
-those frames and nothing else -- the torch-native core and selector address the row with
+those frames and nothing else -- the torch-native core and inner_indexer address the row with
 them, and the fused ports grid the same ones -- so a document never needs a second
 description.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
-from functools import cache
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
+import torch_remat as remat
 from torch import nn
+from torch._dynamo.decorators import mark_unbacked
+from torch.utils._pytree import register_dataclass
+from torchtitan.experiments.graph_trainer.model import GraphTrainerModel
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
-from torchtitan.models.common.rope import RoPE
+from torchtitan.models.common.linear import Linear
 
-from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
+from torchtitan_npu.models.common.attention_metadata import GeometryAttentionMetadataMixin
+from torchtitan_npu.models.common.metadata import KernelFrame
 
 from .engram import Engram  # noqa: TC001
 from .indexer import IndexerMode
@@ -57,59 +60,85 @@ from .mhc import HcPost, HcPre
 if TYPE_CHECKING:
     from torchtitan.models.common.moe import MoE
 
-    from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import AttentionMetadataMap
+    from torchtitan_npu.models.common.attention_metadata import AttentionMetadataMap
 
     from .attention import Attention
     from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
 
 
-def _causal_pairs(document_lengths: list[int], ratio: int, *, limit: int | None = None) -> int:
-    """Sum capped, causally complete KV blocks over the queries of each document."""
-    pairs = 0
-    for length in document_lengths:
-        blocks = length // ratio
-        if limit is not None:
-            blocks = min(blocks, limit)
-        # Block j first becomes visible at query position ratio * j (one-based).
-        pairs += blocks * (length + 1) - ratio * blocks * (blocks + 1) // 2
-    return pairs
+@dataclass(frozen=True, kw_only=True, slots=True)
+class DeepSeekV41Metadata:
+    """The packed row's frames, built by the attention backends' config.
 
+    Upstream's pair of cumulative boundaries -- ``cu_seq_q`` for the queries and ``cu_seq_k`` for
+    the keys this entry addresses -- plus one :class:`KernelFrame` per addressed tensor (the
+    queries, the sliding-window keys and, for a geometry that pools, the compressed keys) and the
+    key stream's own positions.  ``cu_seq_k`` is the **pool grid**: an entry belongs to one
+    compression ratio (the metadata map key carries it), so the backend that builds the entry pools
+    the row there and no consumer divides by its ratio at call time. Ratios 0 and 1 keep
+    ``cu_seq_k == cu_seq_q``.
 
-@dataclass(kw_only=True, slots=True)
-class DeepSeekV41Metadata(DeepSeekV4Metadata):
-    """The V4.1 stack's row: V4's contract, plus a refusal its reference core states.
-
-    V4.1 pools at 0, 1 and 2, so ``cmp_k`` is present whenever the geometry addresses a compressed
-    axis and absent for a window-only one -- the frame, not a separate boundary pair, is what says
-    which.  The reference core hands one grid to both sides of the attention, so it cannot describe
-    a rank-local row; a context-parallel run stops here before any layer executes.
+    A vendor backend extends this entry with the records its own kernels launch (the AscendC
+    entry adds ``aicpu_metadata``); the frames belong here, because they describe the tensors
+    rather than any kernel's operator outputs.  A kernel that cannot read a frame as stated --
+    arch22's TND kernels ignore ``seqused`` and anchor their mask at the frame's end -- restates it
+    at its own call site (``override/a3_workaround.py``) rather than here.
     """
 
-    def _local_compressor_boundaries(self, width: int, rank: int) -> None:
-        # V4.1 pools directly from its compressed-key frame.
-        return None
+    cu_seq_q: torch.Tensor
+    """Packed document boundaries of the row (``int32``, ``n_documents + 1``): the offsets
+    Attention Gym's ``gather_attn`` takes as ``cu_seqlens`` and the kernels as ``cu_seqlens_*``."""
 
-    @staticmethod
-    def prepare_cp_metadata(
-        attention_metadata: DeepSeekV4Metadata,
-        *,
-        permutation: torch.Tensor | None,
-    ) -> DeepSeekV4Metadata:
-        """Refuse context parallel: only the fused stack has a rank-local form.
+    cu_seq_k: torch.Tensor
+    """The key side's boundaries this entry addresses: the row's own for a layer that does not
+    pool, its ``compress_ratio``-folded grid for one that does.  Precomputed by the backend that
+    knows the ratio, so the core reads a boundary set instead of dividing one per layer."""
 
-        The row is the whole packed sequence, and this core hands one grid to both sides of the
-        attention, so a rank that holds a chunk has no metadata it could attend with.  A CP run
-        therefore stops here, before any layer runs, and the fused metadata (``AscV41Metadata``)
-        overrides this with the frames and AI_CPU metadata built from the rank's own chunks.
-        """
-        del attention_metadata, permutation
-        raise ValueError(
-            "the V4.1 reference stack does not support context parallel: it hands one grid to "
-            "both sides of the attention, so it cannot describe a rank-local row. Enable the "
-            "fused stack (override.deepseek_v4_1.sparse_attn.asc and "
-            "override.deepseek_v4_1.lightning_indexer.asc) to run with "
-            "--parallelism.context-parallel-degree."
+    position_k: torch.Tensor
+    """The key stream's own document-relative positions (``[B, C]``, ``C`` the row under one degree).
+
+    The queries rotate at the positions carried beside the input, which are the query frame's by
+    construction, so the entry states only the other side: the stream the key projections read.
+    They are the document-relative positions of the input to the compressor.
+    """
+
+    ratio: int
+    """The compression ratio this entry describes; every consumer grids this ratio."""
+
+    q: KernelFrame
+    """The query frame: the row's boundaries at one degree, this rank's chunks under CP."""
+
+    swa_k: KernelFrame
+    """The sliding-window keys' frame: the whole row at every degree, with ``seqused`` the
+    per-document reach."""
+
+    cmp_k: KernelFrame | None
+    """The compressed pool's frame (``None`` for a geometry that does not pool)."""
+
+
+register_dataclass(DeepSeekV41Metadata, serialized_type_name=f"{DeepSeekV41Metadata.__module__}.DeepSeekV41Metadata")
+
+
+def build_v41_frames(
+    cu_seq_q: torch.Tensor,
+    cu_seq_k: torch.Tensor,
+    ratio: int,
+) -> tuple[KernelFrame, KernelFrame, KernelFrame | None]:
+    """The row's frames: boundary differences as the prefixes, the pool folded at this ratio."""
+    seqused = torch.diff(cu_seq_q).to(torch.int32)
+    q = KernelFrame(cu_seqlens=cu_seq_q, seqused=seqused)
+    swa_k = KernelFrame(cu_seqlens=cu_seq_q, seqused=seqused)
+    cmp_k = None
+    if ratio > 0:
+        cmp_k = KernelFrame(
+            cu_seqlens=cu_seq_k,
+            seqused=(seqused // ratio).to(torch.int32),
+            # A ratio of one addresses the row itself: the axis is not folded, so there is no
+            # trailing group and the frame keeps ``residual`` unset.  A3's kernels take zeros
+            # for it; A5's reject a value, so the frame's ``None`` passes through.
+            residual=None if ratio == 1 else (seqused % ratio).to(torch.int32),
         )
+    return q, swa_k, cmp_k
 
 
 class DeepSeekV41TransformerBlock(TransformerBlock):
@@ -120,7 +149,7 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         # Redeclared with the V4.1 types so config builders can reach the fields the
         # sharding and MTP helpers need.
         attention: Attention.Config  # pyrefly: ignore [bad-override]
-        moe: MoE.Config  # pyrefly: ignore [bad-override]
+        feed_forward: MoE.Config  # pyrefly: ignore [bad-override]
         hc_attn_pre: HcPre.Config
         hc_ffn_pre: HcPre.Config
         hc_post: HcPost.Config
@@ -133,11 +162,16 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         self.attention = cfg.attention.build()
         self.attention_norm = cfg.attention_norm.build()
         self.ffn_norm = cfg.ffn_norm.build()
-        self.moe = cfg.moe.build()
+        self.feed_forward = cfg.feed_forward.build()
         self.hc_attn_pre = cfg.hc_attn_pre.build()
         self.hc_ffn_pre = cfg.hc_ffn_pre.build()
         self.hc_post = cfg.hc_post.build()
         self.engram = cfg.engram.build() if cfg.engram is not None else None
+        self._remat_encode_optional_outputs = False
+
+    def configure_remat_regions(self, save_patterns, recompute_patterns=()):
+        super().configure_remat_regions(save_patterns, recompute_patterns)
+        self._remat_encode_optional_outputs = True
 
     def forward(
         self,
@@ -154,6 +188,8 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
         candidates: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
         engram_token_history: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominator: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -185,20 +221,34 @@ class DeepSeekV41TransformerBlock(TransformerBlock):
             topk_indices=topk_indices,
             topk_scores=topk_scores,
             candidates=candidates,
+            aux_loss_denominator=aux_loss_denominator,
+            padding_mask_T=padding_mask,
         )
+        remat.recompute_needs_tensor(x)
         x = self.hc_post(x, residual, post, comb)
 
         residual = x
         x, ffn_pre, post, comb = self.hc_ffn_pre(x, attn_pre)
-        x = self.moe(self.ffn_norm(x), image_mask=image_mask)
+        x = self.feed_forward(
+            self.ffn_norm(x),
+            image_mask=image_mask,
+            padding_mask_T=padding_mask,
+            aux_loss_denominator=aux_loss_denominator,
+        )
+        remat.recompute_needs_tensor(x)
         x = self.hc_post(x, residual, post, comb)
-        return x, ffn_pre, cmp_k, idx_k, topk_indices, topk_scores, candidates
+        outputs = (x, ffn_pre, cmp_k, idx_k, topk_indices, topk_scores, candidates)
+        if self._remat_encode_optional_outputs:
+            # torch_remat's checkpoint boundary only accepts tensors. Attention
+            # carry tensors have rank >= 2, so a scalar bool marks an absent slot.
+            return tuple(value if value is not None else x.new_zeros((), dtype=torch.bool) for value in outputs)
+        return outputs
 
 
 def _layer_attention_metadata(attention_metadata: AttentionMetadataMap, layer: nn.Module) -> DeepSeekV41Metadata:
     """The metadata one layer reads: its own map entry, keyed by its backend.
 
-    Upstream #4897 hands every layer the metadata its own attention backend named, which is what
+    Upstream #4897 hands every layer the entry its own attention backend named, which is what
     lets one stack carry several backends -- or, with a geometry key, several geometries of one
     backend -- at once.  The key is the layer's own, so a missing entry means the config built
     no metadata for a backend the layer runs: a failure, not a reason to hand the layer another
@@ -213,60 +263,7 @@ def _layer_attention_metadata(attention_metadata: AttentionMetadataMap, layer: n
     return cast("DeepSeekV41Metadata", metadata)
 
 
-# The two ports that, together, make V4.1's fused attention: the core emits the indexer's
-# teacher on ``topk_scores``' gradient and the selector consumes it.  Both gates below read
-# the override list a run requests -- the config stage runs before ``apply_overrides``
-# installs them, so the request is what this stage has.
-_FUSED_ATTENTION_OVERRIDES = (
-    "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
-    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
-)
-
-
-def _requested_fused_attention(override) -> tuple[bool, bool]:
-    """``(fused core, fused selector)``, as the run's overrides request them."""
-    requested = {entry if isinstance(entry, str) else entry[0] for entry in override.imports or ()}
-    core, selector = _FUSED_ATTENTION_OVERRIDES
-    return core in requested, selector in requested
-
-
-def _check_indexer_teacher_pair(fused_core: bool, fused_selector: bool) -> None:
-    """The fused indexer teacher is a pair: one port emits it, one consumes it.
-
-    ``topk_scores`` is carried only between the two kernel backwards.  The emitting port
-    writes the raw teacher on ``topk_scores``' gradient; the consuming selector is the only
-    thing that ever reads that edge.  Fusing one side alone therefore breaks the objective --
-    silently, since neither half raises on its own -- so the mismatch is rejected here instead
-    of being discovered from a flat training curve.
-
-    Neither half is a usable fallback:
-
-    - InnerIndexer without the fused core: ``topk_scores``' gradient is ``None``, so SLIKG
-      returns zero gradient and the indexer never updates.
-    - Fused core without the fused selector: the reference selector does pick the teacher up
-      off that edge, but it applies attention-level marginals to summed per-head indexer
-      logits.  The two sides are not the same quantity, so the resulting training signal is
-      wrong rather than merely different.
-
-    The check reads the *requested* overrides rather than the attention they install, because
-    the request is what this stage has -- and renaming a port means renaming it here too.
-    """
-    if fused_core == fused_selector:
-        return
-    if fused_core:
-        active, missing = "sparse_attn.asc", "lightning_indexer.asc"
-        consequence = "the reference selector would take the teacher onto summed per-head logits"
-    else:
-        active, missing = "lightning_indexer.asc", "sparse_attn.asc"
-        consequence = "topk_scores would carry no teacher"
-    raise ValueError(
-        f"A fused V4.1 attention core and a fused selector must be enabled together: {active} is "
-        f"active without {missing}, so {consequence} and the indexer cannot be trained correctly. "
-        "Enable both or neither. See torchtitan_npu/override/README.md#deepseek-v41."
-    )
-
-
-class DeepSeekV41Model(Decoder):
+class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
     """DeepSeek-V4.1 text backbone: CSA2 policy over the packed varlen contract.
 
     No MTP depths, no vision tower, no modality input: the stack consumes tokens,
@@ -275,16 +272,45 @@ class DeepSeekV41Model(Decoder):
     built and whether an ``image_mask`` reaches the blocks.
     """
 
+    supports_pipeline_parallel = False
+
+    def parallelize(self, **kwargs):
+        from .parallelize import validate_deepseek_v4_1_parallelism
+
+        parallelism = kwargs["parallelism"]
+        validate_deepseek_v4_1_parallelism(self.config, training=kwargs.get("training"), parallelism=parallelism)
+        if getattr(parallelism, "disable_expert_replication", False):
+            from .engram.host import HostEngramTable
+
+            for module in self.modules():
+                if isinstance(module, HostEngramTable) and module.shard_over_efsdp:
+                    module._shard_over_dp_replicate = True
+        return super().parallelize(**kwargs)
+
+    @classmethod
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context):
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+        from torchtitan.models.common.moe import register_moe_load_balancing_hook
+
+        from .peft_adapter import is_lora_parameter
+
+        if not any(is_lora_parameter(name) for model in model_parts for name, _ in model.named_parameters()):
+            register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+        register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
+
+    def apply_model_compile(self, model_compile):
+        from .parallelize import _apply_compile_v4_1
+
+        _apply_compile_v4_1(self, compile_config=model_compile)
+
+    def _apply_fsdp(self, **kwargs):
+        from .parallelize import apply_deepseek_v4_1_fsdp
+
+        apply_deepseek_v4_1_fsdp(self, **kwargs)
+
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
-        # Whether this stack can run under context parallelism: the text stack is the one
-        # the CP layout is being built for, and the multimodal config overrides this to
-        # ``False`` until the vision path has a CP story.
-        #
-        # The flag lives on the config because the gate that reads it runs on the config
-        # tree, before any module exists.
-        accepts_context_parallel: ClassVar[bool] = True
-
+        _supports_disable_expert_replication: ClassVar[bool] = True
         n_layers: int
         hc_mult: int = 4
         compress_ratios: tuple[int, ...]
@@ -293,179 +319,12 @@ class DeepSeekV41Model(Decoder):
         candidate_source_layer: int = 20
         candidate_topk_blocks: int = 2048
         candidate_block_size: int = 8
+        fp32_param_patterns: tuple[str, ...] = ()
+        """Parameter name patterns retained in FP32 under FSDP mixed precision."""
 
-        def update_from_config(self, *, config, **kwargs):
-            parallelism = config.parallelism
-            if parallelism.tensor_parallel_degree != 1:
-                raise NotImplementedError("DeepSeek V4.1 currently supports TP=1 only")
-            pp = parallelism.pipeline_parallel_degree
-            if pp != 1:
-                raise NotImplementedError(f"DeepSeek V4.1 does not support pipeline parallelism; got PP={pp}")
-            # compile (aot_eager / inductor) is supported: the cross-layer
-            # state is threaded explicitly and the sparse core is the
-            # traceable gather_attn reference implementation.
-            fused_core, fused_selector = _requested_fused_attention(config.override)
-            _check_indexer_teacher_pair(fused_core, fused_selector)
-            self._check_batch_size_contract(config, parallelism, fused_core)
-            self._check_context_parallel(parallelism.context_parallel_degree, fused_core, fused_selector)
-            Decoder.Config.update_from_config(self, config=config, **kwargs)
-
-            if len(self.compress_ratios) != self.n_layers:
-                raise ValueError(
-                    f"compress_ratios must match n_layers ({self.n_layers}), got {len(self.compress_ratios)}"
-                )
-
-            self._update_rope_lengths(config)
-            self._validate_engram_configs(config, parallelism)
-
-            from .sharding import set_deepseek_v4_1_sharding_config
-
-            set_deepseek_v4_1_sharding_config(
-                self,
-                enable_sp=parallelism.enable_sequence_parallel,
-                enable_ep=parallelism.expert_parallel_degree > 1,
-            )
-            if parallelism.context_parallel_degree > 1:
-                from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelConverter
-
-                ContextParallelConverter.Config().build().convert(self)
-
-        def _check_batch_size_contract(self, config, parallelism, fused_core) -> None:
-            if parallelism.context_parallel_degree > 1 and config.training.local_batch_size != 1:
-                raise ValueError(
-                    "DeepSeek V4.1 requires local_batch_size=1 when context parallelism is enabled; "
-                    f"got CP={parallelism.context_parallel_degree}, "
-                    f"local_batch_size={config.training.local_batch_size}"
-                )
-            if config.training.local_batch_size > 1:
-                quant = config.extension.quantization
-                if quant.enable_quantized_training and (
-                    quant.enable_sparse_attention_quantization or quant.li_quantization
-                ):
-                    raise ValueError("V4.1 quantized sparse attention and QLI/QSLI require local_batch_size=1")
-            if config.training.local_batch_size > 1 and not fused_core:
-                # The reference core hands attn-gym packed offsets for a batch-one row, and
-                # its selector's distillation pass squeezes the batch axis.  Multi-row
-                # batches are therefore only defined on the fused stack, which flattens the
-                # rows into one TND frame.
-                raise NotImplementedError(
-                    "DeepSeek V4.1 supports local_batch_size>1 on the fused attention only: "
-                    "request override.deepseek_v4_1.sparse_attn.asc and "
-                    "override.deepseek_v4_1.lightning_indexer.asc, or set "
-                    "training.local_batch_size=1."
-                )
-
-        def _update_rope_lengths(self, config) -> None:
-            if not hasattr(config, "training"):
-                return
-            seq_len = config.training.seq_len
-            for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
-                setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
-
-        def _validate_engram_configs(self, config, parallelism) -> None:
-            engram_configs = [layer.engram for layer in self.layers if layer.engram is not None]
-            ep_degree = max(1, parallelism.expert_parallel_degree)
-            for engram_cfg in engram_configs:
-                table_cfg = engram_cfg.table
-                if (
-                    table_cfg.require_token_id_map
-                    and table_cfg.token_id_map_path is None
-                    and table_cfg.tokenizer_path is None
-                ):
-                    if config.hf_assets_path is None:
-                        raise ValueError(
-                            "Engram tokenizer compression is required, but neither "
-                            "table.token_id_map_path nor hf_assets_path is configured."
-                        )
-                    table_cfg.tokenizer_path = os.path.join(config.hf_assets_path, "tokenizer.json")
-                if table_cfg.num_embeddings % ep_degree != 0:
-                    raise ValueError(
-                        f"Engram physical table size ({table_cfg.num_embeddings}) must "
-                        f"be divisible by EP degree ({ep_degree}). Increase "
-                        "EngramArgs.table_padding_multiple without changing it "
-                        "between checkpoints."
-                    )
-
-        def _check_context_parallel(self, context_parallel_degree: int, fused_core: bool, fused_selector: bool) -> None:
-            """Reject a CP degree this stack cannot run.
-
-            Context parallelism requires the fused attention: the sharded frames describe this
-            rank's query chunks while the KV frames stay the gathered row, and the fused core
-            and selector are the consumers that read that difference (``seqused``).  A
-            torch-native core or selector grids the row instead -- silently, since every shape
-            still fits -- so a run that does not ask for both ports is rejected.
-
-            The multimodal stack cannot be sharded at all, so its config overrides
-            :attr:`accepts_context_parallel`; reading the class attribute rather than branching
-            on the config class keeps that half one line and lets the text stack reach the rest.
-            """
-            if context_parallel_degree == 1:
-                return
-            if not type(self).accepts_context_parallel:
-                raise NotImplementedError(
-                    "DeepSeek V4.1 rejects context parallelism on the multimodal stack; "
-                    f"got CP={context_parallel_degree}"
-                )
-            missing = [
-                name
-                for name, requested in zip(_FUSED_ATTENTION_OVERRIDES, (fused_core, fused_selector), strict=True)
-                if not requested
-            ]
-            if missing:
-                raise ValueError(
-                    "DeepSeek V4.1 runs context parallelism on the fused stack only: this run "
-                    f"does not request {', '.join(missing)}. Request both "
-                    "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc and "
-                    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc, or run with "
-                    f"context_parallel_degree=1 (got CP={context_parallel_degree}). See "
-                    "torchtitan_npu/override/README.md#deepseek-v41."
-                )
-
-        def attention_flops_for_documents(self, document_lengths: list[int]) -> int:
-            """Count logical attention and Indexer FLOPs for a packed token sequence."""
-
-            @cache
-            def count_pairs(ratio: int, limit: int | None) -> int:
-                return _causal_pairs(document_lengths, ratio, limit=limit)
-
-            flops = 0
-            sparse_flops_per_pair = 0
-            scores_need_grad = False
-            # Attribute each Reuse layer's sparse attention and score-gradient
-            # demand to the preceding Full or Reindex layer that selected its KV.
-            for layer in reversed(self.layers):
-                attention = layer.attention
-                inner = attention.inner_attention
-                attention_flops_per_pair = 12 * attention.n_heads * attention.head_dim
-                flops += attention_flops_per_pair * count_pairs(1, inner.window_size)
-                ratio = attention.compress_ratio
-                if ratio == 0:
-                    continue
-
-                sparse_flops_per_pair += attention_flops_per_pair
-                scores_need_grad |= inner.aux_loss is not None
-                indexer = attention.indexer
-                if indexer.mode is IndexerMode.REUSE:
-                    continue
-
-                # Count the configured logical candidate pool, including for
-                # backends that score a wider prefix before applying the mask.
-                inner_indexer = indexer.inner_indexer
-                candidate_limit = None
-                topk = indexer.index_topk
-                if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
-                    candidate_limit = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
-                    topk = min(topk, candidate_limit)
-
-                topk_pairs = count_pairs(ratio, topk)
-                flops += sparse_flops_per_pair * topk_pairs
-                index_dim = indexer.num_index_heads * indexer.index_head_dim
-                flops += 2 * index_dim * count_pairs(ratio, candidate_limit)
-                if scores_need_grad:
-                    flops += 4 * index_dim * topk_pairs
-                sparse_flops_per_pair = 0
-                scores_need_grad = False
-            return flops
+        def __post_init__(self) -> None:
+            if len(self.compress_ratios) != self.n_layers or len(self.layers) != self.n_layers:
+                raise ValueError(f"layers and compress_ratios must match n_layers ({self.n_layers})")
 
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             """Estimate V4.1 model FLOPs per token using TorchTitan's MFU convention.
@@ -474,34 +333,64 @@ class DeepSeekV41Model(Decoder):
             dense ``6P`` term. Hierarchical Reindex is charged for logical candidate
             work rather than eager-reference overcompute.
             """
-            from torchtitan.models.utils import get_moe_model_nparams_and_flops
+            from typing import cast
+
+            from torchtitan.models.common.flops import get_nparams_and_active_nparams
 
             deepseek_v4_1_model = cast("DeepSeekV41Model", model)
             first_attention = self.layers[0].attention
-            head_dims = 2 * first_attention.head_dim
-            nparams, num_flops_per_token = get_moe_model_nparams_and_flops(
-                self,
-                deepseek_v4_1_model,
-                first_attention.n_heads,
-                head_dims,
-                seq_len,
+            excluded = []
+            for layer in deepseek_v4_1_model.layers.values():
+                engram = cast("DeepSeekV41TransformerBlock", layer).engram
+                if engram is not None:
+                    excluded.append(engram.table)
+            excluded.extend(
+                getattr(deepseek_v4_1_model, name, None) for name in ("vision_encoder", "image_marker_embeddings")
             )
-
-            engram_table_nparams = sum(
-                layer.engram.table.weight.numel()  # pyrefly: ignore [missing-attribute]
-                for layer in deepseek_v4_1_model.layers.values()
-                if layer.engram is not None
+            nparams, active_nparams = get_nparams_and_active_nparams(
+                deepseek_v4_1_model, modules_excluded_from_active_params=excluded
             )
-            num_flops_per_token -= 6 * engram_table_nparams
+            num_flops_per_token = 6 * active_nparams
 
-            num_flops_per_token -= 6 * len(self.layers) * first_attention.n_heads * head_dims * seq_len
-            num_flops_per_token += self.attention_flops_for_documents([seq_len]) // seq_len
+            for layer in self.layers:
+                attention = layer.attention
+                num_flops_per_token += (
+                    6
+                    * attention.n_heads
+                    * (2 * attention.head_dim)
+                    * min(seq_len, attention.inner_attention.window_size)
+                )
+
+                if attention.compress_ratio > 0:
+                    compressed_seq_len = seq_len // attention.compress_ratio
+                    num_flops_per_token += (
+                        6
+                        * attention.n_heads
+                        * (2 * attention.head_dim)
+                        * min(attention.indexer.index_topk, compressed_seq_len)
+                    )
+
+                    indexer = attention.indexer
+                    if indexer.mode is not IndexerMode.REUSE:
+                        indexer_seq_len = compressed_seq_len
+                        # The pool's geometry lives on the inner_indexer -- the one node that
+                        # builds or searches it -- so the estimate is read off the same
+                        # config the layers read it from and cannot drift from it.  The
+                        # positivity test is the kernels' own, matching the module's
+                        # ``InnerIndexer.has_candidate_pool``.
+                        inner_indexer = indexer.inner_indexer
+                        if indexer.mode is IndexerMode.REINDEX and inner_indexer.candidate_topk_blocks > 0:
+                            # MFU counts the model's bounded candidate search, not
+                            # wider eager-reference scoring that is masked afterwards.
+                            candidate_seq_len = inner_indexer.candidate_topk_blocks * inner_indexer.candidate_block_size
+                            indexer_seq_len = min(indexer_seq_len, candidate_seq_len)
+
+                        num_flops_per_token += 6 * indexer.num_index_heads * indexer.index_head_dim * indexer_seq_len
             return nparams, num_flops_per_token
 
     def __init__(self, config: Config):
         super().__init__(config)
         cfg = config
-        self.lora_config = getattr(config, "lora", None)
         self.hc_mult = cfg.hc_mult
         self.compress_ratios = tuple(cfg.compress_ratios)
         self.engram_history_size = max(
@@ -509,70 +398,23 @@ class DeepSeekV41Model(Decoder):
             default=0,
         )
 
-    def preprocess_inputs(
-        self,
-        input_dict: dict[str, torch.Tensor],
-        labels: torch.Tensor,
-        *,
-        parallel_dims,
-        device,
-        parallelism,
-        **kwargs,
-    ):
-        """Build Engram's per-row token history, then run the shared seam.
-
-        Engram hashes a token against the ``engram_history_size`` tokens before it *inside its
-        document*.  Under context parallel those predecessors are not one window of the row: rank
-        ``r`` holds chunk ``r`` of every document, so ``[lo - H, lo)`` of the global row is
-        another document's tail, and one window cannot state a different set of predecessors per
-        row.  They are built as ``[B, C, H]`` -- distance ``d`` is the ``d``-th token back for
-        each of *this rank's* rows -- from the row the shard started from, and the metadata's own
-        ``positions`` do the document mask, so a row whose document starts sooner reads none of
-        them.  At one degree there is nothing to build: the model's row is its local rows.
-
-        The history is gathered after the shard because the rows it describes are the shard's:
-        ``_cp_shard`` leaves the token order it applied on the decoder, so this reads that order
-        instead of deriving a second one from the row.
-        """
-        inputs, labels, extra_kwargs = super().preprocess_inputs(  # pyrefly: ignore [not-callable]
-            input_dict,
-            labels,
-            parallel_dims=parallel_dims,
-            device=device,
-            parallelism=parallelism,
-            **kwargs,
-        )
-        if self.engram_history_size and parallel_dims.cp_enabled:
-            permutation = getattr(self, "_cp_permutation", None)
-            if permutation is None:
-                raise ValueError("Engram's token history reads the shard's order: run with a document layout")
-            extra_kwargs["engram_token_history"] = self._engram_row_history(
-                input_dict["input"],
-                permutation,
-                parallel_dims.get_mesh("cp"),
-            )
-        return inputs, labels, extra_kwargs
-
-    def _engram_row_history(self, tokens: torch.Tensor, permutation: torch.Tensor, cp_mesh) -> torch.Tensor:
-        """Each of this rank's rows' predecessors (``[B, C, H]``, one distance per slot).
-
-        The permutation states which row of the whole row each local row is, so a local row's
-        predecessor is the row before it in its document, which the permutation has already placed
-        the right number of slots earlier.  Nothing moves, and no rank sees another rank's rows.
-        """
-        width = tokens.shape[1] // cp_mesh.size()
-        cp_rank = cp_mesh.get_local_rank()
-        local_rows = permutation.reshape(-1)[cp_rank * width : (cp_rank + 1) * width]
-        history = torch.empty(
-            (tokens.shape[0], width, self.engram_history_size),
-            dtype=tokens.dtype,
-            device=tokens.device,
-        )
-        for distance in range(1, self.engram_history_size + 1):
-            # A row with fewer than ``distance`` predecessors in its document has none; clamping
-            # keeps the gather in range and the metadata's positions mask the value out.
-            history[:, :, distance - 1] = tokens[:, (local_rows - distance).clamp(min=0)]
-        return history
+        # A Reuse objective trains the last selection. Reindex selections train the
+        # keys from the last Full layer. Resolve those consumers before FSDP wraps
+        # blocks, so unused outputs cannot materialize zero parameter gradients.
+        scores_need_grad = keys_need_grad = False
+        for layer in reversed(tuple(self.layers.values())):
+            attention = cast("Attention", layer.attention)
+            indexer = getattr(attention, "indexer", None)
+            if indexer is None:
+                continue
+            scores_need_grad |= attention.compress_ratio > 0 and attention.inner_attention.aux_loss is not None
+            if indexer.mode is not IndexerMode.REUSE:
+                indexer.scores_need_grad = scores_need_grad
+                keys_need_grad |= scores_need_grad
+                scores_need_grad = False
+            if indexer.mode is IndexerMode.FULL:
+                indexer.keys_need_grad = keys_need_grad
+                keys_need_grad = False
 
     def _embedded_inputs(
         self,
@@ -603,8 +445,13 @@ class DeepSeekV41Model(Decoder):
         input_embeds: torch.Tensor | None = None,
         image_mask: torch.Tensor | None = None,
         engram_token_history: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
     ):
-        """V4.1 forward with Single-Pass mHC.
+        """V4.1 forward with Single-Pass mHC on a folded token stream.
+
+        Embeddings are ``[T, D]``; each block carries residual branches
+        ``[T, hc, D]`` and input-mixing coefficients ``[T, hc]``.
 
         The cross-layer attention state is threaded through the stack as ordinary local
         variables: an attention source layer returns the tensors it produced, and every
@@ -612,13 +459,13 @@ class DeepSeekV41Model(Decoder):
         modality input: it is ``None`` on the text stack, which never has one, and the
         multimodal stack hands it the mask it derives from ``token_types``.
 
-        ``attention_metadata`` is the seam's per-layer map -- one metadata per distinct
-        attention-backend key, built once per microbatch -- and every layer reads the one its own
-        backend named.
+        ``attention_metadata`` is the seam's per-layer map -- one entry per distinct
+        attention-backend key, built once per microbatch -- and every layer reads the entry
+        its own backend named.
         """
         hidden = self._embedded_inputs(tokens, input_embeds=input_embeds)
         input_ids = tokens.detach().long()
-        hidden = hidden.unsqueeze(2).repeat(1, 1, self.hc_mult, 1)
+        hidden = hidden.unsqueeze(1).repeat(1, self.hc_mult, 1)
 
         pre_mix = HcPre.identity_pre_mix(hidden, self.hc_mult)
         cmp_k: torch.Tensor | None = None
@@ -648,7 +495,14 @@ class DeepSeekV41Model(Decoder):
                 candidates=candidates,
                 image_mask=image_mask,
                 engram_token_history=engram_token_history,
+                padding_mask=padding_mask,
+                aux_loss_denominator=None if aux_loss_denominators is None else aux_loss_denominators[0],
             )
+            if layer._remat_encode_optional_outputs:
+                cmp_k, idx_k, topk_indices, topk_scores, candidates = (
+                    None if value.ndim == 0 and value.dtype == torch.bool else value
+                    for value in (cmp_k, idx_k, topk_indices, topk_scores, candidates)
+                )
 
         # The stack has no learned output head: it collapses with the last block's
         # attention-input coefficients.
@@ -672,10 +526,6 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV41Model.Config):
-        # Context parallelism is defined for the text stack; the vision path has no CP
-        # contract yet, so the multimodal stack keeps rejecting it.
-        accepts_context_parallel: ClassVar[bool] = False
-
         # Required rather than optional: a config with neither is the text stack, and
         # that is a different class.
         vision_encoder: DeepSeekV41VisionEncoder.Config
@@ -686,12 +536,35 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         self.vision_encoder = config.vision_encoder.build()
         self.image_marker_embeddings = config.image_marker_embeddings.build()
 
+    def preprocess_inputs(self, input_dict, *, parallelism_context, parallelism, **kwargs):
+        # The decoder seam annotates its own inputs; the vision inputs have their
+        # own DP-local layout and must be handled by the multimodal model.
+        vision_names = ("pixel_values", "image_grid", "image_feature_indices", "token_types")
+        vision_inputs = {name: input_dict[name] for name in vision_names if name in input_dict}
+        decoder_inputs = {name: value for name, value in input_dict.items() if name not in vision_inputs}
+        inputs, labels, extra_kwargs, loss_kwargs = super().preprocess_inputs(
+            decoder_inputs, parallelism_context=parallelism_context, parallelism=parallelism, **kwargs
+        )
+        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+        from torchtitan.models.common.decoder_sharding import token_id_placement
+        from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
+
+        vision_layout = multimodal_input_sharding()["pixel_values"]
+        annotate_input_spmd_types(
+            parallelism_context,
+            vision_inputs,
+            {
+                "pixel_values": vision_layout,
+                "image_grid": vision_layout,
+                "image_feature_indices": token_id_placement(),
+                "token_types": token_id_placement(),
+            },
+        )
+        extra_kwargs.update(vision_inputs)
+        return inputs, labels, extra_kwargs, loss_kwargs
+
     def apply_activation_checkpointing_extensions(self, policy) -> None:
         """Apply the shared AC policy to the V4.1 vision blocks.
-
-        Called by ``parallelize_deepseek_v4_1`` only for this class: the text stack has no
-        extension blocks -- every block is a decoder layer the policy already walks -- so
-        a no-op there would exist only to be dispatched to.
 
         ``_wrap_block`` is private because the pinned torchtitan exposes no public hook
         for wrapping a block that is not part of a ``Decoder`` layer list.
@@ -702,23 +575,19 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
                 policy._wrap_block(block, base_fqn=f"vision_encoder.blocks.{name}"),
             )
 
-    def apply_fsdp_extensions(self, *, dp_mesh, training, parallelism, parallel_dims) -> None:
-        """FSDP-wrap the V4.1 vision tower before the shared decoder wrapper.
-
-        Called by ``parallelize_deepseek_v4_1`` only for this class: a text stack has no
-        submodule the shared decoder wrapper would miss.
-        """
+    def apply_fsdp_extensions(self, *, dp_mesh, dp_mesh_dims, training, parallelism, parallelism_context) -> None:
+        """FSDP-wrap the V4.1 vision tower before the shared decoder wrapper."""
         from torchtitan.config import TORCH_DTYPE_MAP
+        from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
 
-        from torchtitan_npu.extensions.torchtitan.distributed.fsdp import apply_fsdp_to_vision_encoder
-
-        apply_fsdp_to_vision_encoder(
+        apply_fsdp_to_multimodal_encoder(
             self.vision_encoder,
             dp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
             param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
             reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
             reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallel_dims.pp_enabled,
+            pp_enabled=parallelism_context.pp_enabled,
             cpu_offload=training.enable_cpu_offload,
         )
 
@@ -731,6 +600,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         image_grid: torch.Tensor | None = None,
         image_feature_indices: torch.Tensor | None = None,
         token_types: torch.Tensor | None = None,
+        image_patch_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return ``(embeddings, image_mask)`` for one forward.
 
@@ -753,6 +623,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
             image_grid=image_grid,
             image_feature_indices=image_feature_indices,
             token_types=token_types,
+            image_patch_indices=image_patch_indices,
         ), image_mask
 
     def _scatter_visual_features(
@@ -763,6 +634,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         image_grid: torch.Tensor,
         image_feature_indices: torch.Tensor,
         token_types: torch.Tensor | None,
+        image_patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the tower and write its features into the token embeddings."""
         from .vision.data import scatter_image_features
@@ -772,9 +644,12 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         if image_grid.ndim == 3:
             image_grid = image_grid.flatten(0, 1)
         hidden = self.tok_embeddings(tokens)
-        visual = self.vision_encoder(pixel_values, image_grid)
         if token_types is not None:
             hidden = self.image_marker_embeddings(hidden, token_types)
+        visual = self.vision_encoder(pixel_values, image_grid, patch_indices=image_patch_indices)
+        if image_patch_indices is not None:
+            features = visual.index_select(0, image_feature_indices.clamp_min(0)).to(hidden.dtype)
+            return torch.where(image_feature_indices.unsqueeze(-1) >= 0, features, hidden)
         ratio = self.vision_encoder.aligner.downsample_ratio
         counts = ((image_grid[:, 0].to(torch.long) + ratio - 1) // ratio) * (
             (image_grid[:, 1].to(torch.long) + ratio - 1) // ratio
@@ -800,6 +675,9 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         image_feature_indices: torch.Tensor | None = None,
         token_types: torch.Tensor | None = None,
         input_embeds: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+        image_patch_indices: torch.Tensor | None = None,
     ):
         """The text forward plus the modality inputs the vision tower consumes.
 
@@ -807,18 +685,106 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         the stack understands, so the rest of the forward -- the cross-layer state
         thread, the mHC collapse and the head -- is the inherited implementation.
         """
-        embeds, image_mask = self._modality_inputs(
-            tokens,
-            input_embeds=input_embeds,
-            pixel_values=pixel_values,
-            image_grid=image_grid,
-            image_feature_indices=image_feature_indices,
-            token_types=token_types,
-        )
+        from torchtitan.distributed.spmd_types import spmd_local_context
+
+        # Images and their grids are independent on each data-parallel rank.
+        with spmd_local_context("dp"):
+            embeds, image_mask = self._modality_inputs(
+                tokens,
+                input_embeds=input_embeds,
+                pixel_values=pixel_values,
+                image_grid=image_grid,
+                image_feature_indices=image_feature_indices,
+                token_types=token_types,
+                image_patch_indices=image_patch_indices,
+            )
         return super().forward(
             tokens,
             positions,
             attention_metadata=attention_metadata,
             input_embeds=embeds,
             image_mask=image_mask,
+            padding_mask=padding_mask,
+            aux_loss_denominators=aux_loss_denominators,
         )
+
+
+class _GraphTrainerDeepSeekV41Model(GraphTrainerModel):
+    def parallelize(self, **kwargs):
+        from .parallelize import parallelize_graph_trainer_deepseek_v4_1
+
+        with kwargs["parallelism_context"].activate_spmd():
+            return parallelize_graph_trainer_deepseek_v4_1(self, **kwargs)
+
+
+class GraphTrainerDeepSeekV41Model(_GraphTrainerDeepSeekV41Model, DeepSeekV41Model):
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV41Model.Config):
+        _supports_disable_expert_replication: ClassVar[bool] = False
+
+
+class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, DeepSeekV41MultimodalModel):
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV41MultimodalModel.Config):
+        _supports_disable_expert_replication: ClassVar[bool] = False
+
+    def __init__(self, config: Config):
+        super().__init__(config)
+        # Vision creates Linear configs during construction, outside the config
+        # traversal that disables in-place WGRAD accumulation for GraphTrainer.
+        for module in self.vision_encoder.modules():
+            if isinstance(module, Linear):
+                module.inplace_wgrad_accum = False
+        for layer in self.layers.values():
+            router = cast("DeepSeekV41TransformerBlock", layer).feed_forward.router
+            bias = getattr(router, "bias_vl", None)
+            if bias is not None:
+                # The bias only affects discrete expert selection, so eager
+                # never computes a gradient for it either.
+                bias.requires_grad_(False)
+
+    def preprocess_inputs(self, input_dict, *, parallelism_context, **kwargs):
+        inputs, labels, model_kwargs, loss_kwargs = super().preprocess_inputs(
+            input_dict, parallelism_context=parallelism_context, **kwargs
+        )
+        from torchtitan.distributed.spmd_types import annotate_input_spmd_types
+        from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
+
+        patches = model_kwargs.get("pixel_values")
+        grids = model_kwargs.get("image_grid")
+        if patches is None or grids is None or grids.shape != (1, 2) or patches.ndim != 3 or patches.shape[0] != 1:
+            raise ValueError("DeepSeek V4.1 GraphTrainer requires one image per microbatch")
+        if grids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Image grid height and width must be integers")
+
+        height, width = grids[0].tolist()
+        if height <= 0 or width <= 0:
+            raise ValueError("Image grid height and width must be positive")
+        if patches.shape[1] != height * width:
+            raise ValueError("Image patch count must equal image grid height * width; padded patches are not supported")
+        ratio = self.vision_encoder.aligner.downsample_ratio
+        feature_count = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
+        feature_indices = model_kwargs.get("image_feature_indices")
+        if not isinstance(inputs, torch.Tensor) or feature_indices is None or feature_indices.shape != inputs.shape:
+            raise ValueError("image_feature_indices must have the same shape as the input tokens")
+        if feature_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("image_feature_indices must contain integer indices")
+        if ((feature_indices < -1) | (feature_indices >= feature_count)).any().item():
+            raise ValueError(f"image_feature_indices must be -1 or in [0, {feature_count})")
+        offsets = torch.arange(ratio, device=patches.device)
+        rows = torch.arange(0, height, ratio, device=patches.device)[:, None] + offsets
+        cols = torch.arange(0, width, ratio, device=patches.device)[:, None] + offsets
+        rows, cols = rows[:, None, :, None], cols[None, :, None, :]
+        indices = (rows * width + cols).masked_fill((rows >= height) | (cols >= width), -1)
+        indices = indices.reshape(-1, ratio * ratio)
+        annotate_input_spmd_types(
+            parallelism_context,
+            {"image_patch_indices": indices},
+            {"image_patch_indices": multimodal_input_sharding()["pixel_values"]},
+        )
+        # The memory-policy pass queries activation sizes before retracing.
+        # Unbacked dimensions keep those queries from fixing the first image size.
+        mark_unbacked(patches, 1)
+        mark_unbacked(indices, 0)
+        model_kwargs["image_patch_indices"] = indices
+        return inputs, labels, model_kwargs, loss_kwargs

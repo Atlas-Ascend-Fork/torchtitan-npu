@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import operator
 from collections import defaultdict
 from collections.abc import Callable  # noqa: TC003
@@ -28,7 +29,8 @@ from torchtitan.experiments.graph_trainer.configs import (
 from torchtitan.experiments.graph_trainer.memory_policy import (
     _make_default_memory_policy,
 )
-from torchtitan.tools.logging import logger
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -59,7 +61,7 @@ def _force_boundary_saves(
             continue
 
         if any(
-            not _is_backward_node(user) and is_recomputable(user) and _get_layer_id(user) > produce_layer_id
+            not _is_backward_node(user) and is_recomputable(user) and _get_layer_id(user) != produce_layer_id
             for user in node.users
         ):
             node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
@@ -174,11 +176,13 @@ def make_node_override_memory_policy(
     base_policy: Callable[[torch.fx.Node], CheckpointPolicy],
     overrides: dict[NodePolicyKey, CheckpointPolicy],
 ) -> Callable[[torch.fx.Node], CheckpointPolicy]:
-    node_counts: defaultdict[tuple[object, str], int] = defaultdict(int)
+    node_counts: defaultdict[tuple[object, str, int | None], int] = defaultdict(int)
 
     def policy_fn(node: torch.fx.Node) -> CheckpointPolicy:
-        fqn = node.meta.get("custom", {}).get(_MODULE_FQN, "")
-        count_key = (node.target, fqn)
+        custom = node.meta.get("custom", {})
+        fqn = custom.get(_MODULE_FQN, "")
+        # Eager EP chunks share the module FQN but have separate occurrences.
+        count_key = (node.target, fqn, custom.get("chunk_id"))
         node_counts[count_key] += 1
         occurrence = node_counts[count_key]
 

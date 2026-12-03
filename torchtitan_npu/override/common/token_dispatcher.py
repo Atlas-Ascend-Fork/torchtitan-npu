@@ -40,18 +40,16 @@ argument's dtype. This is at least as precise as the upstream
 fp32-score-multiply + bf16 ``scatter_add``.
 """
 
-import math
 from dataclasses import dataclass
+from types import MethodType
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import spmd_types as spmd
 import torch
-import torch.distributed as dist
 import torch_npu
 from torchtitan.config import derive, override
-from torchtitan.distributed.spmd_types import current_spmd_mesh, maybe_set_sparse_mesh
-from torchtitan.distributed.utils import get_spmd_backend
-from torchtitan.models.common.token_dispatcher import BaseEPTokenDispatcher
+from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
+from torchtitan.models.common.moe.token_dispatcher import BaseEPTokenDispatcher
 
 from torchtitan_npu.extensions.torchtitan.ep_process_group import get_deepep_group
 from torchtitan_npu.ops.ascendc.moe_re_routing import npu_moe_re_routing
@@ -69,7 +67,6 @@ if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
     from torch.distributed.device_mesh import DeviceMesh
 
-    from torchtitan_npu.ops.ascendc import moonep
     from torchtitan_npu.ops.ascendc.deepep import (
         DispatchHandle,
         ElasticBufferHandle,
@@ -118,15 +115,20 @@ def _compile_friendly_local_reorder(
     )
 
 
-def apply_compile_friendly_local_reorder() -> None:
-    """Opt the dispatchers into the traceable stable reorder (compile only).
+def configure_dispatchers_for_compile(model: torch.nn.Module, *, eager_all_to_all: bool) -> None:
+    """Opt this model's dispatchers into the compile policy.
 
     Called by the V4.1 compile assembly (models/deepseek_v4_1/parallelize)
-    when torch.compile is enabled; eager runs keep the upstream
-    ``torch.argsort(stable=True)`` helper.
+    when torch.compile is enabled; eager models keep the upstream
+    ``torch.argsort(stable=True)`` helper. Data-dependent EP communication
+    stays eager when requested.
     """
-    LocalTokenDispatcher._local_reorder = _compile_friendly_local_reorder
-    AllToAllTokenDispatcher._local_reorder = _compile_friendly_local_reorder
+    for dispatcher in model.modules():
+        if isinstance(dispatcher, (LocalTokenDispatcher, AllToAllTokenDispatcher)):
+            dispatcher._local_reorder = MethodType(_compile_friendly_local_reorder, dispatcher)
+        if eager_all_to_all and isinstance(dispatcher, AllToAllTokenDispatcher) and dispatcher.ep_mesh is not None:
+            for name in ("dispatch", "combine"):
+                setattr(dispatcher, name, torch.compiler.disable(getattr(dispatcher, name)))
 
 
 class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
@@ -142,44 +144,6 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
     @dataclass(kw_only=True, slots=True)
     class Config(AllToAllTokenDispatcher.Config):
         pass
-
-    def _dispatch_activation_exchange(
-        self,
-        routed_input_ND: torch.Tensor,
-        pg: "ProcessGroup",
-        output_splits: list[int],
-        input_splits: list[int],
-    ) -> torch.Tensor:
-        """Exchange activations; router scores use ``_dispatch_token_exchange``."""
-        return self._dispatch_token_exchange(routed_input_ND, pg, output_splits, input_splits)
-
-    def _reroute_activation(self, routed_input_RD, expert_token_num_per_rank, routed_scores_rank_major_R):
-        return npu_moe_re_routing(
-            routed_input_RD,
-            expert_token_num_per_rank,
-            per_token_scales=routed_scores_rank_major_R,
-        )
-
-    def _combine_activation_exchange(
-        self,
-        routed_output_RD,
-        restore_indices,
-        pg,
-        input_splits,
-        output_splits,
-    ):
-        """Restore rank-major order and exchange expert outputs."""
-        routed_output_rank_major = npu_moe_token_unpermute(
-            routed_output_RD,
-            restore_indices,
-            probs=None,
-        )
-        return self._combine_token_exchange(
-            routed_output_rank_major,
-            pg,
-            input_splits,
-            output_splits,
-        )
 
     # pyrefly: ignore [bad-override]
     def dispatch(
@@ -197,6 +161,9 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
         When ``ep_mesh`` is None (EP=1), returns the local permute result
         directly with ``LocalDispatchMetadata`` — no all-to-all.
+
+        With SP, x_TD/topk_scores_TK/topk_expert_ids_TK are already
+        the local SP shard (from DTensor Shard to_local via LocalMapConfig).
 
         Args:
             x_TD: ``(T, D)`` local token shard
@@ -242,20 +209,13 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
         ep_size = self.ep_mesh.size()
 
-        if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():  # sparse mesh reinterpret
-            for axis in ["dp", "cp", "tp"]:
-                spmd.mutate_type(num_local_tokens_per_expert_E, axis, src=spmd.P, dst=spmd.V)
+        if spmd.is_type_checking():  # sparse mesh reinterpret
+            spmd.mutate_type(num_local_tokens_per_expert_E, src=spmd.P, dst={"dp": spmd.V, "cp": spmd.V, "tp": spmd.V})
 
         # generate the input splits and output splits for all-to-all
         with maybe_set_sparse_mesh():
-            pg = (
-                current_spmd_mesh().get_group(  # pyrefly: ignore [missing-attribute]
-                    "ep"
-                )
-                if get_spmd_backend() == "spmd_types"
-                else self.ep_mesh.get_group()
-            )
-            if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
+            pg = "ep"
+            if spmd.is_type_checking():
                 num_local_tokens_per_expert_E = spmd.reinterpret_mesh(
                     num_local_tokens_per_expert_E, spmd.current_mesh()
                 )
@@ -271,15 +231,17 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 )
                 (
                     num_global_tokens_per_local_expert_E,
-                    input_splits_list,
-                    output_splits_list,
+                    input_splits,
+                    output_splits,
                 ) = self._sync_token_count_exchange(
                     num_local_tokens_per_expert_E,
                     num_global_tokens_per_local_expert_EP_e,
                     ep_size,
                 )
 
-            routed_input_RD = self._dispatch_activation_exchange(
+            input_splits_list = input_splits.tolist()
+            output_splits_list = output_splits.tolist()
+            routed_input_RD = self._dispatch_token_exchange(
                 routed_input_ND,
                 pg,
                 output_splits_list,
@@ -307,10 +269,10 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 permuted_scales,
                 restore_indices,
                 num_global_tokens_per_local_expert_e,
-            ) = self._reroute_activation(
+            ) = npu_moe_re_routing(
                 routed_input_RD,
                 expert_token_num_per_rank,
-                routed_scores_rank_major_R,
+                per_token_scales=routed_scores_rank_major_R,
             )
             routed_scores_R = permuted_scales if routed_scores_ND is not None else None
 
@@ -363,22 +325,20 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
             )
 
         with maybe_set_sparse_mesh():
-            pg = (
-                current_spmd_mesh().get_group(  # pyrefly: ignore [missing-attribute]
-                    "ep"
-                )
-                if get_spmd_backend() == "spmd_types"
-                else self.ep_mesh.get_group()
-            )
-            routed_output_RD = self._combine_activation_exchange(
+            pg = "ep"
+            routed_output_RD = npu_moe_token_unpermute(
                 routed_output_RD,
                 metadata.permuted_indices,
+                probs=None,
+            )
+            routed_output_RD = self._combine_token_exchange(
+                routed_output_RD,
                 pg,
                 metadata.input_splits,
                 metadata.output_splits,
             )
 
-        if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
+        if spmd.is_type_checking():
             # dense mesh reinterpret
             routed_output_RD = spmd.reinterpret_mesh(routed_output_RD, spmd.current_mesh())
 
@@ -402,7 +362,7 @@ class DispatchState:
 class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
     """Use a process-global CANN ElasticBuffer on its exclusive DeepEP communication domain."""
 
-    _buffers: ClassVar[dict[tuple["ProcessGroup", int, int, int, int], "ElasticBuffer"]] = {}
+    _buffer: ClassVar["ElasticBuffer | None"] = None
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepEPTokenDispatcher.Config):
@@ -434,22 +394,21 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         num_max_tokens_per_rank: int,
         top_k: int,
     ) -> tuple["ElasticBuffer", "ProcessGroup"]:
-        """Reuse buffers with the same communication group, device and capacity."""
+        """Resolve the DeepEP group and create the process-global buffer."""
         deepep_group = get_deepep_group(ep_mesh)
-        key = (deepep_group, torch_npu.npu.current_device(), hidden_dim, num_max_tokens_per_rank, top_k)
-        if key in cls._buffers:
-            return cls._buffers[key], deepep_group
+
+        if cls._buffer is not None:
+            return cls._buffer, deepep_group
 
         from cann_ops_transformer import ElasticBuffer
 
-        buffer = ElasticBuffer(
+        cls._buffer = ElasticBuffer(
             deepep_group,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             hidden=hidden_dim,
             num_topk=top_k,
         )
-        cls._buffers[key] = buffer
-        return buffer, deepep_group
+        return cls._buffer, deepep_group
 
     def init_buffer(self) -> None:
         """Initialize the process-global ElasticBuffer on the dispatcher's exclusive EP group."""
@@ -471,18 +430,6 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         self._deepep_group = deepep_group
         self._deepep_world_size = deepep_group.size()
 
-    def _dispatch_activation_exchange(self, x_td, topk_expert_ids_tk, topk_scores_tk, *, num_experts: int):
-        """Communication seam shared by high-precision and quantized dispatchers."""
-        recv_payload, recv_scores, counts, handle = torch.ops.deepep.dispatch(
-            [x_td],
-            topk_expert_ids_tk,
-            topk_scores_tk,
-            num_experts,
-            num_experts // self._deepep_world_size,
-            self._deepep_buffer_handle,
-        )
-        return recv_payload[0], recv_scores, counts, handle
-
     # pyrefly: ignore [bad-override]
     def dispatch(
         self,
@@ -492,17 +439,6 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         num_local_tokens_per_expert_E: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, "DispatchState"]:
         del num_local_tokens_per_expert_E
-        return self.dispatch_experts(x_TD, topk_scores_TK, topk_expert_ids_TK, num_experts=self.num_experts)
-
-    def dispatch_experts(
-        self,
-        x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-        *,
-        num_experts: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, "DispatchState"]:
-        """Use the existing transport for real or virtual expert identifiers."""
         topk_expert_ids_TK = topk_expert_ids_TK.to(torch.int32).contiguous()
         topk_scores_TK = topk_scores_TK.float().contiguous()
         (
@@ -510,11 +446,13 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
             recv_scores,
             num_global_tokens_per_local_expert_e,
             handle,
-        ) = self._dispatch_activation_exchange(
+        ) = torch.ops.deepep.dispatch(
             x_TD,
             topk_expert_ids_TK,
             topk_scores_TK,
-            num_experts=num_experts,
+            self.num_experts,
+            self.num_experts // self._deepep_world_size,
+            self._deepep_buffer_handle,
         )
         return (
             hidden_states_RD,
@@ -542,159 +480,15 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         weighted_states = routed_output_RD
         if not self.absorb_router_scores:
             weighted_states = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
-
-        return self._combine_activation_exchange(weighted_states, metadata, x_TD.shape[0])
-
-    def _combine_activation_exchange(self, routed_output_rd, metadata, num_tokens):
-        """Combine already weighted expert outputs; metadata supplies routing only."""
-        combined_td = torch.ops.deepep.combine(
-            routed_output_rd,
+        combined_TD = torch.ops.deepep.combine(
+            weighted_states,
             metadata.handle,
-            num_tokens,
+            x_TD.shape[0],
             # Preserve the dispatch row-count source for compiled backward.
             metadata.recv_scores,
             self._deepep_buffer_handle,
         )
-        return combined_td
-
-
-@dataclass(kw_only=True, slots=True)
-class MoonEPDispatchState(DispatchState):
-    """DeepEP dispatch state, MoonEP plan and this call's staged expert weights."""
-
-    virtual_ids: torch.Tensor
-    cu_seqlens: torch.Tensor
-    experts_to_copy: torch.Tensor
-    staged_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
-
-
-class AscMoonEPTokenDispatcher(AscDeepEPTokenDispatcher):
-    """Add MoonEP planning and weight transport to the NPU DeepEP path."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(AscDeepEPTokenDispatcher.Config):
-        pass
-
-    _contexts: ClassVar[dict[tuple["ProcessGroup", int, int, int], "moonep.MoonEPContextHandle"]] = {}
-
-    def __init__(self, config: Config):
-        super().__init__(config)
-
-        from torchtitan_npu.ops.ascendc import moonep  # noqa: TC001
-
-        self.expert_hidden_dim = config.expert_hidden_dim
-        self.context: moonep.MoonEPContextHandle | None = None
-
-    def init_buffer(self) -> None:
-        if self.ep_mesh is None or self.ep_mesh.size() <= 1:
-            raise ValueError("MoonEP requires expert_parallel_degree > 1.")
-        hidden_dim = self.hidden_dim
-        expert_hidden_dim = self.expert_hidden_dim
-        if hidden_dim is None or expert_hidden_dim is None:
-            raise ValueError("MoonEP requires hidden_dim and expert_hidden_dim to size its communication buffer.")
-        width = hidden_dim * expert_hidden_dim
-        num_ranks = self.ep_mesh.size()
-        super().init_buffer()
-        key = (
-            self._deepep_group,
-            torch_npu.npu.current_device(),
-            self.num_experts,
-            width,
-        )
-        if key not in self._contexts:
-            from ops import moonep_context  # pyrefly: ignore [missing-import]
-            from torch_npu._C._distributed_c10d import ProcessGroupHCCL  # pyrefly: ignore [missing-import]
-
-            from torchtitan_npu.ops.ascendc import moonep
-
-            num_local_experts = self.num_experts // num_ranks
-            # Reserve 3 weight groups (w1/gate, w3/up, w2/down), 1 reusable communication slot,
-            # and gradient storage sized for FP32 (4 bytes/element).
-            need = moonep_context.HEAP_BASE + moonep_context.reduce_region_end(
-                num_ranks, num_local_experts, width, num_groups=3, slots=1, grad_bytes_per_elem=4
-            )
-            options = ProcessGroupHCCL.Options()
-            # The backend's memory test reports usable heap bytes at about twice
-            # the configured MiB; divide by two and keep 2 MiB of config headroom.
-            options.hccl_config = {"hccl_buffer_size": math.ceil(need / (2 * 1024**2)) + 2}
-            # Weight transport must not share ElasticBuffer's communicator/heap.
-            context_group = dist.new_group(
-                ranks=dist.get_process_group_ranks(self._deepep_group),
-                backend="hccl",
-                group_desc="asc_moonep_weights",
-                use_local_synchronization=True,
-                pg_options=options,
-            )
-            context = moonep_context.create_moonep_context(group=context_group)
-            # ElasticBuffer already exists; context creation checked isolation,
-            # and this private weight group is never used by ElasticBuffer.
-            # Skip plan's redundant GC scan: isinstance on an expired weak proxy
-            # can raise ReferenceError during compiled execution.
-            context.eb_scan_done = True
-            moonep_context.check_heap_capacity(context, need, "MoonEP weights and FP32 gradient slots")
-            # The backend context retains context_group through its group attribute.
-            self._contexts[key] = moonep.MoonEPContextHandle(context)
-        self.context = self._contexts[key]
-
-    # pyrefly: ignore [bad-override]
-    def dispatch(
-        self,
-        x_TD: torch.Tensor,
-        topk_scores_TK: torch.Tensor,
-        topk_expert_ids_TK: torch.Tensor,
-        num_local_tokens_per_expert_E: torch.Tensor,
-        *,
-        expert_weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    ) -> tuple[torch.Tensor, torch.Tensor, MoonEPDispatchState]:
-        """Plan virtual experts, prefetch weights, then dispatch tokens."""
-        from torchtitan_npu.ops.ascendc import moonep
-
-        assert self.context is not None and self.ep_mesh is not None
-        virtual_ids, cu_seqlens, experts_to_copy = moonep.plan(
-            num_local_tokens_per_expert_E,
-            topk_expert_ids_TK,
-            self.ep_mesh.size(),
-            self.context,
-        )
-        # Keep prefetch and token dispatch separate for future stream overlap.
-        with maybe_set_sparse_mesh():
-            staged_weights = self.prefetch_expert_weights(expert_weights, experts_to_copy)
-        recv, counts, metadata = super().dispatch_experts(
-            x_TD,
-            topk_scores_TK,
-            virtual_ids,
-            num_experts=2 * self.num_experts,
-        )
-        return (
-            recv,
-            counts,
-            MoonEPDispatchState(
-                virtual_ids=virtual_ids,
-                cu_seqlens=cu_seqlens,
-                experts_to_copy=experts_to_copy,
-                staged_weights=staged_weights,
-                recv_scores=metadata.recv_scores,
-                handle=metadata.handle,
-                routed_scores_R=metadata.routed_scores_R,
-            ),
-        )
-
-    def prefetch_expert_weights(
-        self,
-        weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        experts_to_copy: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Prefetch the supplied BF16 local SPMD gate/up/down weights."""
-        from torchtitan_npu.ops.ascendc import moonep
-
-        assert self.context is not None
-        return moonep.prefetch_weight(
-            weights[0].contiguous(),
-            weights[1].contiguous(),
-            weights[2].contiguous(),
-            experts_to_copy,
-            self.context,
-        )
+        return combined_TD
 
 
 @override(
@@ -715,27 +509,5 @@ def asc(
 def asc_deepep(
     cfg: DeepEPTokenDispatcher.Config,
 ) -> AscDeepEPTokenDispatcher.Config:
-    """Select CANN without discarding an already-specialized NPU dispatcher."""
-    # TorchAO converts before Trainer applies overrides. Re-deriving an MXFP8
-    # config to the base NPU config would drop its quantized dispatch/combine.
-    if isinstance(cfg, AscDeepEPTokenDispatcher.Config):
-        return cfg
+    """Select the CANN implementation for a DeepEP config."""
     return derive(cfg, AscDeepEPTokenDispatcher.Config)
-
-
-@override(
-    target=DeepEPTokenDispatcher.Config,
-    description=(
-        "Use MoonEP planning and weight transport on the NPU DeepEP path; "
-        "requires the existing EP process-group integration"
-    ),
-)
-def asc_moonep(cfg: DeepEPTokenDispatcher.Config) -> AscMoonEPTokenDispatcher.Config:
-    """Select MoonEP transport; the expert implementation is chosen separately.
-
-    MoonEP does not support PP, TP or quantized dispatch/combine.
-    """
-    # TorchAO converts before overrides; derive would discard its quantized transport.
-    if hasattr(cfg, "mxfp8_quant_params"):
-        raise ValueError("MoonEP does not support quantized dispatch/combine; disable all_to_all_quant_format.")
-    return derive(cfg, AscMoonEPTokenDispatcher.Config)

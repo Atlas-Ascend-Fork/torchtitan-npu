@@ -7,11 +7,10 @@
 
 # The import order is the extension activation order. Do not sort this block.
 # ruff: noqa: I001,F401
-from .torchtitan import ep_process_group
-from .torchtitan.config import override
+from .torchtitan import distributed, ep_process_group
+from .torchtitan.models import common
 from .torchtitan import trainer
 from .torchtitan.components import metrics
-from .torchtitan.experiments import graph_trainer
 from .torchtitan.tools import utils
 from .torchtitan import eager_flex
 from .compile import dynamo_config

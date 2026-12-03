@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -16,7 +17,7 @@ the markers and the router's vision bias belong to
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.distributed.tensor import DTensor
@@ -27,10 +28,14 @@ from torchtitan_npu.extensions.mx_storage_reader.official_hf_storage import Offi
 
 from .engram.checkpoint import checkpoint_shard
 from .indexer import REUSE
-from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+from .peft_adapter import DeepSeekPEFTAdapter, is_lora_parameter
+
+if TYPE_CHECKING:
+    from .model import DeepSeekV41Model
+    from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
 
 
-class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
+class DeepSeekV41StateDictAdapter(DeepSeekPEFTAdapter, DeepSeekV3StateDictAdapter):
     """V4.1 adapter: the local text mapping plus, when the model has one, the vision half.
 
     Which half is present is read off the model config's class rather than off a None
@@ -39,12 +44,15 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
     a text-only router never builds.
     """
 
+    hf_experts_key_fragment = "ffn.experts"
+
     def __init__(self, model_config, hf_assets_path):
         self._vision_adapter: DeepSeekV41VisionStateDictAdapter | None = None
         self._engram_tables = {
             i: layer.engram.table for i, layer in enumerate(model_config.layers) if layer.engram is not None
         }
         super().__init__(model_config, hf_assets_path)
+        self._initialize_peft(model_config)
 
         self.from_hf_map = {
             "embed.weight": "tok_embeddings.weight",
@@ -62,17 +70,17 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
             "layers.{}.attn_norm.weight": "layers.{}.attention_norm.weight",
             "layers.{}.ffn_norm.weight": "layers.{}.ffn_norm.weight",
             # MoE
-            "layers.{}.ffn.experts.{}.w1.weight": "layers.{}.moe.routed_experts.inner_experts.w1_EFD",
-            "layers.{}.ffn.experts.{}.w3.weight": "layers.{}.moe.routed_experts.inner_experts.w3_EFD",
-            "layers.{}.ffn.experts.{}.w2.weight": "layers.{}.moe.routed_experts.inner_experts.w2_EDF",
-            "layers.{}.ffn.gate.weight": "layers.{}.moe.router.gate.weight",
-            "layers.{}.ffn.gate.bias": "layers.{}.moe.expert_bias_E",
-            "layers.{}.ffn.shared_experts.w1.weight": "layers.{}.moe.shared_experts.w1.weight",
-            "layers.{}.ffn.shared_experts.w3.weight": "layers.{}.moe.shared_experts.w3.weight",
-            "layers.{}.ffn.shared_experts.w2.weight": "layers.{}.moe.shared_experts.w2.weight",
+            "layers.{}.ffn.experts.{}.w1.weight": "layers.{}.feed_forward.routed_experts.w1_EFD",
+            "layers.{}.ffn.experts.{}.w3.weight": "layers.{}.feed_forward.routed_experts.w3_EFD",
+            "layers.{}.ffn.experts.{}.w2.weight": "layers.{}.feed_forward.routed_experts.w2.weight",
+            "layers.{}.ffn.gate.weight": "layers.{}.feed_forward.router.gate.weight",
+            "layers.{}.ffn.gate.bias": "layers.{}.feed_forward.expert_bias_E",
+            "layers.{}.ffn.shared_experts.w1.weight": "layers.{}.feed_forward.shared_experts.w1.weight",
+            "layers.{}.ffn.shared_experts.w3.weight": "layers.{}.feed_forward.shared_experts.w3.weight",
+            "layers.{}.ffn.shared_experts.w2.weight": "layers.{}.feed_forward.shared_experts.w2.weight",
             # Engram
             "layers.{}.engram.embed.weight": "layers.{}.engram.table.weight",
-            "layers.{}.engram.wkv.weight": "layers.{}.engram.gate.wkv.weight",
+            "layers.{}.engram.wkv.weight": "layers.{}.engram.gate.wkv",
             "layers.{}.engram.q_weight": "layers.{}.engram.gate.q_weight",
             "layers.{}.engram.k_weight": "layers.{}.engram.gate.k_weight",
             # mHC
@@ -121,14 +129,14 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                         )
                 self.from_hf_map.update(indexer_map)
 
+        # Imported here, not at module scope: the vision package pulls in the tower and,
+        # through it, the multimodal dataset stack -- a text-only run must not need them.
         from .model import DeepSeekV41MultimodalModel
 
         if isinstance(model_config, DeepSeekV41MultimodalModel.Config):
+            from .vision.state_dict_adapter import DeepSeekV41VisionStateDictAdapter
+
             self._vision_adapter = DeepSeekV41VisionStateDictAdapter()
-        else:
-            self._drop_vision_keys_from_export_mapping()
-        # mtp is unsupported, the keys of mtp should be filtered
-        self._drop_mtp_keys_from_export_mapping()
 
     def _owns_vision_hf_key(self, key: str) -> bool:
         return self._vision_adapter is not None and self._vision_adapter.owns_hf_key(key)
@@ -136,73 +144,36 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
     def _owns_vision_local_key(self, key: str) -> bool:
         return self._vision_adapter is not None and self._vision_adapter.owns_local_key(key)
 
-    def from_hf(self, hf_state_dict: dict[str, Any]) -> dict[str, Any]:
+    def from_hf(self, hf_state_dict: dict[str, Any], *, is_quantized_layout: bool = False) -> dict[str, Any]:
         vision_hf = {k: v for k, v in hf_state_dict.items() if self._owns_vision_hf_key(k)}
         base_hf = {k: v for k, v in hf_state_dict.items() if not self._owns_vision_hf_key(k)}
+        if is_quantized_layout:
+            raise NotImplementedError("V4.1 quantized HF layout is not supported.")
         result = self._from_hf_text(base_hf)
         if self._vision_adapter is not None:
             result.update(self._vision_adapter.from_hf(vision_hf))
         return result
 
-    def _expert_prefix_shapes(self) -> dict[str, tuple[int, ...]]:
-        """HF shapes of aggregated router tensors, at the model's expert count.
+    def get_hf_storage_reader(self, path: str, from_quantized: bool = False, *, thread_count: int | None = None):
+        if self._engram_tables or from_quantized:
+            shapes = {
+                f"layers.{i}.engram.embed.weight": (sum(config.head_vocab_sizes), config.embedding_dim)
+                for i, config in self._engram_tables.items()
+            }
+            if from_quantized:
+                return OfficialMxHuggingFaceStorageReader(path, table_shapes=shapes, thread_count=thread_count or 4)
+            return EngramHuggingFaceStorageReader(path, table_shapes=shapes, from_quantized=False)
+        return super().get_hf_storage_reader(path, from_quantized, thread_count=thread_count)
 
-        Per-expert tensors subset by name; the router gate lives in one tensor
-        holding all routed experts, so a shrunken model loads its leading rows.
-        """
-        dim = self.model_config.dim  # pyrefly: ignore [missing-attribute]
-        shapes: dict[str, tuple[int, ...]] = {}
-        for i, layer in enumerate(self.model_config.layers):  # pyrefly: ignore [missing-attribute]
-            if layer.moe is None:
-                continue
-            num_experts = layer.moe.num_experts
-            shapes[f"layers.{i}.ffn.gate.bias"] = (num_experts,)
-            shapes[f"layers.{i}.ffn.gate.weight"] = (num_experts, dim)
-        return shapes
-
-    def _engram_table_shapes(self) -> dict[str, tuple[int, int]]:
-        return {
-            f"layers.{i}.engram.embed.weight": (sum(config.head_vocab_sizes), config.embedding_dim)
-            for i, config in self._engram_tables.items()
-        }
-
-    def get_hf_storage_reader(self, path: str, from_quantized: bool = False):
-        if from_quantized:
-            # Engram-less models pass no table shapes: the official Engram tensors
-            # stay in the metadata but the target never requests them, so they go unread.
-            return OfficialMxHuggingFaceStorageReader(
-                path,
-                table_shapes=self._engram_table_shapes(),
-                expert_prefix_shapes=self._expert_prefix_shapes(),
-            )
-        if self._engram_tables:
-            return EngramHuggingFaceStorageReader(path, table_shapes=self._engram_table_shapes(), from_quantized=False)
-        return super().get_hf_storage_reader(path, from_quantized)
-
-    def to_hf(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False) -> dict[str, Any]:
         vision_local = {k: v for k, v in state_dict.items() if self._owns_vision_local_key(k)}
         base_local = {k: v for k, v in state_dict.items() if not self._owns_vision_local_key(k)}
+        if to_quantized_layout:
+            raise NotImplementedError("V4.1 quantized HF layout is not supported.")
         result = self._to_hf_text(base_local)
         if self._vision_adapter is not None:
             result.update(self._vision_adapter.to_hf(vision_local))
         return result
-
-    def _drop_vision_keys_from_export_mapping(self):
-        """Keep vision keys out of a text-only model's HF export"""
-        if not self.fqn_to_index_mapping:
-            return
-        self.fqn_to_index_mapping = {
-            key: index
-            for key, index in self.fqn_to_index_mapping.items()
-            if not DeepSeekV41VisionStateDictAdapter.owns_hf_key(key)
-        }
-
-    def _drop_mtp_keys_from_export_mapping(self):
-        if not self.fqn_to_index_mapping:
-            return
-        self.fqn_to_index_mapping = {
-            key: index for key, index in self.fqn_to_index_mapping.items() if not key.startswith("mtp.")
-        }
 
     # ---- the text-backbone halves (the V4.1-effective DSV4 mapping) ----
 
@@ -262,7 +233,7 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                         layer_num,
                     )
                 else:
-                    num_experts = self.model_config.layers[0].moe.num_experts  # pyrefly: ignore [missing-attribute]
+                    num_experts = cast("DeepSeekV41Model.Config", self.model_config).layers[0].feed_forward.num_experts
                     stacked = self._concatenate_expert_weights(
                         expert_weights,
                         titan_abstract,
@@ -284,13 +255,16 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                 else:
                     state_dict[key] = value
 
-        return state_dict
+        return self._native_fused_linears_from_hf(state_dict, fuse_routed_experts=True)
 
     def _to_hf_text(self, state_dict: dict[str, Any]) -> dict[str, Any]:
+        state_dict = self._native_fused_linears_to_hf(state_dict, split_routed_experts=True)
         to_hf_map = {v: k for k, v in self.from_hf_map.items()}
         hf_state_dict = {}
 
         for key, value in state_dict.items():
+            if is_lora_parameter(key):
+                continue
             if ".engram.table.weight" in key:
                 match = re.fullmatch(r"layers\.(\d+)\.engram\.table\.weight", key)
                 if match is None:
@@ -317,7 +291,7 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
             elif any(t in key for t in ("compressor", "indexer")):
                 hf_state_dict[to_hf_map[key]] = value
 
-            elif "moe.routed_experts.inner_experts" in key:
+            elif "feed_forward.routed_experts" in key:
                 abstract_key = re.sub(r"(\d+)", "{}", key, count=1)
                 new_abstract, layer_num = self._map_to_hf_layer_key(key, to_hf_map)
 
@@ -333,7 +307,7 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                     )
                     hf_state_dict.update(local_fqn)
                 else:
-                    num_experts = self.model_config.layers[0].moe.num_experts  # pyrefly: ignore [missing-attribute]
+                    num_experts = cast("DeepSeekV41Model.Config", self.model_config).layers[0].feed_forward.num_experts
                     split_values = self._split_experts_weights(value, num_experts)
                     for e in range(num_experts):
                         hf_state_dict[new_abstract.format(layer_num, e)] = split_values[e].squeeze()
@@ -349,11 +323,3 @@ class DeepSeekV41StateDictAdapter(DeepSeekV3StateDictAdapter):
                     hf_state_dict[key] = value
 
         return hf_state_dict
-
-    def _map_from_hf_layer_key(self, abstract_key: str, layer_num: str) -> tuple[str, str]:
-        return self.from_hf_map[abstract_key], layer_num
-
-    def _map_to_hf_layer_key(self, key: str, to_hf_map: dict[str, str]) -> tuple[str, str]:
-        abstract_key = re.sub(r"(\d+)", "{}", key, count=1)
-        layer_num = re.search(r"\d+", key).group(0)  # pyrefly: ignore [missing-attribute]
-        return to_hf_map[abstract_key], layer_num

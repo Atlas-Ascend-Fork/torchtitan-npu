@@ -11,6 +11,7 @@ hardware executors, and the V4 lightning-indexer adapter machinery.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Protocol, cast
 
@@ -25,17 +26,20 @@ from torchao_npu.quantization.quant_configs import (
     HiF8QuantizeConfig,
     MXQuantizeConfig,
 )
-from torchao_npu.quantization.quant_primitives.mx import mx_last_dim_fake_quantize
-from torchtitan.components.quantization import QuantizationConverter
+from torchao_npu.quantization.quant_primitives.mx import mx_fake_quantize
 from torchtitan.config import derive
-from torchtitan.protocols.module import Module
-from torchtitan.tools.logging import logger
+from torchtitan.config.transform.quantization import QuantizationConverter
+from torchtitan.models.base.module import Module
+from torchtitan.models.deepseek_v4.attention import DeepSeekV4Attention
+from torchtitan.models.deepseek_v4.compressor import Compressor
 
 from ..configs import ModelType
 from ..configs.deepseek_v4 import V4FilterKeys
 from ..filters import _replace_config, match_config_fqn_suffix
 from ..logging_utils import GroupedConverterLogger
 from . import QuantComponent, component
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from torchtitan_npu.config.configs import LIQuantization
@@ -46,15 +50,7 @@ _V4_LI_LAYOUT = "TND"
 _V4_LI_MASK_MODE = 3
 _V4_LI_CMP_RATIO = 4
 
-# The V4 inner attention, at both places the stack carries it: the decoder builds the metadata
-# map from `attention.inner_attention`, while `Attention` reads its key and builds the module from
-# `attention.inner_attention`.  The quantized backend replaces the
-# whole node, so both copies have to become its config -- otherwise the map is keyed by the
-# quantized class while every layer asks for the fused one and reads no metadata at all.
-_v4_inner_attention_filter = match_config_fqn_suffix(
-    ".attention.inner_attention",
-    ".attention.inner_attention",
-)
+_v4_inner_attention_filter = match_config_fqn_suffix(".attention.inner_attention")
 
 _DYNAMIC_NORM_CLASS_CACHE: dict[type[Module], type[Module]] = {}
 
@@ -73,25 +69,23 @@ def _prepare_quant_lightning_indexer_inputs(
 
     if type(attention_metadata) is not QuantV4Metadata:
         raise TypeError(
-            "the quantized selector consumes its own backend's metadata, got "
+            "the quantized selector consumes its own backend's entry, got "
             f"{type(attention_metadata).__name__}; build the stack with the quantized "
-            "sparse-attention selector (quantized_attention) instead of the BF16 metadata."
+            "sparse-attention selector (quantized_attention) instead of the BF16 record."
         )
     asc = attention_metadata.aicpu_metadata
     li_metadata = None if asc is None else asc.lightning_indexer.fwd
     if li_metadata is None:
-        raise RuntimeError("Quantized LI requires the quantized selector's AI_CPU metadata")
+        raise RuntimeError("Quantized LI requires the quantized selector record provider")
     cmp_k = attention_metadata.cmp_k
     if cmp_k is None or cmp_k.residual is None:
         raise ValueError("Quantized LI requires the geometry's compressed frame.")
-    key = idx_k.flatten(0, 1)
-    # The compressor emits exactly the row's compressed blocks, and under context parallelism the
-    # metadata the selector is handed is this rank's: its grid -- and the reach behind it -- are
-    # rebuilt per rank by the quantized backend's own ``prepare_cp_metadata``.
+    # The quantized selector is the unsharded backend (its CP hook refuses a re-cut), and the
+    # compressor emits exactly the row's compressed blocks -- there is no container to strip.
     return DeepSeekV4QuantizedLightningIndexerInputs(
-        query=idx_q.flatten(0, 1),
-        key=key.unsqueeze(1).contiguous(),
-        weights=idx_w.flatten(0, 1).float(),
+        query=idx_q,
+        key=idx_k.unsqueeze(1).contiguous(),
+        weights=idx_w.float(),
         topk=module.index_topk,
         metadata=li_metadata,
         cu_seqlens_q=attention_metadata.q.cu_seqlens,
@@ -167,12 +161,12 @@ def _override_kwargs(override_config, suffix: str) -> dict[str, object] | None:
 
 
 def _v4_attention_numbers(model_config) -> dict[str, int]:
-    """The widths the quantized V4 selector's metadata is sized with, off the model config.
+    """The widths the quantized V4 selector's entry is sized with, off the model config.
 
     One config describes one geometry, so they are read once here instead of being restated by
     every layer; a stack that mixes geometries is refused, since one quantized backend cannot
-    describe two.  The selector's metadata operator and the fused builder both read these, and
-    the kernels are where a wrong statement surfaces.
+    describe two.  The selector's record operator and the fused builder both read these, and the
+    kernels are where a wrong statement surfaces.
     """
     layers = [layer for layer in model_config.layers if layer.attention.indexer is not None]
     if not layers:
@@ -200,7 +194,7 @@ def _v4_attention_numbers(model_config) -> dict[str, int]:
     }
 
 
-@component("lightning_indexer", models=(ModelType.DSV4,))
+@component("lightning_indexer", models=(ModelType.V4,))
 class DeepSeekV4QuantLightningIndexerComponent(QuantComponent):
     """DeepSeek-V4 Lightning-Indexer Q/K quantization."""
 
@@ -229,12 +223,12 @@ class DeepSeekV4QuantLightningIndexerComponent(QuantComponent):
         ]
 
 
-@component("v4_sparse_attention", models=(ModelType.DSV4,))
+@component("v4_sparse_attention", models=(ModelType.V4,))
 class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
-    """Install the quantized V4 sparse-attention backend that carries the LI metadata.
+    """Install the quantized V4 sparse-attention backend that carries the LI records.
 
     Paired with the ``lightning_indexer`` component: it fires on exactly the same
-    trigger (``ctx.li_quantization is not None``) so the selector's metadata and
+    trigger (``ctx.li_quantization is not None``) so the selector's records and
     this backend always agree on one ``quant_mode`` (shared via ``_v4_li_quant_mode``).
     """
 
@@ -251,7 +245,7 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
         assert ctx.li_quantization is not None
         logger.info("[Component] DeepSeekV4QuantSparseAttention: installing quantized V4 backend")
 
-        # The quantized selector is a backend of its own: its config owns the metadata
+        # The quantized selector is a backend of its own: its config owns the entry's record
         # operator and replaces the fused inner attention, so nothing is injected into the
         # fused config and the fused backend never learns that a quantized selector exists.
         #
@@ -269,8 +263,8 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
         for name, value in geometry.items():
             if name in asc_kwargs and asc_kwargs[name] != value:
                 raise ValueError(
-                    f"the fused attention config states {name}={asc_kwargs[name]!r} but the model "
-                    f"config runs {value}: the quantized selector's metadata is sized by the "
+                    f"the fused attention entry states {name}={asc_kwargs[name]!r} but the model "
+                    f"config runs {value}: the quantized selector's records are sized by the "
                     "model's own geometry"
                 )
         return [
@@ -290,7 +284,7 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
         ]
 
 
-@component("kv_norm", models=(ModelType.DSV4,))
+@component("kv_norm", models=(ModelType.V4,))
 class KVNormComponent(QuantComponent):
     """Fake-quantizes a model's KV norms (declared via target FQNs). Opt-in per model."""
 
@@ -303,11 +297,12 @@ class KVNormComponent(QuantComponent):
         block_size = getattr(k, "block_size", None)
         fqns = tuple(getattr(k, "fqns", ()) or ())
         logger.info("[Component] KVNorm: fake-quantizing %d norm(s), block_size=%s", len(fqns), block_size)
+        if ctx.model_compile_enabled:
+            raise NotImplementedError("NPU quantization with model compilation is not supported in this upgrade")
         return [
             KVNormFakeQuantConverter.Config(
                 base_config=MXQuantizeConfig(elem_dtype=torch.float8_e4m3fn, block_size=block_size),
                 target_fqns=fqns,
-                model_compile_enabled=ctx.model_compile_enabled,
             )
         ]
 
@@ -361,7 +356,10 @@ class KVNormFakeQuantConverter(QuantizationConverter):
                 raise ValueError(
                     f"KV norm at {fqn!r} has an invalid nope span: head_dim={head_dim}, nope_head_dim={nope_head_dim}"
                 )
-            if split != nope_head_dim:
+            # Native attention and compression slice out the rotary span before
+            # invoking RoPE, so their RoPE config has no unrotated prefix.
+            pre_sliced_rope = split == 0 and isinstance(parent, (DeepSeekV4Attention.Config, Compressor.Config))
+            if split != nope_head_dim and not pre_sliced_rope:
                 raise ValueError(
                     f"KV norm at {fqn!r} disagrees with its rope split: "
                     f"nope_head_dim={nope_head_dim}, rope split={split}"
@@ -377,8 +375,7 @@ class KVNormFakeQuantConverter(QuantizationConverter):
             model_config = _replace_config(model_config, parent, attr, replacement)
             converted += 1
             replacement_logger.record(
-                f"{type(config).__qualname__} -> {type(replacement).__qualname__}",
-                f"model_spec.model.{fqn}",
+                f"{type(config).__qualname__} -> {type(replacement).__qualname__}", f"model.{fqn}"
             )
 
         if converted == 0 and self.config.require_match:
@@ -411,16 +408,13 @@ def _dynamic_norm_class(owner: type[Module]) -> type[Module]:
             if x.shape[-1] != self.head_dim:
                 raise ValueError(f"{type(self).__name__} expects a width-{self.head_dim} input, got {tuple(x.shape)}")
             y = super().forward(x)
-            config = self.fake_quant_config
-            nope = mx_last_dim_fake_quantize(
-                y[..., : self.nope_head_dim],
-                config.npu_elem_dtype,
-                config.block_size,
-                config.round_mode,
-                config.scale_alg,
-                config.dst_type_max,
+            return torch.cat(
+                [
+                    mx_fake_quantize(y[..., : self.nope_head_dim], -1, self.fake_quant_config),
+                    y[..., self.nope_head_dim :],
+                ],
+                dim=-1,
             )
-            return torch.cat((nope, y[..., self.nope_head_dim :]), dim=-1)
 
     FakeQuantizedNorm.__name__ = FakeQuantizedNorm.__qualname__ = f"FakeQuantized{owner.__name__}"
     _DYNAMIC_NORM_CLASS_CACHE[owner] = FakeQuantizedNorm

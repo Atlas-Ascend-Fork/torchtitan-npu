@@ -6,7 +6,7 @@
 
 启用激活卸载时必须同时满足以下条件：
 
-- 使用 FullAC（CLI 子命令 `activation-checkpoint:full`）；
+- 使用 完整重计算策略 `FullActivationRematConfig`；
 - 使用 eager 执行，不能启用 `compile`；
 - 不使用 pipeline parallelism；
 - 运行环境提供 `torch_npu`、CANN 和可用的 Ascend NPU。
@@ -21,20 +21,21 @@
 
 以 DeepSeek-V4 的 FullAC 配置为例：
 
-```bash
-torchrun ... \
-  --training.enable-activation-offload \
-  --training.activation-offload-min-bytes=1048576 \
-  activation-checkpoint:full
+```python
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
+
+config.activation_remat = FullActivationRematConfig()
+config.training.enable_activation_offload = True
+config.training.activation_offload_min_bytes = 1 << 20
 ```
 
 `activation-offload-min-bytes` 用于过滤小 Tensor；调大该值可以缩小卸载范围。配置字段定义在 `torchtitan_npu/config/configs.py`，Trainer 接入和约束检查位于 `torchtitan_npu/extensions/torchtitan/trainer.py`。
 
 ## 工作方式
 
-`ActivationBoundaryOffload` 在已有 FullAC `CheckpointWrapper` 上安装 hook，不改变模型层级。每个 wrapper 的前向执行期间，saved-tensor hook 收集候选 Tensor；前向返回后选择最大的安全候选，并提交一次 NovaSwap `D2H`。复制使用 NovaSwap 的 pinned memory、copy stream、事件和存储回收机制。
+`ActivationBoundaryOffload` 在上游 FullAC 的 transformer block 上安装 hook，不改变模型层级。每个 block 的前向执行期间，saved-tensor hook 收集候选 Tensor；前向返回后选择最大的安全候选，并提交一次 NovaSwap `D2H`。复制使用 NovaSwap 的 pinned memory、copy stream、事件和存储回收机制。
 
-反向重计算由 autograd 触发 `unpack`。`unpack` 对当前 token 提交 `H2D`，同时尝试预取前一层已经卸载的 token；在读取前提交 `WAIT_DEVICE`，随后从 NovaSwap 取回 Tensor。预取失败时退回当前 token 的按需 H2D。激活被消费后释放其 swap 注册，避免把所有重载 Tensor 保留到整个 backward 结束。
+反向重计算由 autograd 触发 `unpack`。`unpack` 对当前 token 提交 `H2D`，同时尝试预取前一层已经卸载的 token；在读取前提交 `WAIT_DEVICE`，随后从 NovaSwap 取回 Tensor。未预取的 token 在使用时按需提交 H2D。传输错误会向上传播。激活被消费后释放其 swap 注册，避免把所有重载 Tensor 保留到整个 backward 结束。
 
 ## 限制
 
@@ -56,3 +57,7 @@ torchrun ... \
 ```bash
 python -m pytest tests/unit_tests/extensions/cpu_offload/test_activation_offload.py
 ```
+
+A3 64K 配方依赖 #1389 中的 packed LoRA 和 NovaSwap FP32 AdamW。
+`owner` 和 `five_replicas` 可传入训练数据加载器；使用默认加载器时通过 `TRAIN_DATA_FILES` 指定数据。
+两个入口默认只读取检查点，传入 `load_only=False` 即可按配置保存适配器和训练状态。

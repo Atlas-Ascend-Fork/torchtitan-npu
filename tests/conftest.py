@@ -12,6 +12,11 @@ import torch
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--run-deferred-smoke",
+        action="store_true",
+        help="Run smoke cases awaiting fixture/API repairs tracked in issue #238.",
+    )
+    parser.addoption(
         "--run-unsupported-triton",
         action="store_true",
         default=False,

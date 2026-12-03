@@ -6,21 +6,23 @@
 import sys
 import types
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, fields
 
 import pytest
-from torchtitan.config import ConfigManager
+from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.optim import AdamW, Optim, OptimizersContainer
+from torchtitan.config import ConfigManager, DebugConfig
 from torchtitan.config import TrainingConfig as UpstreamTrainingConfig
+from torchtitan.models.llama3 import model_registry
+from torchtitan.observability.sdc_replayer import SDCReplayer
 from torchtitan.trainer import Trainer
 
 import torchtitan_npu.config as npu_config
 import torchtitan_npu.extensions.torchtitan.trainer as trainer_module
 from torchtitan_npu.config import (
     ExtensionConfig,
-    ParallelismExtensionConfig,
-    MuonOptimizerProfile,
+    OptimConfig,
     OptimizerConfig,
-    ParallelismConfig,
     QuantizationExtensionConfig,
     TrainingExtensionConfig,
 )
@@ -31,6 +33,10 @@ from torchtitan_npu.config.converters import TrainerConfigConverter
 from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer import GraphTrainerEx
 from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+
+
+def _debug_model():
+    return model_registry("debugmodel")
 
 
 def _install_config_registry(
@@ -49,11 +55,12 @@ def test_config_manager_adapts_standard_component_configs_without_changing_value
 ):
     module_name = "_torchtitan_npu_standard_config_registry"
     source = Trainer.Config(
+        model=_debug_model(),
         hf_assets_path=str(tmp_path),
         dump_folder="custom-output",
         training=UpstreamTrainingConfig(
-            local_batch_size=3,
-            seq_len=4096,
+            num_tokens_per_microbatch_per_dp_rank=3 * 4096,
+            num_tokens_per_train_step=6 * 4096,
             steps=17,
         ),
     )
@@ -69,21 +76,15 @@ def test_config_manager_adapts_standard_component_configs_without_changing_value
     assert isinstance(config.extension, ExtensionConfig)
     assert isinstance(config.extension.quantization, QuantizationExtensionConfig)
     assert config.extension.quantization.enable_quantized_training is False
-    assert config.extension.quantization.all_to_all_quant_format is None
     assert isinstance(config.training, NPUTrainingConfig)
     assert isinstance(config.training.extension, TrainingExtensionConfig)
     assert config.training.extension.allow_hf32 is True
-    assert isinstance(config.optimizer, OptimizerConfig)
-    assert config.optimizer.name == "AdamW"
+    assert isinstance(config.optim.optimizer, OptimizerConfig)
     for config_field in fields(Trainer.Config):
-        if config_field.name in ("optimizer", "profiler", "training", "checkpoint", "parallelism"):
+        if config_field.name in ("optim", "profiler", "training", "checkpointer"):
             continue
         assert getattr(config, config_field.name) == getattr(source, config_field.name)
     assert isinstance(config.profiler, CANNProfiler.Config)
-    assert isinstance(config.parallelism, ParallelismConfig)
-    assert config.parallelism.extensions.disable_expert_replication is False
-    for config_field in fields(source.parallelism):
-        assert getattr(config.parallelism, config_field.name) == getattr(source.parallelism, config_field.name)
     assert isinstance(config.profiler.build(), CANNProfiler)
     for config_field in fields(source.profiler):
         assert getattr(config.profiler, config_field.name) == getattr(
@@ -96,14 +97,10 @@ def test_config_manager_adapts_standard_component_configs_without_changing_value
     assert config.profiler.extension.profile_with_memory is False
     assert config.profiler.extension.profile_with_stack is False
     assert config.profiler.extension.enable_online_parse is True
-    for config_field in fields(source.checkpoint):
-        assert getattr(config.checkpoint, config_field.name) == getattr(
-            source.checkpoint,
-            config_field.name,
-        )
-    for config_field in fields(source.optimizer):
-        assert getattr(config.optimizer, config_field.name) == getattr(
-            source.optimizer,
+    assert config.checkpointer is None
+    for config_field in fields(source.optim.optimizer):
+        assert getattr(config.optim.optimizer, config_field.name) == getattr(
+            source.optim.optimizer,
             config_field.name,
         )
     for config_field in fields(UpstreamTrainingConfig):
@@ -118,7 +115,7 @@ def test_config_manager_reapplying_patch_does_not_stack_registered_converter(
     tmp_path,
 ):
     module_name = "_torchtitan_npu_reapplied_config_converter_registry"
-    source = Trainer.Config(hf_assets_path=str(tmp_path))
+    source = Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
     converted_configs: list[Trainer.Config] = []
 
     def test_config() -> Trainer.Config:
@@ -149,7 +146,7 @@ def test_config_manager_parses_training_extension_hf32_option(
     module_name = "_torchtitan_npu_hf32_config_registry"
 
     def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
+        return Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
@@ -174,7 +171,7 @@ def test_config_manager_parses_cann_profiler_without_override(
     module_name = "_torchtitan_npu_profiler_config_registry"
 
     def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
+        return Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
@@ -218,7 +215,7 @@ def test_config_manager_parses_quantization_extension(
     module_name = "_torchtitan_npu_quantization_config_registry"
 
     def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
+        return Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
@@ -231,8 +228,6 @@ def test_config_manager_parses_quantization_extension(
             "--extension.quantization.enable-quantized-training",
             "--extension.quantization.recipe",
             "all_block_fp8",
-            "--extension.quantization.all-to-all-quant-format",
-            "mxfp8",
             "--extension.quantization.enable-mxfp4-qat",
             "--extension.quantization.dst-type-max",
             "7.0",
@@ -248,7 +243,6 @@ def test_config_manager_parses_quantization_extension(
     quantization = config.extension.quantization
     assert quantization.enable_quantized_training is True
     assert quantization.recipe == "all_block_fp8"
-    assert quantization.all_to_all_quant_format == "mxfp8"
     assert quantization.enable_mxfp4_qat is True
     assert quantization.dst_type_max == 7.0
     assert quantization.enable_fsdp_prequantize is False
@@ -257,36 +251,12 @@ def test_config_manager_parses_quantization_extension(
     assert quantization.kv_norm_quantization.block_size == 64
 
 
-@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8"])
-def test_config_manager_parses_qwen35_dense_recipe(monkeypatch, tmp_path, recipe):
-    module_name = "_torchtitan_npu_qwen35_dense_recipe_config_registry"
-
-    def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
-
-    _install_config_registry(monkeypatch, module_name, test_config)
-
-    config = ConfigManager().parse_args(
-        [
-            "--module",
-            module_name,
-            "--config",
-            "test_config",
-            "--extension.quantization.enable-quantized-training",
-            "--extension.quantization.recipe",
-            recipe,
-        ]
-    )
-
-    assert config.extension.quantization.recipe == recipe
-
-
 def test_config_manager_splits_comma_joined_fsdp_prequantize_fqns(monkeypatch, tmp_path):
     """The A5 launch scripts pass the whitelist as one comma-joined argument."""
     module_name = "_torchtitan_npu_prequantize_fqns_config_registry"
 
     def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
+        return Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
@@ -310,7 +280,7 @@ def test_config_manager_rejects_space_separated_fsdp_prequantize_fqns(monkeypatc
     module_name = "_torchtitan_npu_prequantize_fqns_space_config_registry"
 
     def test_config() -> Trainer.Config:
-        return Trainer.Config(hf_assets_path=str(tmp_path))
+        return Trainer.Config(model=_debug_model(), hf_assets_path=str(tmp_path))
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
@@ -343,177 +313,14 @@ def test_kv_norm_quantization_config_validates_its_format():
         KVNormQuantizationConfig(format="fp8")  # pyrefly: ignore [bad-argument-type]
 
 
-def test_hif8_scale_interval_defaults_to_current_scaling():
-    """The default must be the behavior this branch already shipped.
-
-    Interval 1 means every quantize recomputes its scale, so a run that does
-    not ask for delayed scaling cannot accidentally get a stale one.
-    """
-    quantization = QuantizationExtensionConfig()
-    assert quantization.hif8_scale_interval == 1
-    assert quantization.hif8_amax_history_len == 16
-    quantization.validate()
-
-
-def test_hif8_delayed_scaling_config_validates():
-    def quantization(**kwargs):
-        kwargs.setdefault("recipe", "all_hif8")
-        return QuantizationExtensionConfig(**kwargs)
-
-    quantization(hif8_scale_interval=16).validate()
-    quantization(hif8_scale_interval=4, hif8_amax_history_len=1).validate()
-
-    with pytest.raises(ValueError, match="hif8_scale_interval must be >= 1"):
-        quantization(hif8_scale_interval=0).validate()
-
-    # An empty history would leave the scale with nothing to be the max of.
-    with pytest.raises(ValueError, match="hif8_amax_history_len must be >= 1"):
-        quantization(hif8_scale_interval=4, hif8_amax_history_len=0).validate()
-
-
-def test_hif8_scale_interval_is_rejected_for_other_recipes():
-    """An interval is only meaningful for the recipe that carries the scale state.
-
-    Only ``all_hif8`` installs the HiF8 parameter swap holding that state, so
-    asking for an interval anywhere else is a silent no-op worth failing on.
-    """
-    QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=1).validate()
-    with pytest.raises(ValueError, match="only applies to the all_hif8 recipe"):
-        QuantizationExtensionConfig(recipe="all_mxfp8", hif8_scale_interval=16).validate()
-
-
-def test_hif8_delayed_scaling_rejects_an_explicit_dst_type_max():
-    """Delayed scaling owns the target, so the knob must stay at its default.
-
-    One quantize config serves several roles whose targets differ (15 for the
-    activation and the weight, 224 for the gradient), so no single value can
-    be right. Failing here keeps that out of the quantize path, where it
-    would only surface on the first backward.
-    """
-    QuantizationExtensionConfig(recipe="all_hif8", dst_type_max=224.0).validate()
-    QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16).validate()
-
-    with pytest.raises(ValueError, match="dst_type_max must stay 0"):
-        QuantizationExtensionConfig(recipe="all_hif8", hif8_scale_interval=16, dst_type_max=224.0).validate()
-
-
-def test_config_manager_materializes_muon_from_cli(monkeypatch, tmp_path):
-    module_name = "_torchtitan_npu_muon_config_registry"
-    profile = MuonOptimizerProfile(
-        muon_pattern=r"matrix\\.weight",
-        optimizer_factory_kwargs={
-            "DistMuon": {
-                "compute_sharding_by_fqn": {},
-                "bucket_configs": (),
-            }
-        },
-    )
-
-    def test_config() -> TrainerEx.Config:
-        return TrainerEx.Config(
-            hf_assets_path=str(tmp_path),
-            optimizer=OptimizerConfig(_muon_profile=profile),
-        )
-
-    _install_config_registry(monkeypatch, module_name, test_config)
-
-    config = ConfigManager().parse_args(
-        [
-            "--module",
-            module_name,
-            "--config",
-            "test_config",
-            "--optimizer.name",
-            "Muon",
-            "--optimizer.lr",
-            "2.2e-4",
-            "--optimizer.weight_decay",
-            "0.1",
-            "--optimizer.muon_momentum",
-            "0.95",
-            "--optimizer.muon_enable_nesterov",
-            "--optimizer.muon_ns_steps",
-            "10",
-            "--optimizer.muon_adjust_lr_fn",
-            "match_rms_adamw",
-        ]
-    )
-
-    assert config.optimizer.name == "Muon"
-    assert len(config.optimizer.param_groups) == 2
-    muon_group, adamw_group = config.optimizer.param_groups
-    assert muon_group.optimizer_name == "DistMuon"
-    assert muon_group.optimizer_kwargs["lr"] == pytest.approx(2.2e-4)
-    assert muon_group.optimizer_kwargs["momentum"] == pytest.approx(0.95)
-    assert muon_group.optimizer_kwargs["nesterov"] is True
-    assert muon_group.optimizer_kwargs["ns_steps"] == 10
-    assert muon_group.optimizer_kwargs["foreach"] is False
-    assert adamw_group.optimizer_name == "AdamW"
-    assert adamw_group.optimizer_kwargs["foreach"] is False
-
-
-def test_muon_materialization_requires_a_profile_before_mutating_optimizer_groups():
-    config = OptimizerConfig(name="Muon")
-    groups = list(config.param_groups)
-    factories = dict(config.optimizer_factory_kwargs_by_name)
-
-    with pytest.raises(ValueError, match="Muon profile"):
-        config.materialize()
-
-    assert config.param_groups == groups
-    assert config.optimizer_factory_kwargs_by_name == factories
-
-
-def test_muon_materialization_preserves_the_profile_and_replica_specific_options():
-    profile = MuonOptimizerProfile(
-        muon_pattern=r"^matrix\.weight$",
-        optimizer_factory_kwargs={"DistMuon": {"bucket_configs": ()}},
-    )
-    config = OptimizerConfig(
-        name="Muon",
-        lr=0.002,
-        beta2=0.95,
-        muon_enable_hsdp_replica_dedup=True,
-        _muon_profile=profile,
-    )
-    other = replace(config, muon_enable_hsdp_replica_dedup=False)
-
-    config.materialize()
-    other.materialize()
-
-    matrix, fallback = config.param_groups
-    assert (matrix.optimizer_name, fallback.optimizer_name) == ("DistMuon", "AdamW")
-    assert (matrix.pattern, fallback.pattern) == (profile.muon_pattern, ".*")
-    assert matrix.optimizer_kwargs["lr"] == fallback.optimizer_kwargs["lr"] == pytest.approx(0.002)
-    assert fallback.optimizer_kwargs["betas"] == (0.9, 0.95)
-    first_factory = config.optimizer_factory_kwargs_by_name["DistMuon"]
-    second_factory = other.optimizer_factory_kwargs_by_name["DistMuon"]
-    assert first_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": True}
-    assert second_factory == {"bucket_configs": (), "enable_hsdp_replica_dedup": False}
-    assert profile.optimizer_factory_kwargs == {"DistMuon": {"bucket_configs": ()}}
-
-
-def test_config_manager_accepts_adamw_from_cli(monkeypatch, tmp_path):
-    module_name = "_torchtitan_npu_adamw_config_registry"
-
-    def test_config() -> TrainerEx.Config:
-        return TrainerEx.Config(hf_assets_path=str(tmp_path))
-
-    _install_config_registry(monkeypatch, module_name, test_config)
-
-    config = ConfigManager().parse_args(
-        ["--module", module_name, "--config", "test_config", "--optimizer.name", "AdamW"]
-    )
-
-    assert config.optimizer.name == "AdamW"
-
-
 def test_config_package_does_not_reexport_trainer_config():
     assert not hasattr(npu_config, "TrainerConfig")
 
 
 def test_trainer_ex_config_exposes_hf32_only_under_training_extension():
-    config = TrainerEx.Config()
+    config = TrainerEx.Config(
+        model=_debug_model(),
+    )
 
     assert not hasattr(config, "allow_hf32")
     assert config.training.extension.allow_hf32 is True
@@ -527,6 +334,7 @@ def test_config_manager_preserves_explicit_npu_training_extension(
 
     def test_config() -> Trainer.Config:
         return Trainer.Config(
+            model=_debug_model(),
             hf_assets_path=str(tmp_path),
             training=NPUTrainingConfig(
                 steps=23,
@@ -559,6 +367,7 @@ def test_config_manager_preserves_specialized_trainer_config(
 
     def test_config() -> Trainer.Config:
         return SpecializedTrainer.Config(
+            model=_debug_model(),
             hf_assets_path=str(tmp_path),
             specialized_option=11,
         )
@@ -589,15 +398,16 @@ def test_config_manager_builds_graph_trainer_ex_and_applies_hf32(monkeypatch, tm
 
     def test_config() -> GraphTrainer.Config:
         return GraphTrainer.Config(
+            model=_debug_model(),
             hf_assets_path=str(tmp_path),
-            compile=GraphTrainerCompileConfig(enable=True),
+            compile=GraphTrainerCompileConfig(),
             training=UpstreamTrainingConfig(steps=23),
         )
 
     _install_config_registry(monkeypatch, module_name, test_config)
 
     def initialize_graph_trainer(trainer, config):
-        trainer.model_parts = []
+        trainer.engine = types.SimpleNamespace(model_parts=[])
         trainer.gradient_accumulation_steps = 1
 
     monkeypatch.setattr(trainer_module, "set_allow_hf32", applied_hf32.append)
@@ -608,7 +418,6 @@ def test_config_manager_builds_graph_trainer_ex_and_applies_hf32(monkeypatch, tm
 
     assert isinstance(config, GraphTrainerEx.Config)
     assert isinstance(config.compile, GraphTrainerCompileConfig)
-    assert config.compile.enable is True
     assert isinstance(config.training, NPUTrainingConfig)
     assert config.training.steps == 23
     assert config.training.extension.allow_hf32 is True
@@ -618,15 +427,15 @@ def test_config_manager_builds_graph_trainer_ex_and_applies_hf32(monkeypatch, tm
 
 def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monkeypatch):
     events = []
-    source_model_spec = object()
-    quantized_model_spec = object()
+    source_model = _debug_model()
+    quantized_model = _debug_model()
     converter_module = types.ModuleType("torchtitan_npu.extensions.adaptor.torchao.converter")
 
-    def apply_quantization(model_spec, quantization_config, *, model_compile_enabled, override_config=None):
+    def apply_quantization(model, quantization_config, *, model_compile_enabled, override_config=None):
         events.append(
             (
                 "quantize",
-                model_spec,
+                model,
                 quantization_config.recipe,
                 quantization_config.enable_mxfp4_qat,
                 quantization_config.dst_type_max,
@@ -634,15 +443,15 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
                 model_compile_enabled,
             )
         )
-        return quantized_model_spec
+        return quantized_model
 
     def apply_hf32(allow_hf32):
         events.append(("apply_hf32", allow_hf32))
 
     def initialize_base_trainer(trainer, base_config):
-        trainer.model_parts = []
+        trainer.engine = types.SimpleNamespace(model_parts=[])
         trainer.gradient_accumulation_steps = 1
-        events.append(("initialize_base", base_config.model_spec))
+        events.append(("initialize_base", base_config.model))
 
     converter_module.apply_quantization_converter = apply_quantization
     monkeypatch.setitem(sys.modules, "torchtitan_npu.extensions.adaptor.torchao.converter", converter_module)
@@ -650,7 +459,7 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
     monkeypatch.setattr(TrainerEx.__base__, "__init__", initialize_base_trainer)
 
     config = TrainerEx.Config(
-        model_spec=source_model_spec,
+        model=source_model,
         extension=ExtensionConfig(
             quantization=QuantizationExtensionConfig(
                 enable_quantized_training=True,
@@ -666,59 +475,51 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
 
     assert isinstance(trainer, TrainerEx)
     assert events == [
-        ("quantize", source_model_spec, "all_block_fp8", True, 7.0, False, False),
+        ("quantize", source_model, "all_block_fp8", True, 7.0, False, False),
         ("apply_hf32", True),
-        ("initialize_base", quantized_model_spec),
+        ("initialize_base", quantized_model),
     ]
 
 
-def test_trainer_ex_skips_disabled_quantization_and_preserves_model_spec(monkeypatch):
-    source_model_spec = object()
-    initialized_model_specs = []
+def test_trainer_ex_skips_disabled_quantization_and_preserves_model(monkeypatch):
+    source_model = _debug_model()
+    initialized_models = []
     converter_module = types.ModuleType("torchtitan_npu.extensions.adaptor.torchao.converter")
 
     def unexpected_quantization(*args, **kwargs):
         raise AssertionError("quantization converter must remain disabled")
 
     def initialize_base_trainer(trainer, base_config):
-        trainer.model_parts = []
+        trainer.engine = types.SimpleNamespace(model_parts=[])
         trainer.gradient_accumulation_steps = 1
-        initialized_model_specs.append(base_config.model_spec)
+        initialized_models.append(base_config.model)
 
     converter_module.apply_quantization_converter = unexpected_quantization
     monkeypatch.setitem(sys.modules, "torchtitan_npu.extensions.adaptor.torchao.converter", converter_module)
     monkeypatch.setattr(trainer_module, "set_allow_hf32", lambda _allow_hf32: None)
     monkeypatch.setattr(TrainerEx.__base__, "__init__", initialize_base_trainer)
 
-    config = TrainerEx.Config(model_spec=source_model_spec)
+    config = TrainerEx.Config(model=source_model)
     trainer = config.build()
 
     assert isinstance(trainer, TrainerEx)
-    assert initialized_model_specs == [source_model_spec]
-
-
-def test_trainer_ex_rejects_mxfp8_communication_without_compute_quantization():
-    config = TrainerEx.Config(
-        extension=ExtensionConfig(quantization=QuantizationExtensionConfig(all_to_all_quant_format="mxfp8"))
-    )
-
-    with pytest.raises(ValueError, match="requires enable_quantized_training=True"):
-        config.build()
+    assert initialized_models == [source_model]
 
 
 def test_trainer_ex_applies_training_hf32_before_base_initialization(monkeypatch):
     events = []
     config = TrainerEx.Config(
+        model=_debug_model(),
         training=NPUTrainingConfig(
             extension=TrainingExtensionConfig(allow_hf32=False),
-        )
+        ),
     )
 
     def apply_hf32(allow_hf32):
         events.append(("apply_hf32", allow_hf32))
 
     def initialize_base_trainer(trainer, base_config):
-        trainer.model_parts = []
+        trainer.engine = types.SimpleNamespace(model_parts=[])
         trainer.gradient_accumulation_steps = 1
         events.append(("initialize_base", base_config))
 
@@ -742,9 +543,10 @@ def test_trainer_ex_config_build_constructs_trainer_ex(monkeypatch):
     monkeypatch.setattr(TrainerEx, "__init__", capture_config)
 
     trainer = TrainerEx.Config(
+        model=_debug_model(),
         training=NPUTrainingConfig(
             extension=TrainingExtensionConfig(allow_hf32=False),
-        )
+        ),
     ).build()
 
     assert isinstance(trainer, TrainerEx)
@@ -753,21 +555,196 @@ def test_trainer_ex_config_build_constructs_trainer_ex(monkeypatch):
     assert built_configs[0].training.extension.allow_hf32 is False
 
 
-def test_the_cp_alltoall_intra_degree_needs_one_tensor_parallel_rank() -> None:
-    """A supernode is a run of NPUs, so the CP axis may only be contiguous while TP is 1."""
-    ParallelismConfig(context_parallel_degree=4, extensions=ParallelismExtensionConfig(context_parallel_intra_degree=2))
-    with pytest.raises(ValueError, match="tensor_parallel_degree == 1"):
-        ParallelismConfig(
-            context_parallel_degree=4,
-            tensor_parallel_degree=2,
-            extensions=ParallelismExtensionConfig(context_parallel_intra_degree=2),
-        )
+def test_config_manager_preserves_nested_optimization_policy(monkeypatch, tmp_path):
+    from torchtitan.components.optim import EMA, LRSchedulersContainer
+
+    module_name = "_torchtitan_npu_nested_optim_registry"
+    adamw = AdamW.Config(pattern=r".*", lr=0.003, betas=(0.8, 0.99), fused=False)
+    source = Trainer.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        optim=Optim.Config(
+            optimizer=OptimizersContainer.Config(optimizers=[adamw]),
+            lr_scheduler=LRSchedulersContainer.Config(warmup_steps=17, total_steps=91),
+            ema=EMA.Config(),
+            max_norm=0.25,
+            enable_cuda_graph=True,
+        ),
+        checkpointer=CheckpointManager.Config(interval=13),
+        create_seed_checkpoint=True,
+    )
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+
+    config = ConfigManager().parse_args(["--module", module_name, "--config", "test_config"])
+
+    assert isinstance(config.optim, OptimConfig)
+    assert isinstance(config.optim.optimizer, OptimizerConfig)
+    assert config.optim.optimizer.optimizers == [adamw]
+    assert config.optim.lr_scheduler.warmup_steps == 17
+    assert config.optim.lr_scheduler.total_steps == 91
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.ema import EMA as NPUEMA
+
+    assert type(config.optim.ema) is NPUEMA.Config
+    assert type(source.optim.ema) is EMA.Config
+    assert all(
+        getattr(config.optim.ema, field.name) == getattr(source.optim.ema, field.name) for field in fields(EMA.Config)
+    )
+    assert config.optim.max_norm == 0.25
+    assert config.optim.enable_cuda_graph is True
+    assert config.checkpointer.interval == 13
+    assert config.create_seed_checkpoint is True
+    assert config.compile is None
 
 
-@pytest.mark.parametrize(("degree", "intra"), [(4, 8), (4, 3), (2, 0)])
-def test_the_cp_alltoall_intra_degree_has_to_fit_inside_the_cp_axis(degree: int, intra: int) -> None:
-    with pytest.raises(ValueError, match="context_parallel_intra_degree"):
-        ParallelismConfig(
-            context_parallel_degree=degree,
-            extensions=ParallelismExtensionConfig(context_parallel_intra_degree=intra),
-        )
+def test_config_manager_preserves_recipe_optimizer_type_and_fields(monkeypatch, tmp_path):
+    class RecipeOptimizer(OptimizersContainer):
+        @dataclass(kw_only=True, slots=True)
+        class Config(OptimizersContainer.Config):
+            recipe_policy: str = "specialized"
+
+    module_name = "_torchtitan_npu_recipe_optimizer_registry"
+    source_optimizer = RecipeOptimizer.Config(
+        optimizers=[AdamW.Config(pattern=r".*", lr=0.007)],
+        recipe_policy="retain-me",
+    )
+    source = Trainer.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        optim=Optim.Config(optimizer=source_optimizer),
+    )
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+
+    config = ConfigManager().parse_args(["--module", module_name, "--config", "test_config"])
+
+    assert type(config.optim.optimizer) is RecipeOptimizer.Config
+    assert config.optim.optimizer.recipe_policy == "retain-me"
+    assert config.optim.optimizer.optimizers[0].lr == 0.007
+    assert config.optim.optimizer._owner is RecipeOptimizer
+
+
+@pytest.mark.parametrize("detector", ["typed", "native"])
+def test_config_manager_rejects_sdc_detection_with_replay(monkeypatch, tmp_path, detector):
+    monkeypatch.setenv("NPU_ASD_CONFIG", "enable:false")
+    monkeypatch.setenv("NPU_ASD_ENABLE", "1" if detector == "native" else "0")
+    source = Trainer.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        debug=DebugConfig(deterministic=True),
+        sdc_replayer=SDCReplayer.Config(),
+    )
+    module_name = "_torchtitan_npu_sdc_replay_registry"
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+    args = ["--module", module_name, "--config", "test_config"]
+    if detector == "typed":
+        args.append("--sdc.gradient-enabled")
+
+    diagnostic = "config.sdc detection" if detector == "typed" else "SDC replay requires native SDC disabled"
+    with pytest.raises(ValueError, match=diagnostic):
+        ConfigManager().parse_args(args)
+
+
+@pytest.mark.parametrize("replay_enabled", [False, True], ids=("detector-only", "replay-only"))
+def test_config_manager_accepts_sdc_detection_or_replay_alone(monkeypatch, tmp_path, replay_enabled):
+    monkeypatch.setenv("NPU_ASD_CONFIG", "enable:false")
+    monkeypatch.setenv("NPU_ASD_ENABLE", "0")
+    source = Trainer.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        debug=DebugConfig(deterministic=True),
+        sdc_replayer=SDCReplayer.Config() if replay_enabled else None,
+    )
+    module_name = "_torchtitan_npu_sdc_independent_registry"
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+    args = ["--module", module_name, "--config", "test_config"]
+    if not replay_enabled:
+        args.append("--sdc.gradient-enabled")
+
+    config = ConfigManager().parse_args(args)
+
+    assert (config.sdc_replayer is not None) is replay_enabled
+    assert config.sdc.gradient_enabled is not replay_enabled
+
+
+def test_config_manager_overrides_recipe_owned_optional_components(monkeypatch, tmp_path):
+    from torchtitan_npu.config import CompileConfig, ModelCompileConfig
+    from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager as NPUCheckpointManager
+
+    @dataclass(kw_only=True, slots=True)
+    class RecipeCompileConfig(CompileConfig):
+        recipe_policy: str = "model-only"
+
+    class RecipeCheckpointer(NPUCheckpointManager):
+        @dataclass(kw_only=True, slots=True)
+        class Config(NPUCheckpointManager.Config):
+            recipe_policy: str = "retain-me"
+
+    module_name = "_torchtitan_npu_optional_owner_registry"
+    source = TrainerEx.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        compile=RecipeCompileConfig(components=[], model=ModelCompileConfig()),
+        checkpointer=RecipeCheckpointer.Config(interval=11, folder="recipe-checkpoints"),
+    )
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+    base = ["--module", module_name, "--config", "test_config"]
+
+    configured = ConfigManager().parse_args(
+        [
+            *base,
+            "--compile.model.backend",
+            "aot_eager",
+            "--compile.model.no-fullgraph",
+            "--checkpointer.interval",
+            "17",
+            "--checkpointer.extensions.verify-hash-manifest",
+        ]
+    )
+
+    assert type(configured.compile) is RecipeCompileConfig
+    assert configured.compile.components == []
+    assert configured.compile.recipe_policy == "model-only"
+    assert isinstance(configured.compile.model, ModelCompileConfig)
+    assert configured.compile.model.backend == "aot_eager"
+    assert configured.compile.model.fullgraph is False
+    assert type(configured.checkpointer) is RecipeCheckpointer.Config
+    assert configured.checkpointer._owner is RecipeCheckpointer
+    assert configured.checkpointer.recipe_policy == "retain-me"
+    assert configured.checkpointer.folder == "recipe-checkpoints"
+    assert configured.checkpointer.interval == 17
+    assert configured.checkpointer.extensions.verify_hash_manifest is True
+    assert source.compile.model.backend == "inductor"
+    assert source.compile.model.fullgraph is True
+    assert source.checkpointer.interval == 11
+    assert source.checkpointer.extensions.verify_hash_manifest is False
+
+
+@pytest.mark.parametrize("recipe_owned", [False, True], ids=("upstream-native", "recipe-native"))
+def test_config_manager_selects_native_checkpointer_owner(monkeypatch, tmp_path, recipe_owned):
+    pytest.importorskip("torch_checkpointing")
+    from torchtitan.components.checkpointer.torch_checkpointing import TorchCheckpointingManager as NativeManager
+
+    from torchtitan_npu.extensions.torchtitan.components.torch_checkpointing import (
+        TorchCheckpointingManager as NPUNativeManager,
+    )
+
+    class RecipeNativeManager(NativeManager):
+        @dataclass(kw_only=True, slots=True)
+        class Config(NativeManager.Config):
+            pass
+
+    source_manager = RecipeNativeManager if recipe_owned else NativeManager
+    expected_manager = RecipeNativeManager if recipe_owned else NPUNativeManager
+    source = Trainer.Config(
+        model=_debug_model(),
+        hf_assets_path=str(tmp_path),
+        checkpointer=source_manager.Config(interval=11),
+    )
+    module_name = "_torchtitan_npu_native_checkpointer_registry"
+    _install_config_registry(monkeypatch, module_name, lambda: source)
+
+    config = ConfigManager().parse_args(
+        ["--module", module_name, "--config", "test_config", "--checkpointer.interval", "7"]
+    )
+
+    assert config.checkpointer._owner is expected_manager  # pylint: disable=protected-access
+    assert config.checkpointer.interval == 7

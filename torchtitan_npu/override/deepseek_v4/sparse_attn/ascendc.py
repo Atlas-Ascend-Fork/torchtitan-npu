@@ -6,7 +6,7 @@
 
 """Override: run DeepSeek-V4 DSA with fused AscendC TND kernels.
 
-This module holds the AscendC backend: the AI_CPU metadata tier the fused path consumes
+This module holds the AscendC backend: the record tier the fused path consumes
 (``AscV4Metadata`` + the ``*_metadata`` fills, built by
 ``AscCompressedSparseInnerAttention.Config.build_attention_metadata``, upstream
 #4897's seam) and the fused TND kernel (``AscCompressedSparseInnerAttention``).
@@ -14,46 +14,109 @@ The ``sparse_attn`` package ``__init__`` defines the registration, so the
 override path stays ``override.deepseek_v4.sparse_attn.asc``.
 
 The fused path only bridges the AscendC TND kernels' forward/backward with a
-slim ``torch.autograd.Function``.  The indexer is the separate
+slim ``torch.autograd.Function``.  The selector is the separate
 ``lightning_indexer.asc`` override: this bridge consumes its ``topk_indices``,
-and SMLAG's backward emits the teacher on the indexer's ``topk_scores`` edge.
-All AscendC AI_CPU metadata is precomputed at the backend's own metadata boundary and
+and SMLAG's backward emits the teacher on the selector's ``topk_scores`` edge.
+All AscendC metadata is precomputed at the backend's own metadata boundary and
 carried in the registered ``AscV4Metadata``, so this module never builds or
-caches metadata per layer; because they describe *frames*, the CP
-transform rebuilds them for this rank (``prepare_cp_metadata``).  The CP path's
-``S(1) -> R`` sharding gathers the KV streams to the whole row at the wrapper
-boundary, and the frames' ``seqused`` limits each rank's view.  Every fused
+caches metadata per layer; because the records describe *frames*, the CP
+backend builds the records from rank-local frames.
+The CP path gathers the compressed key stream to the whole row at the wrapper
+boundary and exchanges only the sliding window's missing tokens, and the frames'
+``seqused`` limits each rank's view.  Every fused
 kernel of arch22, however, anchors its mask at the *end* of the key frame it is
 given (it reads no ``seqused`` there), so on that SoC the options state the reach
 itself as the frame and the wrapper compacts both gathered rows onto it before the
-kernel call -- the metadata's ``a3_workaround``, built once per microbatch beside the
-AI_CPU metadata (``override/a3_workaround.py``).  The kernels therefore see the reach as
+kernel call -- the entry's ``a3_workaround``, built once per microbatch beside the
+records (``override/a3_workaround.py``).  The kernels therefore see the reach as
 their key frame's end, while the picks and indices keep the model's
-document-local numbering.  There is no container or ``_assemble_tnd`` step.
+document-local numbering.  There is no container or ``_assemble_tnd`` step
+anymore.
 
 The kernel inputs follow the training autocast contract: q/k/v are bf16 and
 the sink is fp32 — an eager-fp32 caller fails loudly at the kernel's dtype
 check.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
-import cann_ops_transformer  # noqa: F401  (registers the torch.ops below)
+import spmd_types as spmd
 import torch
+from cann_ops_transformer import (
+    lightning_indexer_metadata,
+    sparse_flash_mla_grad_metadata,
+    sparse_flash_mla_metadata,
+    sparse_lightning_indexer_kl_loss_grad_metadata,
+)
+from torchtitan.models.common.attention import create_varlen_metadata_for_document
+from torchtitan.models.deepseek_v4.compressor import SparseIndexerLoss
 
+from torchtitan_npu.models.common.metadata import KernelFrame
 from torchtitan_npu.models.deepseek_v4.attention import CompressedSparseInnerAttention
-from torchtitan_npu.models.deepseek_v4.indexer_loss import IndexerLoss
-from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata, KernelFrame
+from torchtitan_npu.models.deepseek_v4.indexer_loss import scale_fused_teacher
+from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
 from torchtitan_npu.override import _IS_A5
-from torchtitan_npu.override.deepseek_v4.asc_metadata import AicpuGeometry, AscV4Metadata
-from torchtitan_npu.patches.torchtitan.models.common.aux_loss import AuxLoss
+from torchtitan_npu.override.a3_workaround import A3KeyWorkaround
+from torchtitan_npu.override.deepseek_v4.metadata import (
+    LI_CMP_RATIO,
+    AicpuGeometry,
+    AicpuMetadata,
+    AscLightningIndexerMetadata,
+    AscSparseAttentionMetadata,
+    lightning_indexer_options,
+)
+from torchtitan_npu.override.deepseek_v4.metadata import (
+    AscV4Metadata as AscV4Metadata,
+)
 
 _LAYOUT = "TND"
 _ORI_MASK_MODE = 4
 _CMP_MASK_MODE = 3
 
 
-def kernel_options(
+# ---------------------------------------------------------------------------
+# AscendC metadata layer
+# ---------------------------------------------------------------------------
+#
+# The AscendC backend's metadata is the model-dir row plus its own record
+# tier: after the document-packed row is built, this backend fills
+# the precomputed AscendC ``*_metadata`` kernel outputs (lightning_indexer,
+# sparse_flash_mla, sparse_flash_mla_grad,
+# sparse_lightning_indexer_kl_loss_grad) into an ``AscV4Metadata`` wrapper,
+# keeping the model-dir metadata NPU-free.  Those kernels take only shape
+# information, so their results are layer-invariant and reused by every DSA
+# layer and by the backward pass.  ``AscCompressedSparseInnerAttention.Config``
+# builds the records for the frames selected by the backend.
+
+
+def _selector_records(
+    q: KernelFrame,
+    key_frame: KernelFrame | None,
+    geometry: AicpuGeometry,
+    ratio: int,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """The selector's forward record and its SLIG backward record, for one geometry."""
+    if ratio != LI_CMP_RATIO or key_frame is None:
+        return None, None
+    frames = lightning_indexer_options(ratio=ratio, q=q, cmp_k=key_frame)
+    li_record = lightning_indexer_metadata(
+        geometry.index_num_heads,
+        1,
+        geometry.index_head_dim,
+        geometry.index_topk,
+        **frames,
+    )
+    slig_metadata = sparse_lightning_indexer_kl_loss_grad_metadata(
+        geometry.index_num_heads,
+        1,
+        geometry.index_head_dim,
+        topk=geometry.index_topk,
+        **frames,
+    )
+    return li_record, slig_metadata
+
+
+def _sparse_attention_options(
     *,
     q: KernelFrame,
     swa_k: KernelFrame,
@@ -63,7 +126,7 @@ def kernel_options(
 ):
     """The options the SMLA/SMLAG kernels and their metadata builders share.
 
-    ``swa_k`` / ``cmp_k`` are the frames the kernels are addressed with: the metadata's own, which on
+    ``swa_k`` / ``cmp_k`` are the frames the kernels are addressed with: the entry's own, which on
     arch22 are the per-document reach this rank may read (``a3_workaround``).
     """
     has_cmp = cmp_k is not None
@@ -85,28 +148,32 @@ def kernel_options(
     )
 
 
-def kernel_aicpu_metadata(
-    *,
+def _sparse_attention_records(
     q: KernelFrame,
     swa_k: KernelFrame,
     cmp_k: KernelFrame | None,
-    ratio: int,
     geometry: AicpuGeometry,
-    has_indexer: bool,
+    ratio: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The SMLA/SMLAG AI_CPU metadata for these frames."""
-    options = kernel_options(q=q, swa_k=swa_k, cmp_k=cmp_k, ratio=ratio, window_size=geometry.window_size)
+    """The SMLA/SMLAG records for these frames."""
+    options = _sparse_attention_options(
+        q=q,
+        swa_k=swa_k,
+        cmp_k=cmp_k,
+        ratio=ratio,
+        window_size=geometry.window_size,
+    )
     has_cmp_kv = cmp_k is not None
     geometry_kwargs = dict(
         ori_topk=0,
-        # Only a geometry with an indexer selects compressed entries.  A ratio-128 HCA layer
+        # Only the ratio-4 CSA geometry selects compressed entries.  A ratio-128 HCA layer
         # addresses the whole causal prefix, and the kernel rejects a non-zero ``cmp_topk``
         # with a ratio above 4 (the error the A3 integration run surfaced).
-        cmp_topk=geometry.index_topk if has_indexer else 0,
+        cmp_topk=geometry.index_topk if ratio == LI_CMP_RATIO else 0,
         has_ori_kv=True,
         has_cmp_kv=has_cmp_kv,
     )
-    smla_metadata = torch.ops.cann_ops_transformer.sparse_flash_mla_metadata(
+    smla_metadata = sparse_flash_mla_metadata(
         geometry.num_heads,
         1,
         geometry.head_dim,
@@ -115,7 +182,7 @@ def kernel_aicpu_metadata(
         **options,
         **geometry_kwargs,
     )
-    smla_grad_metadata = torch.ops.cann_ops_transformer.sparse_flash_mla_grad_metadata(
+    smla_grad_metadata = sparse_flash_mla_grad_metadata(
         geometry.num_heads,
         1,
         geometry.head_dim,
@@ -125,64 +192,107 @@ def kernel_aicpu_metadata(
     return smla_metadata, smla_grad_metadata
 
 
-def score_and_scale(aux_loss, p_TK, topk_scores, teacher):
-    """Record the objective's value and scale the teacher the kernel differentiates.
+def build_aicpu_metadata(
+    metadata: DeepSeekV4Metadata,
+    *,
+    geometry: AicpuGeometry,
+) -> AscV4Metadata:
+    """The AscendC record tier over one geometry's frames (upstream #4897).
 
-    A fused port has no injection point: the marginal appears in the attention's backward and the
-    indexer's kernel turns it into parameter gradients, so ``coeff`` over the step's token count is
-    applied here, where the teacher is produced.
+    The frames are the entry's own (``q`` / ``swa_k`` / ``cmp_k``); this builder reads them and
+    returns the same entry with this geometry's records attached.  Because a record describes the
+    frames it was computed for, a re-cut entry -- the CP transform's rank-local chunks -- runs
+    this again rather than reusing records of the frame they came from.
     """
-    denominator = AuxLoss._step_denominator
-    if denominator is None:
+    ratio = metadata.ratio
+    q = metadata.q
+    swa_k = metadata.swa_k
+    cmp_k = metadata.cmp_k
+    if cmp_k is not None and ratio <= 1:
+        cmp_k = None
+    cmp_tokens = int(cmp_k.cu_seqlens[-1]) if cmp_k is not None and ratio > 1 else 0
+    if cmp_k is not None and ratio > 1 and cmp_tokens == 0:
         raise ValueError(
-            "AuxLoss.set_step_denominator() must be called with the step's global valid-token "
-            "count before the first forward."
+            f"batch has no complete compression block for ratio={ratio}; doc-packed sequences "
+            "must be long enough to produce at least one full block."
         )
-    with torch.no_grad():
-        aux_loss.instance_acc.add_(aux_loss._logged_kl(p_TK, topk_scores) / denominator)
-    return teacher * (aux_loss.coeff / denominator)
+    # arch22 anchors its mask at the key frame's end and reads no ``seqused``, so its key frames are
+    # the per-document reach this rank may read.  The workaround is built here, once per microbatch
+    # (the walk inside it synchronises once), and the entry keeps what it built.
+    workaround = None
+    if not _IS_A5:
+        workaround, swa_k, cmp_k = A3KeyWorkaround.build(swa_k=swa_k, cmp_k=cmp_k)
+    li_record, slig_metadata = _selector_records(q, cmp_k, geometry, ratio)
+    smla_metadata, smla_grad_metadata = _sparse_attention_records(q, swa_k, cmp_k, geometry, ratio)
+    record = AicpuMetadata(
+        geometry=geometry,
+        sparse_attn=AscSparseAttentionMetadata(fwd=smla_metadata, bwd=smla_grad_metadata),
+        lightning_indexer=AscLightningIndexerMetadata(fwd=li_record, bwd=slig_metadata),
+    )
+    result = AscV4Metadata(
+        ratio=ratio,
+        q=q,
+        swa_k=swa_k,
+        cmp_k=cmp_k,
+        position_k=metadata.position_k,
+        batch_size=metadata.batch_size,
+        slots=metadata.slots,
+        aicpu_metadata=record,
+        a3_workaround=workaround,
+    )
+    _mark_dynamic(result)
+    return result
+
+
+def _mark_dynamic(metadata: AscV4Metadata) -> None:
+    """Mark batch-dependent leading dimensions so Dynamo does not specialize."""
+    tensors: list[torch.Tensor] = [
+        metadata.q.cu_seqlens,
+        metadata.q.seqused,
+        metadata.swa_k.cu_seqlens,
+        metadata.swa_k.seqused,
+    ]
+    if metadata.cmp_k is not None:
+        tensors += [metadata.cmp_k.cu_seqlens, metadata.cmp_k.seqused]
+        if metadata.cmp_k.residual is not None:
+            tensors.append(metadata.cmp_k.residual)
+    if not _IS_A5:
+        workaround = metadata.a3_workaround
+        assert workaround is not None, "an arch22 entry states the key workaround"
+        tensors += [gather for gather in (workaround.swa_k_gather, workaround.cmp_k_gather) if gather is not None]
+    if metadata.aicpu_metadata.lightning_indexer.fwd is not None:
+        tensors.append(metadata.aicpu_metadata.lightning_indexer.fwd)
+    for tensor in tensors:
+        torch._dynamo.maybe_mark_dynamic(tensor, 0)
+        # Written via setattr: "_dynamo_unbacked_indices" is the dynamo shape
+        # annotation the GraphTrainer tracer reads (torchtitan
+        # experiments/graph_trainer/dynamic_shapes.py); the underscore name is
+        # deliberate and must stay off the codecheck protected-member list.
+        setattr(tensor, "_dynamo_unbacked_indices", {0})  # noqa: B010
 
 
 class _SparseMLA(torch.autograd.Function):
-    """SMLA forward with SMLAG backward, in the TND layout of one packed row.
-
-    ``cmp_k`` is the pooled container (a ratio above one, addressed by ``topk_indices``) or the
-    full-resolution second stream (ratio one).  ``topk_scores`` arrives as the indexer's own
-    scores at the selection and leaves as the teacher: SMLAG produces ``p`` in this backward and
-    the loss scales it into that edge, which is the only thing the indexer's backward reads.
-    """
-
     @staticmethod
     def forward(  # pyrefly: ignore [bad-override]
         ctx,
         q,
         swa_k,
         cmp_k,
-        topk_indices,
+        indices,
         sinks,
         attention_metadata,
+        options,
         softmax_scale,
-        ratio,
-        window_size,
         topk_scores,
         aux_loss,
+        denominator,
+        padding_mask_T,
     ):
-        if not isinstance(attention_metadata, AscV4Metadata):
-            raise TypeError("the fused core needs AscV4Metadata")
-        options = kernel_options(
-            q=attention_metadata.q,
-            swa_k=attention_metadata.swa_k,
-            cmp_k=attention_metadata.cmp_k,
-            ratio=ratio,
-            window_size=window_size,
-        )
-        # The CP window has at least one key for every nonempty query chunk.
-        torch._check(swa_k.size(0) > 0)
         output, lse = torch.ops.cann_ops_transformer.sparse_flash_mla(
             q,
             ori_kv=swa_k,
             cmp_kv=cmp_k,
-            cmp_sparse_indices=topk_indices,
+            cmp_sparse_indices=indices,
             ori_block_table=None,
             cmp_block_table=None,
             sinks=sinks,
@@ -191,31 +301,18 @@ class _SparseMLA(torch.autograd.Function):
             return_softmax_lse=True,
             **options,
         )
-        # Saved so the backward can score the objective: the teacher arrives there, not here.
-        ctx.save_for_backward(q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores)
-        ctx.softmax_scale, ctx.ratio, ctx.window_size = softmax_scale, ratio, window_size
-        ctx.aux_loss = aux_loss
-        # Not the same fact as ``aux_loss``: a forward may carry no carrier while the loss stays
-        # configured, and a gradient cannot be returned for an input that was not in the graph.
-        ctx.has_carrier = topk_scores is not None
-        # A dataclass cannot go through ``save_for_backward``; it holds only the frames the graph
-        # already keeps, and is released when this backward has run.
+        ctx.save_for_backward(q, swa_k, cmp_k, indices, sinks, output, lse, topk_scores, denominator, padding_mask_T)
         ctx.attention_metadata = attention_metadata
+        ctx.options = options
+        ctx.softmax_scale = softmax_scale
+        ctx.aux_loss = aux_loss
         ctx.mark_non_differentiable(lse)
         return output, lse
 
     @staticmethod
     def backward(ctx, grad_output, grad_lse):  # pyrefly: ignore [bad-override]
-        del grad_lse
-        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores = ctx.saved_tensors
-        options = kernel_options(
-            q=ctx.attention_metadata.q,
-            swa_k=ctx.attention_metadata.swa_k,
-            cmp_k=ctx.attention_metadata.cmp_k,
-            ratio=ctx.ratio,
-            window_size=ctx.window_size,
-        )
-        dq, dswa_k, dcmp_k, dsinks, _, teacher = torch.ops.cann_ops_transformer.sparse_flash_mla_grad(
+        q, swa_k, cmp_k, indices, sinks, output, lse, scores, denominator, padding_mask_T = ctx.saved_tensors
+        dq, dswa_k, dcmp_k, dsinks, _, mass = torch.ops.cann_ops_transformer.sparse_flash_mla_grad(
             q,
             grad_output.contiguous(),
             output,
@@ -223,34 +320,22 @@ class _SparseMLA(torch.autograd.Function):
             ori_kv=swa_k,
             cmp_kv=cmp_k,
             ori_sparse_indices=None,
-            cmp_sparse_indices=topk_indices,
-            sinks=sinks,
-            metadata=ctx.attention_metadata.aicpu_metadata.sparse_attn.bwd,
+            cmp_sparse_indices=indices,
             ori_topk_length=None,
             cmp_topk_length=None,
+            sinks=sinks,
+            metadata=ctx.attention_metadata.aicpu_metadata.sparse_attn.bwd,
             softmax_scale=ctx.softmax_scale,
-            **options,
+            **ctx.options,
         )
-        if not ctx.has_carrier:
-            # No teacher edge was threaded through the forward, so nothing to answer for it.
-            return (
-                dq,
-                dswa_k,
-                dcmp_k if cmp_k is not None else None,
-                None,
-                dsinks,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-        # An unused slot holds tiling residue, not a probability: the indexer's kernel stops at the
-        # first ``-1``, and the objective masks those slots for its own ``Z``.  ``p`` travels on.
-        p_TK = teacher.masked_fill(topk_indices < 0, 0.0)
-        teacher_TK = score_and_scale(ctx.aux_loss, p_TK, topk_scores, teacher)
-        # One gradient per forward input, in order.
+        teacher = None
+        if ctx.aux_loss is not None:
+            if mass is None:
+                raise RuntimeError("SparseFlashMLA backward returned no teacher mass for the indexer.")
+            with spmd.no_typecheck():
+                teacher = scale_fused_teacher(
+                    ctx.aux_loss, mass, scores, indices, denominator=denominator, padding_mask_T=padding_mask_T
+                )
         return (
             dq,
             dswa_k,
@@ -260,116 +345,100 @@ class _SparseMLA(torch.autograd.Function):
             None,
             None,
             None,
+            teacher,
             None,
-            teacher_TK,
+            None,
             None,
         )
-
-
-def _compact_key_rows(swa_k, cmp_k, metadata):
-    """arch22 reads only this rank's reach, so both key streams are compacted onto it.
-
-    The gathers are differentiable, so the kernels' gradients scatter back onto the gathered
-    rows; on the rank whose reach is every document in full they are the identity.
-    """
-    if _IS_A5:
-        return swa_k, cmp_k
-    workaround = metadata.a3_workaround
-    assert workaround is not None, "an arch22 metadata states the key workaround"
-    if workaround.swa_k_gather is not None:
-        swa_k = swa_k.index_select(0, workaround.swa_k_gather)
-    if cmp_k is not None and workaround.cmp_k_gather is not None:
-        cmp_k = cmp_k.index_select(0, workaround.cmp_k_gather)
-    return swa_k, cmp_k
 
 
 class AscSparseMLAMixin:
-    """The kernel-facing half both stacks' fused cores share.
-
-    The reference cores differ (V4's single indexer against V4.1's indexer modes and kv
-    sources), so the ports share behaviour here rather than a base class: the row/TND
-    translation, the arch22 compaction and the Function call.
-    """
+    """Translate packed TND operands and run the shared SMLA/SMLAG pair."""
 
     training: bool
     softmax_scale: float
-    compress_ratio: int
-    window_size: int
-    # ``None`` on a layer without the objective; the fused core only reads it.
-    aux_loss: IndexerLoss | None
+    aux_loss: SparseIndexerLoss | None
 
-    def __init__(self, config) -> None:
-        super().__init__(config)  # pyrefly: ignore [bad-argument-count]
-        self.num_heads = config.num_heads
-        self.head_dim = config.head_dim
-        self.index_num_heads = config.index_num_heads
-        self.index_head_dim = config.index_head_dim
+    def _attention_function(self, metadata) -> type[torch.autograd.Function]:
+        return _SparseMLA
 
-    def forward(  # pyrefly: ignore [bad-override]
+    def forward(
         self,
         q,
         swa_k,
-        attn_sink: torch.Tensor,
-        attention_metadata,
+        attn_sink,
         *,
-        cmp_k=None,
-        topk_indices=None,
-        topk_scores=None,
-    ) -> torch.Tensor:
-        """One fixed query chunk against the keys the module boundary already gathered."""
-        batch_size, seqlen = q.shape[0], q.shape[1]
-        swa_k, cmp_k = _compact_key_rows(
-            swa_k.flatten(0, 1),
-            None if cmp_k is None else cmp_k.flatten(0, 1),
-            attention_metadata,
-        )
-        swa_k = swa_k.unsqueeze(1).contiguous()
-        if cmp_k is not None:
-            cmp_k = cmp_k.unsqueeze(1).contiguous()
-        indices = None if topk_indices is None else topk_indices.reshape(-1, 1, topk_indices.shape[-1])
-        # Training-only by-product: its gradient is the indexer's only edge.
-        aux_loss = self.aux_loss
-        carrier = None
-        if self.training and topk_scores is not None and aux_loss is not None:
-            carrier = topk_scores.reshape(-1, 1, topk_scores.shape[-1])
-        output, _lse = _SparseMLA.apply(
-            q.flatten(0, 1),
-            swa_k,
-            cmp_k,
-            indices,
+        cmp_k,
+        topk_indices,
+        topk_scores,
+        attention_metadata,
+        options,
+        compact_keys,
+        denominator,
+        padding_mask_T,
+    ):
+        aux_loss = self.aux_loss if self.training else None
+        scores = None
+        if aux_loss is not None:
+            if denominator is None:
+                raise RuntimeError("SparseIndexerLoss requires aux_loss_denominator.")
+            assert topk_scores is not None and topk_indices is not None
+            scores = topk_scores.reshape(-1, 1, topk_scores.shape[-1])
+        if compact_keys:
+            workaround = attention_metadata.a3_workaround
+            assert workaround is not None, "an arch22 entry states the key workaround"
+            if workaround.swa_k_gather is not None:
+                swa_k = swa_k.index_select(0, workaround.swa_k_gather)
+            if cmp_k is not None and workaround.cmp_k_gather is not None:
+                cmp_k = cmp_k.index_select(0, workaround.cmp_k_gather)
+        return self._attention_function(attention_metadata).apply(
+            q,
+            swa_k.unsqueeze(1).contiguous(),
+            None if cmp_k is None else cmp_k.unsqueeze(1).contiguous(),
+            None if topk_indices is None else topk_indices.reshape(-1, 1, topk_indices.shape[-1]),
             attn_sink.float(),
             attention_metadata,
+            options,
             self.softmax_scale,
-            self.compress_ratio,
-            self.window_size,
-            carrier,
+            scores,
             aux_loss,
+            denominator,
+            padding_mask_T,
         )
-        return output.reshape(batch_size, seqlen, *output.shape[1:])
 
 
 class AscCompressedSparseInnerAttention(AscSparseMLAMixin, CompressedSparseInnerAttention):
-    """Run SMLA/SMLAG in a local TND layout, consuming the indexer's selection.
+    """Run SMLA/SMLAG in a local TND layout, consuming the selector's selection.
 
-    The core reads this geometry's frames and calls the AscendC ops directly; the indexer is the
-    separate ``lightning_indexer.asc`` override, which emits ``topk_indices`` and the student
-    scores this core's backward writes the scaled teacher onto.
+    The core reads this geometry's
+    frames (queries on this rank's chunks) and calls the AscendC ops directly.  The selector's
+    forward/backward is **not** here: it is the separate ``lightning_indexer.asc`` override,
+    which emits ``topk_indices`` and the teacher carrier.  This core consumes both, and its
+    SMLAG backward writes the raw teacher onto the carrier's gradient.  The container/plan
+    assembly is gone: the compressor produces the whole compressed row through the core's
+    ``S(1) -> R`` gather, and the frames' ``seqused`` limits each rank's view.  On arch22 both KV
+    streams are then compacted onto this rank's reach, because these kernels anchor their mask at
+    the key frame's end -- the same frame the selector picked in -- and the gradients scatter back
+    through the compaction.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(CompressedSparseInnerAttention.Config):
-        """The fused config: the reference core's fields plus the geometry its AI_CPU metadata need."""
+        """The fused config: the reference core's fields plus the geometry its records need."""
 
         num_heads: int  # pyrefly: ignore [bad-override]
         head_dim: int
-        """The main attention geometry the SMLA/SMLAG AI_CPU metadata are sized with."""
+        """The main attention geometry the SMLA/SMLAG records are sized with."""
 
         index_num_heads: int
         index_head_dim: int
-        """The indexer geometry its metadata and SLIKG backward are sized with."""
+        """The selector geometry its record and SLIKG backward are sized with."""
 
-        aux_loss: IndexerLoss.Config | None = None  # pyrefly: ignore [bad-override]
-        """The indexer objective this core's backward scores the teacher by."""
+        aux_loss: SparseIndexerLoss.Config | None = None
+
+        @property
+        def attention_metadata_key(self):
+            return (type(self), self.compress_ratio)
 
         @property
         def geometry(self) -> AicpuGeometry:
@@ -393,22 +462,82 @@ class AscCompressedSparseInnerAttention(AscSparseMLAMixin, CompressedSparseInner
         ) -> AscV4Metadata:
             """This backend's per-microbatch metadata (upstream #4897).
 
-            The model-dir plain row plus the AI_CPU metadata tier: this geometry's four ``*_metadata``
+            The model-dir plain row plus the record tier: this geometry's four ``*_metadata``
             kernel outputs, computed here once per microbatch for every layer of the geometry.
             """
-            del padding_mask, max_num_documents, max_context_length
-            metadata = DeepSeekV4Metadata.from_positions(positions, self.compress_ratio)
-            return AscV4Metadata.build_aicpu_metadata(metadata, geometry=self.geometry)
+            from torchtitan_npu.models.deepseek_v4.metadata import build_v4_metadata
 
-        def build_aclgraph_metadata(self, positions, *, document_capacity, **_kwargs):
-            """Build this backend's AI_CPU metadata from ACLGraph's fixed frames."""
-            from torchtitan_npu.models.deepseek_v4.aclgraph_metadata import build_v4_metadata
+            documents = create_varlen_metadata_for_document(
+                positions,
+                padding_mask=padding_mask,
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            )
+            with spmd.no_typecheck():
+                cu = torch.unique_consecutive(documents.cu_seq_q)
+            row = build_v4_metadata(positions, self.compress_ratio, cu_seq_q=cu, build_slots=False)
+            fused = build_aicpu_metadata(row, geometry=self.geometry)
+            return replace(fused, documents=documents)
 
-            metadata = build_v4_metadata(positions, self.compress_ratio, document_capacity=document_capacity)
-            if hasattr(self, "quant_mode"):
-                from torchao_npu.quantized_modules.deepseek_v4.attention_metadata import QuantV4Metadata
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self.num_heads = config.num_heads
+        self.head_dim = config.head_dim
+        self.index_num_heads = config.index_num_heads
+        self.index_head_dim = config.index_head_dim
+        self.aux_loss = config.aux_loss.build() if config.aux_loss is not None else None
 
-                return QuantV4Metadata.build_aicpu_metadata(
-                    metadata, geometry=self.geometry, quant_mode=self.quant_mode
-                )
-            return AscV4Metadata.build_aicpu_metadata(metadata, geometry=self.geometry)
+    def _parallelize(self, parallelism_context):
+        if parallelism_context.get_optional_mesh("tp") is not None:
+            raise NotImplementedError("DeepSeek-V4 SMLA requires TP=1.")
+        super()._parallelize(parallelism_context)
+
+    def forward(  # pyrefly: ignore [bad-override]
+        self,
+        q,
+        swa_k,
+        attn_sink: torch.Tensor,
+        *,
+        cmp_k=None,
+        topk_indices=None,
+        topk_scores=None,
+        attention_metadata: AscV4Metadata,
+        aux_loss_denominator=None,
+        padding_mask_T=None,
+    ) -> torch.Tensor:
+        indices = topk_indices
+        if indices is not None and indices.size(-1) < self.index_topk:
+            padding = (0, self.index_topk - indices.size(-1))
+            indices = torch.nn.functional.pad(indices, padding, value=-1)
+            if topk_scores is not None:
+                topk_scores = torch.nn.functional.pad(topk_scores, padding, value=float("-inf"))
+        with spmd.no_typecheck():
+            if not isinstance(attention_metadata, AscV4Metadata):
+                raise TypeError("SMLA requires the AscV4Metadata its config built.")
+            if self.compress_ratio == 4 and (cmp_k is None or indices is None):
+                raise ValueError("ratio-4 SMLA requires cmp_k and topk_indices together.")
+            options = _sparse_attention_options(
+                q=attention_metadata.q,
+                swa_k=attention_metadata.swa_k,
+                cmp_k=attention_metadata.cmp_k,
+                ratio=self.compress_ratio,
+                window_size=self.window_size,
+            )
+            has_pool = attention_metadata.cmp_k is not None
+            output, _ = super().forward(
+                q,
+                swa_k,
+                attn_sink,
+                cmp_k=cmp_k if has_pool else None,
+                topk_indices=indices if has_pool else None,
+                topk_scores=topk_scores,
+                attention_metadata=attention_metadata,
+                options=options,
+                compact_keys=not _IS_A5,
+                denominator=aux_loss_denominator,
+                padding_mask_T=padding_mask_T,
+            )
+            output = output.reshape(q.shape[0], *output.shape[1:])
+        if spmd.is_type_checking():
+            spmd.assert_type(output, spmd.get_local_type(q), spmd.get_partition_spec(q))
+        return output

@@ -6,7 +6,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen.svg?style=flat)](#特性支持概览)
 [![license](https://img.shields.io/badge/license-BSD_3--Clause-lightgrey.svg)](LICENSE)
-[![contributing](https://img.shields.io/badge/CONTRIBUTING-teal)](docs/community/governance.md)
+[![contributing](https://img.shields.io/badge/CONTRIBUTING-teal)](CONTRIBUTING.md)
 [![SIG](https://img.shields.io/badge/SIG-framework--adapter-yellow)](https://gitcode.com/cann/community/tree/master/CANN/sigs/framework-adapter)
 [![pypi](https://img.shields.io/badge/pypi-0.2.2.post2-blue)](https://pypi.org/project/torchtitan-npu/)
 [![zread](https://img.shields.io/badge/Ask_Zread-_.svg?style=plastic&color=00b0aa&labelColor=000000&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB3aWR0aD0iMTYiIGhlaWdodD0iMTYiIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj4KPHBhdGggZD0iTTQuOTYxNTYgMS42MDAxSDIuMjQxNTZDMS44ODgxIDEuNjAwMSAxLjYwMTU2IDEuODg2NjQgMS42MDE1NiAyLjI0MDFWNC45NjAxQzEuNjAxNTYgNS4zMTM1NiAxLjg4ODEgNS42MDAxIDIuMjQxNTYgNS42MDAxSDQuOTYxNTZDNS4zMTUwMiA1LjYwMDEgNS42MDE1NiA1LjMxMzU2IDUuNjAxNTYgNC45NjAxVjIuMjQwMUM1LjYwMTU2IDEuODg2NjQgNS4zMTUwMiAxLjYwMDEgNC45NjE1NiAxLjYwMDFaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00Ljk2MTU2IDEwLjM5OTlIMi4yNDE1NkMxLjg4ODEgMTAuMzk5OSAxLjYwMTU2IDEwLjY4NjQgMS42MDE1NiAxMS4wMzk5VjEzLjc1OTlDMS42MDE1NiAxNC4xMTM0IDEuODg4MSAxNC4zOTk5IDIuMjQxNTYgMTQuMzk5OUg0Ljk2MTU2QzUuMzE1MDIgMTQuMzk5OSA1LjYwMTU2IDE0LjExMzQgNS42MDE1NiAxMy43NTk5VjExLjAzOTlDNS42MDE1NiAxMC42ODY0IDUuMzE1MDIgMTAuMzk5OSA0Ljk2MTU2IDEwLjM5OTlaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik0xMy43NTg0IDEuNjAwMUgxMS4wMzg0QzEwLjY4NSAxLjYwMDEgMTAuMzk4NCAxLjg4NjY0IDEwLjM5ODQgMi4yNDAxVjQuOTYwMUMxMC4zOTg0IDUuMzEzNTYgMTAuNjg1IDUuNjAwMSAxMS4wMzg0IDUuNjAwMUgxMy43NTg0QzE0LjExMTkgNS42MDAxIDE0LjM5ODQgNS4zMTM1NiAxNC4zOTg0IDQuOTYwMVYyLjI0MDFDMTQuMzk4NCAxLjg4NjY0IDE0LjExMTkgMS42MDAxIDEzLjc1ODQgMS42MDAxWiIgZmlsbD0iI2ZmZiIvPgo8cGF0aCBkPSJNNCAxMkwxMiA0TDQgMTJaIiBmaWxsPSIjZmZmIi8%2BCjxwYXRoIGQ9Ik00IDEyTDEyIDQiIHN0cm9rZT0iI2ZmZiIgc3Ryb2tlLXdpZHRoPSIxLjUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K&logoColor=ffffff)](https://zread.ai/hicann/torchtitan-npu)
@@ -21,10 +21,15 @@
 
 本插件通过 torchtitan 配置级 override 和 PyTorch backend 注册机制扩展上游能力，涵盖 NPU 融合算子、显存管理、分布式并行以及调试维测等能力。
 
-## 社群
-[![SIG](https://img.shields.io/badge/SIG-framework--adapter-yellow)](https://gitcode.com/cann/community/tree/master/CANN/sigs/framework-adapter)
+# 快速开始
 
-SIG 例会：[sig-framework-adapter](https://meeting.osinfra.cn/cann?sig=sig-framework-adapter)
+首次运行前，请按[安装指南](docs/user-guides/installation.md)准备训练环境，再按任务选择下表中的示例。
+
+| 模型 | 任务 | 硬件 | 开始 |
+| --- | --- | --- | --- |
+| DeepSeek-V4-Flash | 2K eager 调试训练，适合首次运行 | 单张 Ascend NPU | [启动单卡训练](docs/user-guides/quickstart.md#deepseek-v4-flash) |
+| Qwen3.5 / Qwen3.6 / Qwen3.8 27B | 稠密模型文本 SFT，使用已有 HF 权重 | 默认 16 张 NPU | [运行一步 SFT](docs/user-guides/quickstart.md#qwen-27b-sft) |
+| DeepSeek-V4.1-Flash | 查看多模态调试配置 | 单张 Ascend NPU | [查看配置命令](docs/user-guides/quickstart.md#deepseek-v41-config) |
 
 # 最新消息
 
@@ -48,27 +53,34 @@ SIG 例会：[sig-framework-adapter](https://meeting.osinfra.cn/cann?sig=sig-fra
 
 ---
 
-当前季度的规划见 `torchtitan-npu` [Roadmap](https://gitcode.com/cann/torchtitan-npu/issues/133)，欢迎访问。
+项目 2026 年第四季度的重点包括 TorchTitan 上游协作、模型适配、低精度与内存优化，以及训练稳定性。详情见 [Q4 Roadmap](https://gitcode.com/cann/torchtitan-npu/issues/133)。
 
 # 安装
 
-源码安装：
+本项目使用 TorchTitan 0.4.0，配套软件版本和源码安装步骤见[安装指南](docs/user-guides/installation.md)。
 
-```shell
-git clone https://gitcode.com/cann/torchtitan-npu.git
-cd torchtitan-npu
-git checkout master
-pip install -r requirements.txt
-pip install -e .
-```
+# Python 训练配置
 
-详情参见 [安装教程](docs/user-guides/installation.md) 。
+首次运行可按[DeepSeek-V4-Flash 单卡示例](docs/user-guides/quickstart.md#deepseek-v4-flash)准备 tokenizer，在一张 Ascend NPU 上启动 2K eager 调试训练。切换训练配置时，用 `MODULE` 指定 Python 模块，用 `CONFIG` 指定模块中的配置函数。数据路径、训练步数、并行策略和 checkpoint 的设置见 [Python 配置指南](docs/developer_guides/python_recipes.md)。
 
+| 模型类型 | 模型与任务 | 配置与运行说明 |
+| --- | --- | --- |
+| 稠密文本模型 | Qwen3.5 / Qwen3.6 / Qwen3.8 27B 对话、推理过程和工具调用 SFT | [模板、loss mask 与长上下文配置](torchtitan_npu/models/qwen3_5/README.md) |
+| MoE 文本模型 | DeepSeek-V4-Flash 多卡调试 | [8 卡 BF16 eager 配置](torchtitan_npu_recipes/README.md#3-运行配置) |
+| MoE 文本模型 | DeepSeek-V4-Flash 完整模型训练 | [训练配置与验证范围](torchtitan_npu_recipes/README.md#2-当前完整模型配置) |
+| MoE 文本模型 | DeepSeek-V4 / V4.1 对话 SFT | [模型资产、数据及启动步骤](docs/feature_guides/deepseek_sft.md) |
+| 图文模型 | DeepSeek-V4.1-Flash 图文 SFT | [图文对话格式与 DOCCI 样本](docs/feature_guides/deepseek_sft.md#2-准备数据) |
+| MoE 文本模型 | DeepSeek-V4 / V4.1 LoRA 微调 | [V4 训练与 PEFT 导出](docs/feature_guides/deepseek_v4_lora.md) · [V4.1 训练与续训](docs/feature_guides/deepseek_v4_1_lora.md) |
 
-# 快速上手
-快速启动大语言模型的训练任务，参见
-[快速上手文档](docs/user-guides/quickstart.md) 。
+<a id="社群"></a>
+<a id="社区学习"></a>
 
+# 社区活动
+
+欢迎参考[贡献指南](CONTRIBUTING.md)为 torchtitan-npu 作贡献，在 [framework-adapter SIG 例会](https://meeting.osinfra.cn/cann?sig=sig-framework-adapter)上参与讨论，或跟随 [CANN 教程](https://gitcode.com/cann/cann-learning-hub/tree/master/tutorials/sft_training_pipeline)动手练习。
+
+- 学习昇腾硬件和软件栈。[CANN 基础课程](https://gitcode.com/cann/cann-learning-hub/tree/master/quick_start/cann_basics)
+- 学习 SFT 基线、融合算子接入和 Profiling。课程使用随课程提供的环境配套。[CANN 大模型 SFT 教程](https://gitcode.com/cann/cann-learning-hub/tree/master/tutorials/sft_training_pipeline)
 
 <a id="特性支持概览"></a>
 
@@ -94,7 +106,7 @@ pip install -e .
       <td>✅</td>
     </tr>
     <tr>
-      <td>多模态训练（<a href="examples/deepseek_v4_1/readme.md">图文</a>、<a href="examples/qwen3_5/readme.md">视频</a>）</td>
+      <td>多模态训练（<a href="torchtitan_npu_recipes/README.md">图文</a>、<a href="torchtitan_npu_recipes/README.md">视频</a>）</td>
       <td>✅</td>
       <td>✅</td>
     </tr>
@@ -110,7 +122,7 @@ pip install -e .
     </tr>
     <!-- 并行能力 -->
     <tr>
-      <td rowspan="5">并行能力</td>
+      <td rowspan="4">并行能力</td>
       <td>4D 并行 (FSDP2/TP/CP/PP)</td>
       <td>✅</td>
       <td>✅</td>
@@ -126,14 +138,9 @@ pip install -e .
       <td>✅</td>
     </tr>
     <tr>
-      <td><a href="docs/feature_guides/deepep.md">DeepEP（MoE dispatch/combine）</a></td>
+      <td>DeepEP（MoE dispatch/combine）</td>
       <td>✅</td>
       <td>✅</td>
-    </tr>
-    <tr>
-      <td><a href="docs/feature_guides/moonep.md">MoonEP</a></td>
-      <td>❌</td>
-      <td>✅（Ascend 950）</td>
     </tr>
     <!-- 图编译能力 -->
     <tr>
@@ -255,11 +262,11 @@ torchtitan-npu/
 │   │   ├── components/            # 本仓训练组件及接线逻辑
 │   │   ├── cpu_offload/           # CPU offload 运行时与 staging
 │   │   ├── distributed/           # 梯度累积与梯度裁剪扩展
-│   │   ├── experiment/            # Anticipatory Routing、CV Parallel 等实验能力
+│   │   ├── experiment/            # Anticipatory Routing 等实验能力
 │   │   ├── mx_storage_reader/     # MX 量化权重读取能力
 │   │   └── novaswap/              # NovaSwap 显存交换扩展
 │   ├── override/                  # 配置级组件替换，含 common 与模型专属目录
-│   ├── models/                    # 模型实现与并行化（DeepSeek-V3.2/V4/V4.1、Qwen3.5、Gemma3）
+│   ├── models/                    # 模型实现与并行化（DeepSeek-V4/V4.1、Qwen3.5）
 │   ├── ops/                       # CANN 与 NPU 专属算子封装
 │   │   ├── ascendc/               # AscendC 算子适配（导入时自动加载）
 │   │   ├── misc/                  # 杂项算子
@@ -269,7 +276,7 @@ torchtitan-npu/
 │   ├── tools/                     # 随 package 分发的 checkpoint 转换与导出工具
 │   ├── __init__.py                # 导入 package patch 与 extension
 │   └── train.py                   # 训练入口
-├── examples/                      # 各模型训练示例脚本与说明
+├── torchtitan_npu_recipes/          # Python 训练与调试配置
 ├── experiments/                   # 实验性适配包（torchao-npu 量化）
 ├── scripts/                       # 训练与仓库辅助脚本
 ├── tests/                         # 单元测试和测试数据
@@ -287,17 +294,15 @@ torchtitan-npu/
 
 System: Ascend 950，图模式
 
-| 模型 | NPU 数 | 量化 | GBS | 序列长度 | FSDP | TP | PP | CP | EP | 单卡吞吐 (tokens/s) | step time | BF16 MFU 估算上限¹ |
+| 模型 | NPU 数 | 量化 | GBS | 序列长度 | FSDP | TP | PP | CP | EP | 单卡吞吐 (tokens/s) | step time | BF16 MFU |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | MXFP8 | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 2126 | 15.42 s | / |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | MXFP8 | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 2141 | 30.61 s | / |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 128 | BF16 | 8 | 1M | 1 | 1 | 1 | 128 | 128 | 1524 | 42.99 s | 57.7% |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | BF16 | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 1815 | 18.05 s | 35.9% |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | BF16 | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 1826 | 35.89 s | 38.5% |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | QAT | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 2127 | 15.41 s | / |
-| [DeepSeek-V4-Flash](torchtitan_npu/models/deepseek_v4/config_registry.py) | 64 | QAT | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 2139 | 30.63 s | / |
-
-¹ BF16 MFU 在 [TorchTitan MFU 计算公式](https://github.com/pytorch/torchtitan/blob/086bf6c166ec85c1298eb5596fa9bf95f6a2d840/torchtitan/components/metrics.py#L475-L489)的基础上进行修正，注意力按文档内因果可见的滑窗、HCA 压缩前缀及 CSA 选中项计数。Indexer 前向按可见候选计数，Q/K 梯度按选中的 top-k 计数。表中按每条序列只有一个文档段估算上限，Packed 数据按文档段分别累加。
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | MXFP8 | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 2126 | 15.42 s | / |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | MXFP8 | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 1501.6 | 43.64 s | / |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 128 | MXFP8 | 8 | 1M | 1 | 1 | 1 | 128 | 128 | 1325 | 49.46 s | / |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | BF16 | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 1603 | 20.44 s | 28.81% |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | BF16 | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 1421 | 46.12 s | 32.87% |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | QAT | 512 | 4k | 64 | 1 | 1 | 1 | 64 | 1576 | 20.79 s | / |
+| [DeepSeek-V4-Flash](torchtitan_npu_recipes/models/deepseek_v4.py) | 64 | QAT | 64 | 64k | 8 | 1 | 1 | 8 | 64 | 1532 | 42.78 s | / |
 
 # 免责声明
 
@@ -311,7 +316,6 @@ System: Ascend 950，图模式
 
 torchtitan‑npu 功能依赖的 PyTorch 等第三方开源软件，均由第三方社区提供和维护，因第三方开源软件导致的问题的修复依赖相关社区的贡献和反馈。您应理解，torchtitan‑npu 仓库不保证对第三方开源软件本身的问题进行修复，也不保证会测试、纠正所有第三方开源软件的漏洞和错误。
 
-
 # License 声明
 
 ---
@@ -323,9 +327,7 @@ torchtitan‑npu 功能依赖的 PyTorch 等第三方开源软件，均由第三
 
 本项目功能和文档正在持续更新和完善中，欢迎您关注最新版本。
 
-- **问题反馈**：通过GitCode[【Issues】](https://gitcode.com/cann/torchtitan-npu/issues)提交问题。
-- **社区互动**：通过GitCode[【讨论】](https://gitcode.com/cann/torchtitan-npu/discussions)参与交流。
-- **经验分享**：通过GitCode[【Wiki】](https://gitcode.com/cann/torchtitan-npu/wiki)分享经验总结。
+- [问题反馈详细说明](CONTRIBUTING.md#问题反馈与许可)
 - **加入交流群**：通过扫描下方微信二维码添加torchtitan‑npu小助手微信，加入微信群与我们进一步交流。
 
 <img src="docs/assets/torchtitan_npu_contact.png" alt="contact us" width="50%">

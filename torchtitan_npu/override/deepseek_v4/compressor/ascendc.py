@@ -5,12 +5,10 @@
 
 """CANN compressor using the operator's native autograd implementation.
 
-The fused kernel compresses one local stream, addressed by that stream's own ``cu_seqlens``: the
-ratio-4 overlap's carry is not its business (``ContextParallelCompressor`` prepends the
-predecessor block, passes the augmented boundaries and trims the extra output block), so this
-module has no process group and no CP branch.  The kernel's zero tiling table is an operator
-input built here, from the stream's own shape symbols, never from a host maximum that a traced
-graph would bake in; the model-level compressor interface does not know it exists.
+The fused kernel compresses one local stream, addressed by that stream's own ``cu_seqlens``.
+The kernel's zero tiling table is an operator input built here, from the stream's own shape
+symbols, never from a host maximum that a traced graph would bake in; the model-level compressor
+interface does not know it exists.
 """
 
 from __future__ import annotations
@@ -19,8 +17,9 @@ from dataclasses import dataclass
 
 import torch
 
-from torchtitan_npu.models.deepseek_v4.compressor import Compressor, CompressorImplementation
 from torchtitan_npu.ops.ascendc.compressor import load_compressor
+
+from ..context_parallel import CPCompressor
 
 
 def _state_inputs(
@@ -48,51 +47,72 @@ def _state_inputs(
     return state_block_table, state_cache, cu_seqlens, seqused
 
 
-class AscCompressor(CompressorImplementation):
+class AscCompressor(CPCompressor):
+    """Fuse complete packed groups while retaining the upstream compressor layout.
+
+    CANN emits partial groups, whereas upstream packs only complete groups and
+    keeps unused pool slots. Partial or empty documents therefore use upstream
+    arithmetic. Checking document alignment synchronizes in eager execution;
+    this dispatch is not a compilation path.
+    """
+
     @dataclass(kw_only=True, slots=True)
-    class Config(CompressorImplementation.Config):
-        pass
+    class Config(CPCompressor.Config):
+        fused_pooling: bool = True
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config):
         super().__init__(config)
-        self._compressor_fn = load_compressor()
+        self.fused_pooling = config.fused_pooling
+        self._compressor_fn = None
 
-    def forward(
-        self,
-        compressor: Compressor,
-        x: torch.Tensor,
-        positions: torch.Tensor,
-        *,
-        cu_seqlens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        ratio = compressor.compress_ratio
+    def _compress(self, x, positions, cu_seqlens):
+        if not self.fused_pooling:
+            return super()._compress(x, positions, cu_seqlens)
+        ratio = self.compress_ratio
+        seqlen = x.shape[0]
+        if seqlen == 0:
+            return super()._compress(x, positions, cu_seqlens)
         if cu_seqlens is None:
-            raise ValueError("the CANN compressor requires the local stream's cu_seqlens")
+            if seqlen % ratio:
+                return super()._compress(x, positions, cu_seqlens)
+            cu_seqlens = torch.tensor([0, seqlen], dtype=torch.int32, device=x.device)
+        else:
+            native_cu_seqlens = cu_seqlens
+            # Native metadata reserves unused document slots by repeating the
+            # final boundary. Keep the first end marker and every internal
+            # boundary, including real empty documents, for backend dispatch.
+            end_index = torch.searchsorted(cu_seqlens, cu_seqlens[-1], right=False)
+            indices = torch.arange(cu_seqlens.numel(), device=cu_seqlens.device)
+            cu_seqlens = cu_seqlens[indices <= end_index]
+            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
+            if not bool(((lengths > 0) & (lengths % ratio == 0)).all()):
+                return super()._compress(x, positions, native_cu_seqlens)
+
         state_block_table, state_cache, cu_seqlens, seqused = _state_inputs(
             cu_seqlens,
-            x,
+            x.unsqueeze(0),
             ratio=ratio,
-            head_dim=compressor.head_dim,
+            head_dim=self.head_dim,
         )
+        if self._compressor_fn is None:
+            self._compressor_fn = load_compressor()
         pooled = self._compressor_fn(
-            x.reshape(-1, x.shape[-1]).contiguous(),
-            compressor.wkv.weight,
-            compressor.wgate.weight,
+            x.contiguous(),
+            self.wkv.weight,
+            self.wgate.weight,
             state_cache,
-            # CANN also allocates saved softmax/KV outputs with APE's dtype.
-            compressor.ape.float(),
+            self.ape.float(),
             cmp_ratio=ratio,
             state_block_table=state_block_table,
             cu_seqlens=cu_seqlens,
             seqused=seqused,
-            coff=1 + int(compressor.overlap),
+            coff=1 + int(self.overlap),
             cache_mode=1,
         )
-        # CANN allocates at least this many rows. narrow keeps the exact block count in the backward graph.
-        pooled = compressor.norm(pooled.narrow(0, 0, x.shape[1] // ratio).to(x.dtype))
-        return (
-            compressor.rope(pooled.unsqueeze(0).unsqueeze(2), positions=positions[..., ::ratio])
-            .squeeze(0)
-            .squeeze(1)
-            .unsqueeze(0)
+        pooled = self.norm(pooled[: seqlen // ratio].to(x.dtype))
+        nope, rope = pooled.split([self.head_dim - self.rope_head_dim, self.rope_head_dim], dim=-1)
+        comp_positions = (
+            positions[::ratio] if positions is not None else torch.arange(0, seqlen, ratio, device=x.device)
         )
+        rope = self.rope(rope.unsqueeze(1), positions=comp_positions).squeeze(1)
+        return torch.cat((nope, rope), dim=-1)

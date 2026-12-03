@@ -3,309 +3,200 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Document boundaries, kernel frames and batch-local CP routing; no communication."""
+"""Document-packed attention metadata for DeepSeek-V4.
 
-from __future__ import annotations
+The contract is the V4.1 one: **one** dataclass with **one** set of fields describes a geometry at
+every context-parallel degree, and only the values differ.  An entry is built once per microbatch
+per geometry by the attention backend's config (the map key is that backend's class plus the
+layer's compression ratio) and handed to every layer of the geometry, exactly as upstream #4897's
+seam does.
 
-from dataclasses import dataclass, replace
-from typing import Self
+The container grid is ``[B, S]``: ``B`` is the query container's leading dimension and ``S`` its
+per-sample sequence length, so at CP=1 the flattened microbatch has ``B * S`` tokens.  The fused
+path supports ``B > 1`` at CP=1; CP>1 currently requires a single batch row.  The frames below are
+**document**-granular, so the container's row count has no carrier among them and is stated once
+as :attr:`DeepSeekV4Metadata.batch_size`.
+
+The row is described by one :class:`~torchtitan_npu.models.common.metadata.KernelFrame` per
+addressed tensor -- the queries, the sliding-window keys and, for a geometry that pools, the
+compressed keys.  :func:`build_v4_metadata` derives them from the row's boundaries, so the
+reference core and a fused port grid the same frames; a vendor backend attaches only the AI_CPU
+records its kernels launch.  A kernel that cannot read these frames as they are -- arch22's TND
+kernels ignore ``seqused`` and anchor their mask at the frame's end -- restates them at its own call
+site (``override/a3_workaround.py``) rather than here: nothing about the row changes.
+
+Nothing here describes the compressor's *internal* stream: the ratio-4 carry belongs to the
+context-parallel module replacement, not to the eager compressor.  At one degree a compressor
+stays CP-agnostic: it sees one local stream, one set of positions and, for the overlap, one set
+of ``cu_seqlens``.
+"""
+
+from dataclasses import dataclass
 
 import torch
-from torch.utils._pytree import SUPPORTED_NODES, register_dataclass
+from torchtitan.models.common.attention import VarlenAttentionMetadata, create_varlen_metadata_for_document
 
-from torchtitan_npu.models.deepseek_v4.cp_layout import DocumentRanges
+from torchtitan_npu.models.common.alignment import require_document_alignment
+from torchtitan_npu.models.common.document_intervals import document_intervals
+from torchtitan_npu.models.common.metadata import KernelFrame
 
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class KernelFrame:
-    """Boundaries and visible prefixes of one kernel operand."""
-
-    cu_seqlens: torch.Tensor
-    seqused: torch.Tensor
-    residual: torch.Tensor | None = None
-
-
-def _xchg_metadata(token_locations, requested_tokens, *, rank):
-    """Route each consumer's requested global tokens from their physical owners.
-
-    token_locations[token] = owner_rank * local_length + owner_local_index.
-    Requests are unique and ordered; receives concatenate them in source-rank order.
-    """
-    local_length = token_locations.numel() // len(requested_tokens)
-    owners = token_locations // local_length
-    outgoing = [tokens[owners[tokens] == rank] for tokens in requested_tokens]
-    wanted = requested_tokens[rank]
-    incoming = [wanted[owners[wanted] == peer] for peer in range(len(requested_tokens))]
-    return (
-        token_locations[torch.cat(outgoing)] % local_length,
-        [tokens.numel() for tokens in outgoing],
-        [tokens.numel() for tokens in incoming],
-        torch.cat(incoming),
-    )
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class FlattenMetadata:
-    """Restore the compressor's contiguous global token interval."""
-
-    send_index: torch.Tensor | None
-    send_split: list[int]
-    recv_split: list[int]
-    recv_index: torch.Tensor
-
-    @classmethod
-    def build(cls, permutation, *, cp_size, cp_rank):
-        token_locations = torch.argsort(permutation.flatten())
-        local_length = permutation.numel() // cp_size
-        requested = list(torch.arange(permutation.numel(), device=permutation.device).split(local_length))
-        send_index, send_split, recv_split, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
-        if torch.equal(send_index, torch.arange(local_length, device=permutation.device)):
-            send_index = None
-        return cls(
-            send_index=send_index,
-            send_split=send_split,
-            recv_split=recv_split,
-            recv_index=torch.argsort(received_tokens),
-        )
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class WindowMetadata:
-    """Fetch missing window tokens; head/tail index [local keys, received keys]."""
-
-    send_index: torch.Tensor
-    send_split: list[int]
-    recv_split: list[int]
-    head_index: torch.Tensor
-    tail_index: torch.Tensor | None
-
-    @classmethod
-    def build(cls, permutation, cu_seqlens, *, head: DocumentRanges, tail: DocumentRanges | None, window_size, cp_rank):
-        cp_size = head.start.size(0)
-        local_length = permutation.numel() // cp_size
-        token_locations = torch.argsort(permutation.flatten())
-        head_window = head.window(cu_seqlens, window_size)
-        head_prefix = DocumentRanges(head_window.start, head.start)
-        tail_window, tail_prefix = None, None
-        if tail is not None:
-            tail_window = tail.window(cu_seqlens, window_size)
-            tail_prefix = DocumentRanges(tail_window.start, tail.start)
-        requested = []
-        for peer in range(cp_size):
-            tokens = head_prefix.token_ids(peer)
-            if tail_prefix is not None:
-                tokens = torch.cat((tokens, tail_prefix.token_ids(peer)))
-            tokens = tokens.unique(sorted=True)
-            requested.append(tokens[token_locations[tokens] // local_length != peer])
-        send_index, send_split, recv_split, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
-        token_to_buffer = token_locations % local_length
-        token_to_buffer[received_tokens] = (
-            torch.arange(received_tokens.numel(), device=permutation.device) + local_length
-        )
-        return cls(
-            send_index=send_index,
-            send_split=send_split,
-            recv_split=recv_split,
-            head_index=token_to_buffer[head_window.token_ids(cp_rank)],
-            tail_index=None if tail_window is None else token_to_buffer[tail_window.token_ids(cp_rank)],
-        )
-
-
-def compressor_boundaries(cu_seqlens: torch.Tensor, *, width: int, rank: int, ratio: int) -> torch.Tensor:
-    """Document boundaries of the restored flat slab, including the ratio-4 predecessor block."""
-    start = rank * width - (ratio if rank and ratio == 4 else 0)
-    end = (rank + 1) * width
-    inside = cu_seqlens[(cu_seqlens > start) & (cu_seqlens < end)] - start
-    return torch.cat((inside.new_zeros(1), inside, inside.new_full((1,), end - start))).to(torch.int32)
-
-
-@dataclass(frozen=True, kw_only=True, slots=True)
-class CPExchanges:
-    cmp: FlattenMetadata
-    swa: WindowMetadata
-    compressor_cu_seqlens: torch.Tensor | None = None
-
-
-for metadata_type in (KernelFrame, FlattenMetadata, WindowMetadata, CPExchanges):
-    if metadata_type not in SUPPORTED_NODES:
-        register_dataclass(metadata_type, serialized_type_name=f"{metadata_type.__module__}.{metadata_type.__name__}")
+__all__ = [
+    "DeepSeekV4Metadata",
+    "KernelFrame",
+    "build_v4_metadata",
+]
 
 
 @dataclass(kw_only=True, slots=True)
 class DeepSeekV4Metadata:
-    """Global document boundaries and per-operand frames; head/tail are fixed ZigZag entries."""
+    """One geometry's DeepSeek-V4 attention contract (the V4.1 shape).
+
+    Handed to each DSA layer through the decoder's metadata map, **one entry per geometry**: the
+    map key is the attention config's own class plus the layer's compression ratio, so a layer
+    reads the entry built for the axis its kernels grid.  A vendor backend extends it with its own
+    records (the AscendC entry adds the AI_CPU metadata).
+    """
 
     ratio: int
-    cu_seqlens: torch.Tensor  # Global, even when an operand uses a local window.
+    """The compression ratio this entry describes.  Every consumer grids this ratio: a layer reads
+    the entry built for its own, so no consumer checks another geometry's plan."""
+
     q: KernelFrame
+    """The query frame: the row's boundaries at one degree, this rank's chunks under context
+    parallelism, with ``seqused`` the per-document query count."""
+
     swa_k: KernelFrame
+    """The sliding-window keys' frame: the whole row at every degree, with ``seqused`` how far
+    these queries reach into each document.  Its ``cu_seqlens`` are the **row's** grid -- the one
+    a consumer reads when it needs the whole row rather than its own frame."""
+
     cmp_k: KernelFrame | None
-    position_k: torch.Tensor  # Document-relative positions of the flat compressor input.
-    xchg: CPExchanges | None = None
-    head: DeepSeekV4Metadata | None = None
-    tail: DeepSeekV4Metadata | None = None
+    """The compressed pool's frame (``None`` for a geometry that does not pool): the
+    ``ratio``-folded row, with ``seqused`` the reach on the compressed grid and ``residual`` its
+    trailing partial group."""
 
-    @classmethod
-    def from_positions(cls, positions: torch.Tensor, ratio: int) -> Self:
-        if ratio < 0:
-            raise ValueError(f"a compression ratio must not be negative, got {ratio}.")
-        if positions.dim() != 2:
-            raise ValueError(f"positions must be [B, S], got shape {tuple(positions.shape)}.")
-        flat = positions.reshape(-1)
-        rows = torch.arange(flat.numel(), device=flat.device, dtype=torch.int64)
-        cu_seq_q = torch.cat((torch.unique_consecutive(rows - flat), rows.new_tensor([rows.numel()]))).to(torch.int32)
-        lengths = torch.diff(cu_seq_q).to(torch.int32)
-        cmp_k = None
-        if ratio > 0:
-            cmp_k = KernelFrame(
-                cu_seqlens=(cu_seq_q // ratio).to(torch.int32),
-                seqused=(lengths // ratio).to(torch.int32),
-                residual=None if ratio == 1 else (lengths % ratio).to(torch.int32),
-            )
-        frame = KernelFrame(cu_seqlens=cu_seq_q, seqused=lengths)
-        return cls(ratio=ratio, cu_seqlens=cu_seq_q, q=frame, swa_k=frame, cmp_k=cmp_k, position_k=positions)
+    position_k: torch.Tensor
+    """The key stream's own document-relative positions (``[C]``, ``C`` the row under one degree).
 
-    @staticmethod
-    def prepare_cp_metadata(
-        attention_metadata: DeepSeekV4Metadata,
-        *,
-        permutation: torch.Tensor | None,
-    ) -> DeepSeekV4Metadata:
-        del attention_metadata, permutation
+    They belong to the stream the key projections read, so they are a property of the geometry, not
+    of any module: they are the input's ``positions``.
+    """
+
+    documents: VarlenAttentionMetadata | None = None
+    """TorchTitan offsets used by the projections, including reserved empty documents."""
+
+    @property
+    def cu_seq_q(self) -> torch.Tensor:
+        return self.q.cu_seqlens if self.documents is None else self.documents.cu_seq_q
+
+    batch_size: int = 1
+    """The query container's leading dimension.
+
+    The frames describe documents, not rows, so the container's shape is the one thing they
+    cannot carry; the builder states it once and every degree keeps it.
+    """
+
+    slots: torch.Tensor | None = None
+    """The reference selection for a geometry that does not run a selector.
+
+    A geometry that does not select (any ratio but four) reaches every causally complete
+    compressed group of the query's own document, and that set is a function of the row's boundaries
+    and this entry's ratio alone -- no operand, no layer.  It is therefore built with the entry
+    (``[1, seq_len, n_cmp]``, document-local numbering with ``-1`` for an unreachable slot), so
+    the reference forward reads it instead of deriving it per layer.  A ratio-4 geometry's
+    selection is the selector's, and a fused entry never reads this field."""
+
+
+def _hca_slots(cu_seq_q: torch.Tensor, cu_seq_k: torch.Tensor, ratio: int) -> torch.Tensor:
+    """The HCA selection: every causally complete compressed group of the query's document.
+
+    The reference counterpart of a selector's picks: a geometry without a selector does not
+    search, it reaches its whole visible prefix, so the slots follow from the two grids and
+    the ratio.
+    Each row starts at slot zero for its document and pads the suffix with ``-1``.
+    The slot width matches the longest document's pool.
+    """
+    seqlen = int(cu_seq_q[-1])
+    pool_start_L1, pool_end_L1, local_L1 = document_intervals(cu_seq_q, cu_seq_k, num_tokens=seqlen)
+    document_limits = torch.minimum(pool_end_L1 - pool_start_L1, (local_L1 + 1) // ratio)
+    max_document_slots = int(torch.diff(cu_seq_k).max())
+    slot_indices = torch.arange(max_document_slots, dtype=torch.int32, device=cu_seq_q.device).unsqueeze(0)
+    return torch.where(slot_indices < document_limits, slot_indices, -1).unsqueeze(0)
+
+
+def _frames_from_row(
+    cu_seq_q: torch.Tensor,
+    cu_seq_k: torch.Tensor,
+    ratio: int,
+) -> tuple[KernelFrame, KernelFrame, KernelFrame | None]:
+    """The frames of a plain row: boundary differences as the prefixes."""
+    lengths = torch.diff(cu_seq_q).to(torch.int32)
+    q = KernelFrame(cu_seqlens=cu_seq_q, seqused=lengths)
+    swa_k = KernelFrame(cu_seqlens=cu_seq_q, seqused=lengths)
+    cmp_k = None
+    if ratio > 1:
+        # ``cu_seq_k`` was folded at this entry's own ratio by the backend that built it.
+        cmp_k = KernelFrame(
+            cu_seqlens=cu_seq_k.to(torch.int32),
+            seqused=torch.diff(cu_seq_k).to(torch.int32),
+            residual=(lengths % ratio).to(torch.int32),
+        )
+    return q, swa_k, cmp_k
+
+
+def build_v4_metadata(
+    positions: torch.Tensor,
+    ratio: int,
+    *,
+    cu_seq_q: torch.Tensor | None = None,
+    build_slots: bool = True,
+) -> DeepSeekV4Metadata:
+    """Build one geometry's entry from the pre-shard row positions.
+
+    Called once per microbatch per geometry by the attention backend's config: the row's
+    boundaries, this layer's ratio (the only per-geometry part of the grid) and the frames that
+    address them.  The vendor records (the AscendC kernel tensors) are added by that backend's own
+    builder.
+
+    Args:
+        positions: Per-token positions (``[T]``), resetting at every document start. Upstream
+            ``create_varlen_metadata_for_document`` reads the boundaries from them.
+        ratio: The compression ratio this entry describes -- the layer's own.
+        cu_seq_q: The row's boundaries, when the caller already has them.  ``None`` derives them
+            from ``positions``.
+        build_slots: Whether to precompute the HCA selection for a geometry without a selector
+            (``ratio`` above four).  The reference core reads it, so its builder keeps the
+            default ``True``; the fused core never reads it and passes ``False``, which keeps
+            the ``S x (S / ratio)`` int64 matrix off the fused path.
+    """
+    if ratio < 1:
+        raise ValueError(f"a compression ratio must be positive, got {ratio}.")
+    if positions.dim() != 1:
+        raise ValueError(f"positions must be [T], got shape {tuple(positions.shape)}.")
+    if cu_seq_q is None:
+        cu_seq_q = create_varlen_metadata_for_document(positions).cu_seq_q
+    cu_seq_q = cu_seq_q.to(torch.int32)
+    require_document_alignment(cu_seq_q, ratio=ratio)
+    if int(cu_seq_q[0]) != 0 or int(cu_seq_q[-1]) != positions.numel():
         raise ValueError(
-            "the DeepSeek-V4 reference stack does not support context parallel: its metadata "
-            "describes one contiguous document stream, so it cannot describe a rank-local row. "
-            "Enable the fused stack (override.deepseek_v4.sparse_attn.asc) to run with "
-            "--parallelism.context-parallel-degree."
+            f"the boundaries describe a different row than the positions: cu_seq_q spans "
+            f"[{int(cu_seq_q[0])}, {int(cu_seq_q[-1])}) but the positions hold {positions.numel()} tokens."
         )
-
-    def rebuild_cp_metadata(self, permutation: torch.Tensor | None, *, window_size: int, build):
-        from torchtitan_npu.models.deepseek_v4.cp_layout import DOC_CHUNK_LAYOUT, DOC_ZIGZAG_LAYOUT
-        from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import (
-            cp_shard_context,
-        )
-
-        context = cp_shard_context()
-        # Only the layouts this repository registers state a rank-local row.  A pinned balancer
-        # (upstream's ``headtail``, which the shard falls back to when the name is unset or
-        # unknown) permutes the row into halves these chunk frames cannot describe, so it is
-        # refused here instead of producing frames for a row the rank does not hold.
-        if context.load_balancer not in (DOC_CHUNK_LAYOUT, DOC_ZIGZAG_LAYOUT):
-            raise ValueError(
-                f"the {context.load_balancer!r} layout has no rank-local metadata: pass "
-                "--parallelism.context-parallel-load-balancer doc_chunk or doc_zigzag."
-            )
-        assert permutation is not None, "per-document CP requires a token permutation"
-        local = self.per_doc_cp_metadata(
-            permutation=permutation,
-            cp_size=context.cp_mesh.size(),
-            cp_rank=context.cp_mesh.get_local_rank(),
-            zigzag=context.load_balancer == DOC_ZIGZAG_LAYOUT,
-            window_size=window_size,
-        )
-        if local.head is None:
-            return build(local)
-        return replace(local, head=build(local.head), tail=build(local.tail))
-
-    def _local_compressor_boundaries(self, width: int, rank: int) -> torch.Tensor | None:
-        if self.ratio <= 1:
-            return None
-        return compressor_boundaries(self.cu_seqlens, width=width, rank=rank, ratio=self.ratio)
-
-    def per_doc_cp_metadata(
-        self, *, permutation: torch.Tensor, cp_size: int, cp_rank: int, window_size: int, zigzag: bool = False
-    ) -> Self:
-        num_chunks = 2 * cp_size if zigzag else cp_size
-        width = permutation.numel() // cp_size
-        if zigzag:
-            alignment = num_chunks * max(self.ratio, 1)
-            if torch.any(self.q.seqused % alignment):
-                raise ValueError(
-                    f"doc_zigzag ratio={self.ratio} requires document lengths divisible by {alignment}; "
-                    "set dataloader.per_doc_alignment to 2 * CP * max(compress_ratio)."
-                )
-        token_ids = permutation.reshape(cp_size, width)
-        query_cu = self.q.cu_seqlens // num_chunks
-        head = DocumentRanges.build(token_ids, query_cu)
-        tail = DocumentRanges.build(token_ids, query_cu + width // 2) if zigzag else None
-        head_window = head.window(self.cu_seqlens, window_size)
-        tail_window = None if tail is None else tail.window(self.cu_seqlens, window_size)
-        local = replace(self, position_k=self.position_k[:, cp_rank * width : (cp_rank + 1) * width])
-        head_entry = local._query_chunk(head.for_rank(cp_rank), head_window.for_rank(cp_rank))
-        if tail is None:
-            local = head_entry
-        else:
-            assert tail_window is not None
-            local = replace(
-                local, head=head_entry, tail=local._query_chunk(tail.for_rank(cp_rank), tail_window.for_rank(cp_rank))
-            )
-        return replace(
-            local,
-            xchg=CPExchanges(
-                cmp=FlattenMetadata.build(permutation, cp_size=cp_size, cp_rank=cp_rank),
-                # Both compressors in a block need the same data-dependent document count.
-                compressor_cu_seqlens=self._local_compressor_boundaries(width, cp_rank),
-                swa=WindowMetadata.build(
-                    permutation, self.cu_seqlens, head=head, tail=tail, window_size=window_size, cp_rank=cp_rank
-                ),
-            ),
-        )
-
-    def mark_dynamic(self) -> None:
-        """Mark batch-dependent leading dimensions so Dynamo does not specialize.
-
-        The document boundaries, the frames and the SWA window indices follow the
-        packing; the arch22 workaround and the selector's forward record are marked when this
-        stack carries them.
-        """
-        tensors: list[torch.Tensor] = [
-            self.cu_seqlens,
-            self.q.cu_seqlens,
-            self.q.seqused,
-            self.swa_k.cu_seqlens,
-            self.swa_k.seqused,
-        ]
-        if self.cmp_k is not None:
-            tensors += [self.cmp_k.cu_seqlens, self.cmp_k.seqused]
-            if self.cmp_k.residual is not None:
-                tensors.append(self.cmp_k.residual)
-        workaround = getattr(self, "a3_workaround", None)
-        if workaround is not None:
-            tensors += [gather for gather in (workaround.swa_k_gather, workaround.cmp_k_gather) if gather is not None]
-        if self.xchg is not None:
-            # The slab width is fixed, but its document count and SWA halo vary with packing.
-            if self.xchg.compressor_cu_seqlens is not None:
-                tensors.append(self.xchg.compressor_cu_seqlens)
-            tensors += [self.xchg.swa.send_index, self.xchg.swa.head_index]
-            if self.xchg.swa.tail_index is not None:
-                tensors.append(self.xchg.swa.tail_index)
-        aicpu = getattr(self, "aicpu_metadata", None)
-        lightning = getattr(aicpu, "lightning_indexer", None)
-        forward = getattr(lightning, "fwd", None)
-        if forward is not None:
-            tensors.append(forward)
-        for tensor in tensors:
-            torch._dynamo.maybe_mark_dynamic(tensor, 0)
-            # GraphTrainer's tracer reads the dim-0 annotation; the underscore name is the
-            # dynamo contract (torchtitan experiments/graph_trainer/dynamic_shapes.py).
-            setattr(tensor, "_dynamo_unbacked_indices", {0})  # noqa: B010
-
-    def _query_chunk(self, query: DocumentRanges, window: DocumentRanges) -> Self:
-        chunk = query.end - query.start
-        reach = query.end - self.cu_seqlens[:-1]
-        window_length = window.end - window.start
-        query_cu = torch.cat((chunk.new_zeros(1), chunk.cumsum(0))).to(torch.int32)
-        window_cu = torch.cat((window_length.new_zeros(1), window_length.cumsum(0))).to(torch.int32)
-        cmp_k = None
-        if self.cmp_k is not None:
-            cmp_k = KernelFrame(
-                cu_seqlens=self.cmp_k.cu_seqlens,
-                seqused=reach // self.ratio,
-                residual=None if self.ratio == 1 else reach % self.ratio,
-            )
-        return replace(
-            self,
-            q=KernelFrame(cu_seqlens=query_cu, seqused=chunk),
-            swa_k=KernelFrame(cu_seqlens=window_cu, seqused=window_length),
-            cmp_k=cmp_k,
-        )
+    cu_seq_k = cu_seq_q if ratio == 1 else (cu_seq_q // ratio).to(torch.int32)
+    q, swa_k, cmp_k = _frames_from_row(cu_seq_q, cu_seq_k, ratio)
+    # A geometry without a selector (ratio above four) has a fixed selection: the reference
+    # builds it here, once per microbatch and geometry, so its forward only reads it.  The
+    # fused core never reads ``slots`` (its HCA branch runs full-causal on the compressed pool),
+    # so its builder passes ``build_slots=False`` and keeps this matrix off the fused path.
+    slots = None
+    if build_slots and ratio not in (1, 4):
+        slots = _hca_slots(cu_seq_q, cu_seq_k, ratio)
+    return DeepSeekV4Metadata(
+        ratio=ratio,
+        q=q,
+        swa_k=swa_k,
+        cmp_k=cmp_k,
+        position_k=positions,
+        batch_size=1,
+        slots=slots,
+    )

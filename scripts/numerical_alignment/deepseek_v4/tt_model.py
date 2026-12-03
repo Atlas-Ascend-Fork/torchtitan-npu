@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from torchtitan_npu.models.deepseek_v4.cp_layout import DOC_CHUNK_LAYOUT
+# Activate the NPU integration before loading TorchTitan model configs.
+import torchtitan_npu  # noqa: F401
 
 from ..utils import checkpoint as checkpoint_utils
 from . import config as dsv4_config
@@ -47,10 +48,11 @@ def build_model_config(
 
     from torchtitan.config import apply_overrides
 
-    cfg = dsv4_config.build_torchtitan_config(model_flavor)
-    cfg.training.global_batch_size = global_batch_size
-    cfg.training.seq_len = seq_len
-    model_config = cfg.model_spec.model
+    cfg = dsv4_config.build_torchtitan_config(model_flavor, seq_len=seq_len)
+    cfg.training.num_tokens_per_microbatch_per_dp_rank = global_batch_size * seq_len
+    cfg.training.num_tokens_per_train_step = global_batch_size * seq_len
+    cfg.training.max_context_length = seq_len
+    model_config = cfg.model
     dsv4_config.truncate_model_config(model_config, n_layers)
     if (num_experts is None) != (top_k is None):
         raise ValueError("num_experts and top_k must be set together")
@@ -60,9 +62,7 @@ def build_model_config(
             num_experts=num_experts,
             top_k=top_k,
         )
-    # Mirror the trainer order: update_from_config installs the sharding
-    # configs that the CANN overrides derive from, so it must run first.
-    model_config.update_from_config(config=cfg)
+    # The recipe constructs sharding declarations before overrides.
     cfg.override.imports = list(overrides)
     apply_overrides(cfg.override, cfg)
     return model_config
@@ -113,30 +113,18 @@ def forward_logits(
 ) -> torch.Tensor:
     """Run the DSV4 TorchTitan forward protocol and return logits."""
 
-    positions = (
-        torch.arange(
-            tokens.shape[1],
-            dtype=torch.int64,
-            device=tokens.device,
-        )
-        .unsqueeze(0)
-        .expand(tokens.shape[0], -1)
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    positions = torch.arange(tokens.shape[1], dtype=torch.int64, device=tokens.device).repeat(tokens.shape[0])
+    # This comparison runs on one device outside a distributed process group.
+    parallelism_context = SimpleNamespace(cp_enabled=False, spmd_dense_mesh=lambda: None)
+    flat_tokens = tokens.flatten()
+    inputs, _, model_kwargs, _ = model.preprocess_inputs(
+        {"input": flat_tokens, "labels": flat_tokens, "positions": positions},
+        parallelism_context=parallelism_context,
+        parallelism=ParallelismConfig(data_parallel_shard_degree=1),
+        max_num_documents=tokens.shape[0],
+        max_context_length=tokens.shape[1],
     )
-    # The model owns the metadata seam (upstream #4897/#4116): it builds one entry per
-    # attention geometry and hands the map to the forward, so an offline forward owes it the
-    # same preprocessing the trainer does.
-    parallel_dims = SimpleNamespace(cp_enabled=False, get_mesh=lambda name: None)
-    parallelism = SimpleNamespace(
-        spmd_backend=None,
-        context_parallel_load_balancer=DOC_CHUNK_LAYOUT,
-        context_parallel_ptrr_mask_key=None,
-    )
-    tokens, _, extra_kwargs = model.preprocess_inputs(
-        {"input": tokens, "positions": positions},
-        None,
-        parallel_dims=parallel_dims,
-        device=tokens.device,
-        parallelism=parallelism,
-    )
-    logits = model(tokens, **extra_kwargs)
+    logits = model(inputs, **model_kwargs).reshape(*tokens.shape, -1)
     return logits[:, -1, :] if last_token_only else logits

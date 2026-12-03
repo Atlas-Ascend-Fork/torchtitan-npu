@@ -7,25 +7,36 @@ name = "torchtitan-npu"
 version = "0.1.0"
 description = "Huawei Ascend NPU overrides for torchtitan"
 requires-python = ">=3.12"
-dependencies = ["torchtitan", "torch-npu", "attn-gym==0.0.16", "torchvision"]
+dependencies = [
+    "torchtitan==0.4.0",
+    "torch==2.15.0+cpu",
+    "torch-npu==2.15.0.dev20261105",
+    "attn-gym==0.0.17",
+    "torchvision==0.29.2+cpu",
+    "grain==0.2.18",
+    "renderers==0.1.12",
+    "spmd_types==0.3.1",
+    "torch_remat==0.2.2",
+    "torch_checkpointing==0.1.1",
+]
 
 [project.optional-dependencies]
 multimodal = [
     "av",
     "einops",
     "pillow",
-    "torchvision==0.29.0+cpu",
+    "torchvision==0.29.2+cpu",
 ]
 torchft = [
     "torchft==0.2.0",
-    "psutil",
 ]
 
 [tool.setuptools.packages.find]
-include = ["torchtitan_npu*"]
+include = ["torchtitan_npu*", "torchtitan_npu_recipes*"]
 exclude = ["tests*", "CI*", "third_party*"]
 
 [tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
 pythonpath = ["."]
 markers = [
     "cpu: CPU-only unit test",
@@ -36,7 +47,14 @@ markers = [
 ]
 
 [tool.pyrefly]
-project-excludes = ["**/tests/**", "CI", "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/triton", "scripts"]
+project-excludes = [
+    "**/tests/**", "CI", "scripts",
+    # torch.compile debug dumps written by the rope-compile unit tests.
+    "torch_compile_debug",
+    # Kernel DSL tensor annotations are not Python type annotations.
+    "torchtitan_npu/ops/pypto", "torchtitan_npu/ops/pypto_pro",
+    "torchtitan_npu/ops/triton", "torchtitan_npu/ops/tilelang",
+]
 ignore-missing-imports = [
     "attn_gym",
     "attn_gym.*",

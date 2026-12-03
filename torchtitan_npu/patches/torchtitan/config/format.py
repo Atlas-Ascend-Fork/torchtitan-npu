@@ -10,9 +10,9 @@
 
 Backports the flat JSON path-folding formatter from upstream PR #6290 and the
 indexed FQN range helper ``fold_indexed_paths`` from PR #6315 so
-``debug.print_config`` and grouped override logs stay readable on large models
-without dropping any per-layer information. Remove this module after the
-TorchTitan dependency includes the PRs.
+``--print-config``, ``debug.print_config``, and grouped override logs stay
+readable on large models without dropping any per-layer field values. Remove
+this module after the TorchTitan dependency includes the PRs.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ def _is_default_to_dict(val: Any) -> bool:
     fn = type(val).to_dict
     if fn is Configurable.Config.to_dict:
         return True
-    # Pinned TorchTitan 0.3.0 keeps a container-level Trainer.Config.to_dict
+    # Pinned TorchTitan 0.4.0 keeps a container-level Trainer.Config.to_dict
     # (removed in upstream PR #6290); walk live config fields instead so nested
     # Configurable.Config subclasses keep their ``.__class__`` entries.
     return any(

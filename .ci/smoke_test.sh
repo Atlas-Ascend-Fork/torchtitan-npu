@@ -9,7 +9,8 @@
 # its own CI job.
 set -euo pipefail
 
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/setup_torchtitan.sh"
+_setup_npu_test_env
 
 # Version-scoped Triton skips are applied by tests/smoke_tests/conftest.py.
 

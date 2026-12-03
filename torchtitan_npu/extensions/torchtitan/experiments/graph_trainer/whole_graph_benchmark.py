@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, cast
@@ -20,7 +21,6 @@ import torch.fx as fx
 import torch_npu
 from torch.utils import _pytree
 from torchtitan.experiments.graph_trainer.make_fx_tracer import run_traced
-from torchtitan.tools.logging import logger
 
 from .utils import (
     _collective_group_ordinals,
@@ -32,6 +32,8 @@ from .utils import (
     isolated_cann_profiler_work_path,
     node_id,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -86,7 +88,12 @@ def _preserve_model_state(model) -> Iterator[None]:
         _BufferState(name, buffer, buffer._version, buffer.detach().clone()) for name, buffer in model.named_buffers()
     )
     try:
-        yield
+        with ExitStack() as stack:
+            for module in model.modules():
+                context = getattr(module, "graph_trainer_calibration_context", None)
+                if context is not None:
+                    stack.enter_context(context())
+            yield
     finally:
         mutated_parameters = [
             name for name, parameter, version, _, _ in parameter_states if parameter._version != version
@@ -118,20 +125,8 @@ def _preserve_model_state(model) -> Iterator[None]:
             )
 
 
-def make_calibration_runner(traced_result, runtime_context):
+def make_calibration_runner(traced_result, *, model, training_args, train_context):
     """Build a state-preserving runner for whole-graph calibration."""
-    # Accept both the typed construction-time context and the legacy dict
-    # supplied later by the compatibility patch.
-    get_context_value = (
-        runtime_context.__getitem__
-        if isinstance(runtime_context, dict)
-        else lambda name: getattr(runtime_context, name)
-    )
-    model = get_context_value("module")
-    if traced_result is None:
-        traced_result = get_context_value("traced_result")
-    training_args = get_context_value("args")
-    train_context = get_context_value("train_context")
 
     def run_candidate(candidate_gm):
         calibration_args = _pytree.tree_map(

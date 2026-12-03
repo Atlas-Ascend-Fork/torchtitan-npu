@@ -7,6 +7,7 @@ import importlib.util
 import json
 import re
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -38,6 +39,34 @@ def reader_module(monkeypatch):
 @pytest.fixture
 def ao_module(reader_module):
     return sys.modules["_mx_test_components.ao_hf_storage"]
+
+
+@pytest.fixture
+def cpu_npu_boundary(monkeypatch):
+    calls = []
+
+    def anti_quant(qdata, scale, *, axis, dst_type, src_type):
+        calls.append((qdata.shape, scale.shape, axis, dst_type, src_type))
+        if qdata.dtype == torch.uint8:
+            lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+            values = lut[torch.stack((qdata & 15, qdata >> 4), dim=-1).long()].flatten(-2)
+        else:
+            values = qdata.float()
+        scales = torch.exp2(scale.flatten(-2).float() - 127).repeat_interleave(32, -1)
+        return values * scales[..., :values.shape[-1]]
+
+    event = SimpleNamespace(record=lambda stream: None, synchronize=lambda: None)
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    device_module = SimpleNamespace(
+        Stream=lambda **kw: stream, Event=lambda: event,
+        current_stream=lambda device: stream, stream=lambda stream: nullcontext(),
+    )
+    monkeypatch.setattr(torch, "get_device_module", lambda device: device_module)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(
+        float4_e2m1fn_x2=object(), npu_anti_mx_quant=anti_quant,
+    ))
+    return calls
 
 
 class SlicePlanner(DefaultLoadPlanner):
@@ -132,7 +161,13 @@ _EXPORT_SCRIPT = (
 
 @pytest.fixture(scope="module")
 def export_module():
-    """Execute the export script for its tables, containing its ``sys.path`` / ``sys.modules`` writes."""
+    """Execute the export script for its tables, leaving global import state untouched.
+
+    Loading the script runs ``_bootstrap_sys_path``, which appends the repo's
+    ``experiments/torchao-npu`` tree to ``sys.path``; leaked, that flips other
+    tests' ``importorskip("torchao_npu")`` from skip to fail depending on order.
+    ``MonkeyPatch.context`` is the module-scope stand-in for the function fixture.
+    """
     root = _EXPORT_SCRIPT.parent
     with pytest.MonkeyPatch.context() as mpatch:
         mpatch.setattr(sys, "path", list(sys.path))
@@ -166,12 +201,9 @@ def test_export_reader_rename_tables_are_inverses(ao_module, export_module):
         assert logical != hf, f"{pattern.pattern!r} does not rename its sample"
         back = [re.sub(p, t, logical, count=1) for p, t in export_module._LOGICAL_TO_HF if re.match(p, logical)]
         assert back == [hf]
-    # The dense-quant recipe filter names the logical side of the table plus the
-    # Engram weights that need no rename; a dense suffix that is neither would be
-    # quantized and then rejected by ``_to_in_memory_layout``, and a rename row
-    # missing from the filter would export unquantized in recipe mode.
+    # the dense-quant recipe filter names exactly the logical side of the table
     suffixes = {_sample(p).removeprefix("layers.7") for p, _ in export_module._LOGICAL_TO_HF}
-    assert suffixes | set(export_module._ENGRAM_WEIGHT_SUFFIXES) == set(export_module._DENSE_WEIGHT_SUFFIXES)
+    assert suffixes == set(export_module._DENSE_WEIGHT_SUFFIXES)
 
 
 _AO_FQN = "model.layers.0.self_attn.q_a_proj.weight"
@@ -243,56 +275,66 @@ def test_ao_components_resolved_by_dtype(ao_module, cpu_npu_boundary, tmp_path):
 
 
 @pytest.mark.parametrize("weight_format", ["mxfp4", "mxfp8", "bf16", "block-fp8"])
-def test_only_v4_selects_mx_reader(reader_module, monkeypatch, tmp_path, weight_format):
-    # Isolate model imports; execute the real V4/V3.2 adapter classes and MX reader.
+def test_v4_selects_mx_reader(reader_module, monkeypatch, tmp_path, weight_format):
+    # Isolate model imports; execute the real V4 adapter class and MX reader.
     fallback = object()
 
     class V3Adapter:
-        def get_hf_storage_reader(self, path, from_quantized=False):
+        def get_hf_storage_reader(self, path, from_quantized=False, *, thread_count=None):
             return fallback
 
     original = V3Adapter.get_hf_storage_reader
     upstream = ModuleType("torchtitan.models.deepseek_v3.state_dict_adapter")
     upstream.DeepSeekV3StateDictAdapter = V3Adapter
     monkeypatch.setitem(sys.modules, upstream.__name__, upstream)
-    monkeypatch.setitem(sys.modules, "_mx_test_components.model", SimpleNamespace(
-        DeepSeekV4Model=SimpleNamespace(Config=object),
-    ))
-    # Load the adapter under an isolated package name without importing the
-    # full DeepSeek-V4 model package.  The reader-selection method does not
-    # exercise LoRA conversion, but the adapter module still imports these
-    # symbols at module load time.
-    monkeypatch.setitem(sys.modules, "_mx_test_components.lora", SimpleNamespace(
-        _PEFT_MODULE_SUFFIXES=(),
-        MODULE_PATHS=(),
-        PEFT_PREFIX="base_model.model.",
-        pack_expert_factor=lambda tensor, factor: tensor,
-        DEEPSEEK_V4_LORA_TARGETS=(),
-        DeepSeekV4LoRAConverter=SimpleNamespace(Config=object),
-        LoRAOptions=object,
-        is_lora_parameter=lambda _name: False,
-        peft_target_modules=lambda targets: targets,
-    ))
-    monkeypatch.setitem(sys.modules,
-                        "torchtitan_npu.extensions.mx_storage_reader.hf_storage", reader_module)
+
+    class V4Adapter(V3Adapter):
+        pass
+
+    upstream_v4 = ModuleType("torchtitan.models.deepseek_v4.state_dict_adapter")
+    upstream_v4.DeepSeekV4StateDictAdapter = V4Adapter
+    monkeypatch.setitem(sys.modules, upstream_v4.__name__, upstream_v4)
+    monkeypatch.setitem(
+        sys.modules,
+        "_mx_test_components.model",
+        SimpleNamespace(
+            DeepSeekV4Model=SimpleNamespace(Config=object),
+        ),
+    )
+
+    # Reader selection only needs the PEFT mixin in the MRO; conversion is outside this test.
+    class PEFTMixin:
+        pass
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torchtitan_npu.models.deepseek_v4.lora",
+        SimpleNamespace(
+            DeepSeekPEFTAdapter=PEFTMixin,
+            is_lora_parameter=lambda _name: False,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "torchtitan_npu.extensions.mx_storage_reader.hf_storage", reader_module)
     # The V4 adapter probes the AO reader before the fixed-format MX reader.
-    monkeypatch.setitem(sys.modules,
-                        "torchtitan_npu.extensions.mx_storage_reader.ao_hf_storage",
-                        sys.modules["_mx_test_components.ao_hf_storage"])
+    monkeypatch.setitem(
+        sys.modules,
+        "torchtitan_npu.extensions.mx_storage_reader.ao_hf_storage",
+        sys.modules["_mx_test_components.ao_hf_storage"],
+    )
     root = Path(__file__).resolve().parents[4] / "torchtitan_npu/models"
-    classes = []
-    for model, class_name in (("deepseek_v4", "DeepSeekV4StateDictAdapter"),
-                              ("deepseek_v3_2", "DeepSeekV32StateDictAdapter")):
-        spec = importlib.util.spec_from_file_location(
-            f"_mx_test_components.{model}", root / model / "state_dict_adapter.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, spec.name, module)
-        spec.loader.exec_module(module)
-        classes.append(getattr(module, class_name))
-    v4, v32 = classes
-    dtype = {"mxfp4": torch.uint8, "mxfp8": torch.float8_e4m3fn,
-             "bf16": torch.bfloat16, "block-fp8": torch.float8_e4m3fn}[weight_format]
+    spec = importlib.util.spec_from_file_location(
+        "_mx_test_components.deepseek_v4", root / "deepseek_v4" / "state_dict_adapter.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    v4 = module.DeepSeekV4StateDictAdapter
+    dtype = {
+        "mxfp4": torch.uint8,
+        "mxfp8": torch.float8_e4m3fn,
+        "bf16": torch.bfloat16,
+        "block-fp8": torch.float8_e4m3fn,
+    }[weight_format]
     tensors = {"linear.weight": torch.ones(1, 32).to(dtype)}
     if weight_format.startswith("mx"):
         tensors["linear.scale"] = torch.full((1, 2 if weight_format == "mxfp4" else 1), 127, dtype=torch.uint8)
@@ -307,4 +349,3 @@ def test_only_v4_selects_mx_reader(reader_module, monkeypatch, tmp_path, weight_
     else:
         assert reader is fallback
     assert V3Adapter.get_hf_storage_reader is original
-    assert v32.get_hf_storage_reader is original

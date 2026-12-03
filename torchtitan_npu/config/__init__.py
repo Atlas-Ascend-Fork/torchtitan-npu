@@ -5,11 +5,13 @@
 
 from . import manager as _manager  # noqa: F401
 from .configs import (
+    CompileConfig,
     ExtensionConfig,
+    ModelCompileConfig,
     MuonOptimizerProfile,
+    OptimConfig,
     OptimizerConfig,
     ParallelismConfig,
-    ParallelismExtensionConfig,
     ProfilerConfig,
     ProfilerExtensionConfig,
     QuantizationExtensionConfig,
@@ -19,11 +21,13 @@ from .configs import (
 )
 
 __all__ = [
+    "CompileConfig",
     "ExtensionConfig",
+    "ModelCompileConfig",
     "MuonOptimizerProfile",
+    "OptimConfig",
     "OptimizerConfig",
     "ParallelismConfig",
-    "ParallelismExtensionConfig",
     "ProfilerConfig",
     "ProfilerExtensionConfig",
     "QuantizationExtensionConfig",

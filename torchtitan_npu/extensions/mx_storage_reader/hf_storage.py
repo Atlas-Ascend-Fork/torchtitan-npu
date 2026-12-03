@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os  # noqa: TC003
 from collections import deque
 from dataclasses import dataclass, replace
@@ -17,9 +18,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from safetensors import safe_open
 from torch.distributed.checkpoint import HuggingFaceStorageReader
-
-if TYPE_CHECKING:
-    from torch.distributed.checkpoint._hf_utils import _HFStorageInfo
 from torch.distributed.checkpoint.metadata import (
     ChunkStorageMetadata,
     Metadata,
@@ -30,7 +28,10 @@ from torch.distributed.checkpoint.planner import LoadPlan, LoadPlanner, ReadItem
 from torch.futures import Future
 
 from .common import SafetensorsReaderMixin, make_slices, weight_scale_pairs
-from .mx_dequant_backend import dequantize_mx_on_npu
+from .mx_dequant_backend import dequantize_mx
+
+if TYPE_CHECKING:
+    from torch.distributed.checkpoint._hf_utils import _HFStorageInfo
 
 MX_BLOCK_SIZE = 32
 MX_SCALE_PAIR_SIZE = MX_BLOCK_SIZE * 2
@@ -263,8 +264,9 @@ class MXHuggingFaceStorageReader(SafetensorsReaderMixin, HuggingFaceStorageReade
         if any(target.device != device for target in targets.values()):
             raise ValueError("MX loading requires targets on one NPU device per rank")
         device_module = torch.get_device_module(device)
-        stream = device_module.Stream(device=device)
-        stream.wait_stream(device_module.current_stream(device))
+        stream = None if device.type == "cpu" else device_module.Stream(device=device)
+        if stream is not None:
+            stream.wait_stream(device_module.current_stream(device))
         inflight: deque[tuple[Any, ReadItem, torch.Tensor, tuple[torch.Tensor, ...]]] = deque()
 
         def finish_oldest() -> None:
@@ -283,7 +285,7 @@ class MXHuggingFaceStorageReader(SafetensorsReaderMixin, HuggingFaceStorageReade
                     for req in file_requests:
                         target = targets[id(req)]
                         descriptor = self._mx_tensors.get(req.storage_index.fqn)
-                        with device_module.stream(stream):
+                        with device_module.stream(stream) if stream is not None else contextlib.nullcontext():
                             if descriptor is None:
                                 tensor = qdata_file.get_slice(req.storage_index.fqn)[
                                     make_slices(req.storage_offsets, req.lengths)
@@ -297,7 +299,7 @@ class MXHuggingFaceStorageReader(SafetensorsReaderMixin, HuggingFaceStorageReade
                                     req,
                                     descriptor,
                                 )
-                                resources = dequantize_mx_on_npu(
+                                resources = dequantize_mx(
                                     qdata,
                                     scale,
                                     crop_start=crop_start,
@@ -305,6 +307,9 @@ class MXHuggingFaceStorageReader(SafetensorsReaderMixin, HuggingFaceStorageReade
                                     target=target,
                                 )
                                 keepalive = (qdata, scale, *resources)
+                            if stream is None:
+                                planner.commit_tensor(req, target)
+                                continue
                             event = device_module.Event()
                             event.record(stream)
                         inflight.append((event, req, target, keepalive))
@@ -315,7 +320,8 @@ class MXHuggingFaceStorageReader(SafetensorsReaderMixin, HuggingFaceStorageReade
                 finish_oldest()
         finally:
             # Keep pending host buffers alive until all submitted copies complete.
-            stream.synchronize()
+            if stream is not None:
+                stream.synchronize()
         future = Future()
         future.set_result(None)
         return future

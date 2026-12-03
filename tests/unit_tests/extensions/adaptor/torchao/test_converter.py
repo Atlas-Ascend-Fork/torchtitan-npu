@@ -7,8 +7,8 @@
 
 import importlib
 import logging
+import re
 import sys
-from copy import deepcopy
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 
@@ -44,22 +44,18 @@ def quantization_calls(monkeypatch, converter_module):
     # Patch where the call sites live (generated modules in recipes + the DeepSeek
     # quantized-expert class in configs.deepseek_v4), not the facade, so the patched
     # quantize_ is what NpuQuantized*Module.__init__ resolves.
-    for mod in (
-        "torchtitan_npu.extensions.adaptor.torchao.recipes",
-        "torchtitan_npu.extensions.adaptor.torchao.configs.deepseek_v4",
-    ):
-        monkeypatch.setattr(importlib.import_module(mod), "quantize_", quantize)
+    monkeypatch.setattr(
+        importlib.import_module("torchtitan_npu.extensions.adaptor.torchao.recipes"), "quantize_", quantize
+    )
     monkeypatch.setitem(sys.modules, "cann_ops_nn.ops", ModuleType("cann_ops_nn.ops"))
     with torch.random.fork_rng(devices=[]):
         yield calls
 
 
-@pytest.mark.parametrize("source_kind", ["grouped", "asc"])
-def test_quantized_grouped_experts_keep_config_and_skip_reconversion(converter_module, quantization_calls, source_kind):
+def test_quantized_grouped_projection_keeps_fused_axis_and_skips_reconversion(converter_module, quantization_calls):
     from torchtitan_npu.extensions.adaptor.torchao.converter import mxfp8_param_swap
 
-    source_cls = converter_module.GroupedExperts if source_kind == "grouped" else converter_module.AscGroupedExperts
-    source = source_cls.Config(dim=2, hidden_dim=4, num_experts=2, swiglu_limit=1.5)
+    source = converter_module.GroupedLinear.Config(group_size=2, in_features=2, out_features=4, num_linears=2)
     quant_config = mxfp8_param_swap()
     converter = converter_module.NpuQuantizeConverter.Config(
         base_config=quant_config,
@@ -70,26 +66,25 @@ def test_quantized_grouped_experts_keep_config_and_skip_reconversion(converter_m
 
     converted = converter.convert(source)
 
-    assert isinstance(converted, converter_module.NpuQuantizedAscGroupedExpertsModule.Config)
-    assert (converted.dim, converted.hidden_dim, converted.num_experts, converted.swiglu_limit) == (2, 4, 2, 1.5)
+    assert isinstance(converted, converter_module.GroupedLinear.Config)
+    assert (converted.group_size, converted.in_features, converted.out_features, converted.num_linears) == (2, 2, 4, 2)
     assert converter.convert(converted) is converted
-    swiglu_module = importlib.import_module("torchtitan_npu.override.common.swiglu_group")
-    assert swiglu_module.asc(converted) is converted
-    experts = converted.build()
+    projection = converted.build()
+    assert projection.weight.shape == (2, 2, 4, 2)
     assert len(quantization_calls) == 1
     module, received_config, filter_fn = quantization_calls[0]
-    assert module is experts
+    assert module is projection
     assert received_config is quant_config
-    assert filter_fn(experts, "")
+    assert filter_fn(projection, "")
     assert not filter_fn(torch.nn.Identity(), "child")
 
 
 def test_quantization_converter_preserves_custom_experts(converter_module, quantization_calls):
     from torchtitan_npu.extensions.adaptor.torchao.converter import mxfp8_param_swap
 
-    class CustomExperts(converter_module.GroupedExperts):
+    class CustomExperts(converter_module.GroupedLinear):
         @dataclass(kw_only=True, slots=True)
-        class Config(converter_module.GroupedExperts.Config):
+        class Config(converter_module.GroupedLinear.Config):
             output_scale: float = 3.0
 
         def __init__(self, config):
@@ -99,7 +94,7 @@ def test_quantization_converter_preserves_custom_experts(converter_module, quant
         def forward(self, x, num_tokens_per_expert, *, routed_scores_R=None):
             return x * self.output_scale
 
-    source = CustomExperts.Config(dim=2, hidden_dim=4, num_experts=2, output_scale=5.0)
+    source = CustomExperts.Config(group_size=2, in_features=2, out_features=4, output_scale=5.0)
     converter = converter_module.NpuQuantizeConverter.Config(
         base_config=mxfp8_param_swap(),
         require_match=False,
@@ -134,7 +129,6 @@ def test_quantization_converter_keeps_linear_forward(converter_module, quantizat
     linear = converted.build()
 
     assert isinstance(linear, converter_module.Linear)
-    assert not isinstance(linear, converter_module.NpuQuantizedAscGroupedExpertsModule)
     assert quantization_calls[0][0] is linear
     assert quantization_calls[0][1] is quant_config
     with torch.no_grad():
@@ -187,115 +181,6 @@ def test_recipe_converters_select_filters_for_model_type(
     assert bool(sparse_attention_converters) is expect_sparse_attention_converter
 
 
-def test_qwen35_w4a8_mxfp_recipe_quantizes_only_dense_modules(converter_module):
-    converters = converter_module._recipe_converters(
-        "W4A8_MXFP",
-        model_type=converter_module.ModelType.QWEN3_5,
-        enable_mxfp4_qat=False,
-        dst_type_max=7.0,
-        enable_fsdp_prequantize=False,
-        model_compile_enabled=False,
-    )
-
-    assert len(converters) == 1
-    converter = converters[0]
-    param_swap = converter.base_config
-    assert isinstance(param_swap.activation_config, converter_module.MXQuantizeConfig)
-    assert isinstance(param_swap.weight_config, converter_module.BlockMXQuantizeConfig)
-    mxfp4_config = param_swap.weight_config.mxfp4_fake_quantize_config
-    assert isinstance(mxfp4_config, converter_module.MXQuantizeConfig)
-    assert mxfp4_config.elem_dtype is torch.float4_e2m1fn_x2
-    assert mxfp4_config.dst_type_max == 7.0
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.attention.wq")
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.delta_net.in_proj_q")
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.feed_forward.w1")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.routed_experts.inner_experts")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.shared_experts.w1")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.router")
-    assert not converter.filter_fn(SimpleNamespace(), "lm_head")
-
-
-def test_qwen35_w8a8_mxfp8_recipe_quantizes_only_dense_modules(converter_module):
-    converters = converter_module._recipe_converters(
-        "W8A8_MXFP8",
-        model_type=converter_module.ModelType.QWEN3_5,
-        enable_mxfp4_qat=True,
-        dst_type_max=7.0,
-        enable_fsdp_prequantize=False,
-        model_compile_enabled=False,
-    )
-
-    assert len(converters) == 1
-    converter = converters[0]
-    param_swap = converter.base_config
-    assert isinstance(param_swap.activation_config, converter_module.MXQuantizeConfig)
-    assert isinstance(param_swap.weight_config, converter_module.BlockMXQuantizeConfig)
-    assert param_swap.weight_config.mxfp4_fake_quantize_config is None
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.attention.wq")
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.delta_net.in_proj_q")
-    assert converter.filter_fn(SimpleNamespace(), "layers.0.feed_forward.w1")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.routed_experts.inner_experts")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.shared_experts.w1")
-    assert not converter.filter_fn(SimpleNamespace(), "layers.0.moe.router")
-    assert not converter.filter_fn(SimpleNamespace(), "lm_head")
-
-
-@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8"])
-@pytest.mark.parametrize(
-    "fqn",
-    [
-        "vision_encoder.block.attn.wq",
-        "vision_encoder.block.attn.wk",
-        "vision_encoder.block.attn.wv",
-        "vision_encoder.block.attn.proj",
-        "vision_encoder.block.mlp.fc1",
-        "vision_encoder.block.mlp.fc2",
-        "vision_encoder.merger.fc1",
-        "vision_encoder.merger.fc2",
-    ],
-)
-def test_qwen35_dense_recipes_exclude_vision_encoder(converter_module, recipe, fqn):
-    converters = converter_module._recipe_converters(
-        recipe,
-        model_type=converter_module.ModelType.QWEN3_5,
-        enable_mxfp4_qat=False,
-        dst_type_max=7.0,
-        enable_fsdp_prequantize=False,
-        model_compile_enabled=False,
-    )
-
-    assert len(converters) == 1
-    assert not converters[0].filter_fn(SimpleNamespace(), fqn)
-
-
-@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8"])
-def test_qwen35_dense_prequantize_rejects_mxfp4_payload(converter_module, recipe):
-    with pytest.raises(ValueError, match="supports only FP8 FSDP-prequantized dense weights"):
-        converter_module._recipe_converters(
-            recipe,
-            model_type=converter_module.ModelType.QWEN3_5,
-            enable_mxfp4_qat=False,
-            dst_type_max=7.0,
-            enable_fsdp_prequantize=True,
-            fsdp_prequantize_dtype="mxfp4",
-            model_compile_enabled=False,
-        )
-
-
-@pytest.mark.parametrize("model_type", ["v4", "v41"])
-@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8"])
-def test_qwen35_dense_recipes_are_rejected_for_deepseek(converter_module, model_type, recipe):
-    with pytest.raises(ValueError, match=rf"recipe for model '{model_type}'.*{recipe}"):
-        converter_module._recipe_converters(
-            recipe,
-            model_type=converter_module.ModelType(model_type),
-            enable_mxfp4_qat=False,
-            dst_type_max=7.0,
-            enable_fsdp_prequantize=False,
-            model_compile_enabled=False,
-        )
-
-
 def test_v41_li_quantization_alone_is_refused(converter_module):
     """The quantized selector launches the quantized sparse attention's schedules."""
     with pytest.raises(ValueError, match=r"requires .*enable-sparse-attention-quantization"):
@@ -321,9 +206,9 @@ def test_sparse_attention_component_triggers_on_real_v41_filters(converter_modul
     from torchtitan_npu.extensions.adaptor.torchao.components import instantiate_component_for_model_and_name
     from torchtitan_npu.extensions.adaptor.torchao.recipes import RecipeContext
 
-    component = instantiate_component_for_model_and_name(converter_module.ModelType.DSV4_1, "sparse_attention")
+    component = instantiate_component_for_model_and_name(converter_module.ModelType.V4_1, "sparse_attention")
     ctx = RecipeContext(
-        model_type=converter_module.ModelType.DSV4_1,
+        model_type=converter_module.ModelType.V4_1,
         model_compile_enabled=False,
         enable_sparse_attention_quantization=True,
         fsdp_prequantize_dtype="fp8",
@@ -336,37 +221,24 @@ def test_sparse_attention_component_triggers_on_real_v41_filters(converter_modul
     assert "has no sparse_attention filter" not in caplog.text
 
 
-def test_v4_kv_norm_fake_quant_traces_with_dynamic_sequence():
-    from torchao_npu.quantization.quant_configs import MXQuantizeConfig
-    from torchtitan.models.common import RMSNorm
-
-    from torchtitan_npu.extensions.adaptor.torchao.components.deepseek_v4 import FakeQuantizedNormFactory
-
-    norm = FakeQuantizedNormFactory.Config(
-        norm=RMSNorm.Config(normalized_shape=512),
-        _fake_quant_config=MXQuantizeConfig(block_size=64),
-        head_dim=512,
-        nope_head_dim=448,
-    ).build()
-    graph = torch.export.export(
-        norm, (torch.randn(1, 17, 512),), dynamic_shapes=({1: torch.export.Dim("seq", min=2)},), strict=True
-    ).graph
-    assert any(node.target == torch.ops.torchao_npu.mx_last_dim_fake_quantize.default for node in graph.nodes)
+def test_model_type_rejects_unknown_model_config(converter_module):
+    with pytest.raises(ValueError, match=r"supports DeepSeek V4 and V4\.1 model configs"):
+        converter_module._model_type_for_config(SimpleNamespace())
 
 
-def test_model_type_rejects_unknown_model_spec_name(converter_module):
-    with pytest.raises(ValueError, match=r"supports DeepSeek V4, DeepSeek V4\.1 and Qwen3\.5 model specs"):
-        converter_module._model_type_for_spec(SimpleNamespace(name="deepseek_v3", model=object()))
+@pytest.mark.parametrize("family", ["deepseek_v4", "deepseek_v4_1"])
+def test_model_type_uses_real_config_owner(converter_module, family):
+    from torchtitan.config.parallelism import ParallelismConfig
 
+    registry = importlib.import_module(f"torchtitan_npu.models.{family}")
+    config = (
+        registry.build_model_config("debugmodel", parallelism=ParallelismConfig())
+        if family == "deepseek_v4"
+        else registry.build_model_config("deepseek_v4_1_debugmodel")
+    )
+    expected = converter_module.ModelType.V4 if family == "deepseek_v4" else converter_module.ModelType.V4_1
 
-def test_model_type_comes_from_model_spec_name(converter_module):
-    kinds = {
-        "deepseek_v4": converter_module.ModelType.DSV4,
-        "deepseek_v4_1": converter_module.ModelType.DSV4_1,
-        "qwen3_5": converter_module.ModelType.QWEN3_5,
-    }
-    for spec_name, expected in kinds.items():
-        assert converter_module._model_type_for_spec(SimpleNamespace(name=spec_name, model=object())) is expected
+    assert converter_module._model_type_for_config(config) is expected
 
 
 def test_family_configs_are_split_and_registered(converter_module):
@@ -376,44 +248,39 @@ def test_family_configs_are_split_and_registered(converter_module):
     )
     from torchtitan_npu.extensions.adaptor.torchao.configs import get_model_config
 
-    v4 = get_model_config(converter_module.ModelType.DSV4)
-    v41 = get_model_config(converter_module.ModelType.DSV4_1)
-    qwen35 = get_model_config(converter_module.ModelType.QWEN3_5)
+    v4 = get_model_config(converter_module.ModelType.V4)
+    v41 = get_model_config(converter_module.ModelType.V4_1)
 
     # Component ownership now comes from the components registry, not configs.
-    assert set(component_names_for_model(converter_module.ModelType.DSV4)) == {
+    assert set(component_names_for_model(converter_module.ModelType.V4)) == {
         "lightning_indexer",
         "v4_sparse_attention",
         "kv_norm",
     }
-    assert set(component_names_for_model(converter_module.ModelType.DSV4_1)) == {
+    assert set(component_names_for_model(converter_module.ModelType.V4_1)) == {
         "lightning_indexer",
         "compressor",
         "sparse_attention",
     }
-    assert component_names_for_model(converter_module.ModelType.QWEN3_5) == ()
-    assert tuple(qwen35.recipe_matrix) == ("W4A8_MXFP", "W8A8_MXFP8")
-    assert tuple(qwen35.filters) == ("dense_model",)
 
     # Order is deterministic: component_names_for_model must preserve registration
     # order (a set would randomize across processes and break reproducible
     # converter ordering).
-    assert component_names_for_model(converter_module.ModelType.DSV4) == (
+    assert component_names_for_model(converter_module.ModelType.V4) == (
         "lightning_indexer",
         "v4_sparse_attention",
         "kv_norm",
     )
-    assert component_names_for_model(converter_module.ModelType.DSV4_1) == (
+    assert component_names_for_model(converter_module.ModelType.V4_1) == (
         "lightning_indexer",
         "compressor",
         "sparse_attention",
     )
 
-    # The lightning_indexer suffix differs per family; sparse_attention is V4.1-only.
-    assert (
-        converter_module._DSV4_CONFIG_FILTERS["lightning_indexer"]
-        is not converter_module._DSV41_CONFIG_FILTERS["lightning_indexer"]
-    )
+    for filters in (converter_module._DSV4_CONFIG_FILTERS, converter_module._DSV41_CONFIG_FILTERS):
+        matches_indexer = filters["lightning_indexer"]
+        assert matches_indexer(_v41_attention().indexer.inner_indexer, "layers.0.attention.indexer.inner_indexer")
+        assert not matches_indexer(_v41_attention().indexer, "layers.0.attention.indexer")
     assert "sparse_attention" not in converter_module._DSV4_CONFIG_FILTERS
     assert "sparse_attention" in converter_module._DSV41_CONFIG_FILTERS
 
@@ -422,34 +289,34 @@ def test_family_configs_are_split_and_registered(converter_module):
 
     # Per-model components resolve under their feature name for each family.
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4_1, "sparse_attention")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4_1, "sparse_attention")).__name__
         == "DeepSeekV41QuantSparseAttentionComponent"
     )
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4_1, "compressor")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4_1, "compressor")).__name__
         == "DeepSeekV41QuantCompressorComponent"
     )
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4, "kv_norm")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4, "kv_norm")).__name__
         == "KVNormComponent"
     )
     # lightning_indexer is split per model: V4 vs V4.1 have their own class.
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4, "lightning_indexer")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4, "lightning_indexer")).__name__
         == "DeepSeekV4QuantLightningIndexerComponent"
     )
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4_1, "lightning_indexer")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4_1, "lightning_indexer")).__name__
         == "DeepSeekV41QuantLightningIndexerComponent"
     )
     assert (
-        type(instantiate_component_for_model_and_name(converter_module.ModelType.DSV4, "v4_sparse_attention")).__name__
+        type(instantiate_component_for_model_and_name(converter_module.ModelType.V4, "v4_sparse_attention")).__name__
         == "DeepSeekV4QuantSparseAttentionComponent"
     )
 
 
 def test_recipe_converters_reject_unknown_model_type(converter_module):
-    with pytest.raises(ValueError, match="unsupported quantized model type"):
+    with pytest.raises(ValueError, match="unsupported DeepSeek model type"):
         converter_module._recipe_converters(
             "mix",
             model_type="v3",  # type: ignore[arg-type]
@@ -462,224 +329,39 @@ def test_recipe_converters_reject_unknown_model_type(converter_module):
 
 @pytest.mark.parametrize(
     ("model_name", "expected_model_type"),
-    [("deepseek_v4", "v4"), ("deepseek_v4_1", "v41"), ("qwen3_5", "qwen3_5")],
+    [("deepseek_v4", "v4"), ("deepseek_v4_1", "v41")],
 )
 def test_apply_quantization_converter_passes_model_type(converter_module, monkeypatch, model_name, expected_model_type):
+    from torchtitan.config.parallelism import ParallelismConfig
+
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
 
-    @dataclass(frozen=True)
-    class FakeModelSpec:
-        name: str
-        model: object
-
+    registry = importlib.import_module(f"torchtitan_npu.models.{model_name}")
+    model_config = (
+        registry.build_model_config("debugmodel", parallelism=ParallelismConfig())
+        if model_name == "deepseek_v4"
+        else registry.build_model_config("deepseek_v4_1_debugmodel")
+    )
     quantization_config = QuantizationExtensionConfig(enable_quantized_training=True, recipe="mix")
     calls = []
     monkeypatch.setattr(converter_module, "_recipe_converters", lambda *args, **kwargs: calls.append(kwargs) or [])
-    monkeypatch.setattr(converter_module, "validate_converter_order", lambda converters: None)
 
-    model_spec = FakeModelSpec(name=model_name, model=object())
     converted = converter_module.apply_quantization_converter(
-        model_spec,
+        model_config,
         quantization_config,
         model_compile_enabled=False,
     )
 
-    assert converted is not model_spec
+    assert converted is model_config
     assert calls[0]["model_type"] == converter_module.ModelType(expected_model_type)
-
-
-def test_alltoall_quantization_requires_compute_quantization(converter_module):
-    from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4 import model_registry
-
-    with pytest.raises(ValueError, match="requires enable_quantized_training=True"):
-        converter_module.apply_quantization_converter(
-            model_registry("debugmodel", moe_comm_backend="standard"),
-            QuantizationExtensionConfig(
-                enable_quantized_training=False,
-                all_to_all_quant_format="mxfp8",
-            ),
-            model_compile_enabled=False,
-        )
-
-
-@pytest.mark.parametrize("recipe", ["all_mxfp8", "all_block_fp8", "mix"])
-@pytest.mark.parametrize("use_asc_override", [False, True], ids=["plain_standard", "asc_override"])
-def test_alltoall_quantization_replaces_standard_dispatcher(converter_module, recipe, use_asc_override):
-    from torchtitan.config.override import OverrideConfig, apply_overrides
-    from torchtitan.models.common.moe import RoutedExperts
-
-    from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4 import model_registry
-    from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher
-
-    model_spec = model_registry("debugmodel", moe_comm_backend="standard")
-    if use_asc_override:
-        apply_overrides(
-            OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc"]), model_spec.model
-        )
-    original = []
-    for _, config, _, _ in model_spec.model.traverse(RoutedExperts.Config):
-        inner_experts = config.inner_experts  # pyrefly: ignore [missing-attribute]
-        original.append((type(config)._owner, type(inner_experts)._owner))
-    converted = converter_module.apply_quantization_converter(
-        model_spec,
-        QuantizationExtensionConfig(
-            enable_quantized_training=True,
-            recipe=recipe,
-            all_to_all_quant_format="mxfp8",
-        ),
-        model_compile_enabled=False,
-    )
-    routed = list(converted.model.traverse(RoutedExperts.Config))
-    assert routed
-    for (_, routed_config, _, _), (routed_owner, experts_owner) in zip(routed, original, strict=True):
-        dispatcher_cls = type(routed_config.token_dispatcher)._owner
-        assert issubclass(dispatcher_cls, AscAllToAllTokenDispatcher)
-        assert dispatcher_cls.dispatch is AscAllToAllTokenDispatcher.dispatch
-        assert dispatcher_cls.combine is AscAllToAllTokenDispatcher.combine
-        assert (
-            dispatcher_cls._dispatch_activation_exchange is not AscAllToAllTokenDispatcher._dispatch_activation_exchange
-        )
-        assert dispatcher_cls._reroute_activation is not AscAllToAllTokenDispatcher._reroute_activation
-        assert (
-            dispatcher_cls._combine_activation_exchange is not AscAllToAllTokenDispatcher._combine_activation_exchange
-        )
-        activation_config = routed_config.inner_experts._torchao_npu_config.activation_config
-        assert routed_config.token_dispatcher.mxfp8_quant_params == (
-            activation_config.block_size,
-            activation_config.round_mode,
-            activation_config.scale_alg,
-            activation_config.dst_type_max,
-        )
-        routed_owner_after = type(routed_config)._owner
-        experts_owner_after = type(routed_config.inner_experts)._owner
-        assert routed_owner is not None and routed_owner_after is not None
-        assert experts_owner is not None and experts_owner_after is not None
-        assert issubclass(routed_owner_after, routed_owner)
-        assert issubclass(experts_owner_after, experts_owner)
-
-
-def test_alltoall_quantization_uses_expert_activation_block_size(converter_module):
-    from torchtitan.models.common.moe import RoutedExperts
-
-    from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4 import model_registry
-
-    model_spec = model_registry("debugmodel", moe_comm_backend="standard")
-    converted = converter_module.apply_quantization_converter(
-        model_spec,
-        QuantizationExtensionConfig(enable_quantized_training=True, recipe="all_block_fp8"),
-        model_compile_enabled=False,
-    )
-    routed = list(converted.model.traverse(RoutedExperts.Config))
-    assert routed
-    for _, routed_config, _, _ in routed:
-        routed_config.inner_experts._torchao_npu_config.activation_config = converter_module.MXQuantizeConfig(
-            block_size=64, scale_alg=0
-        )
-
-    converter = converter_module.NpuAllToAllQuantizeConverter.Config(model_compile_enabled=False).build()
-    converter.convert(converted.model)
-
-    assert all(config.token_dispatcher.mxfp8_quant_params == (64, "rint", 0, 0.0) for _, config, _, _ in routed)
-
-
-def test_alltoall_quantization_reports_unresolved_scale_algorithm_without_replacing_dispatchers(converter_module):
-    from torchtitan.models.common.moe import RoutedExperts
-
-    from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4 import model_registry
-
-    model_spec = converter_module.apply_quantization_converter(
-        model_registry("debugmodel", moe_comm_backend="standard"),
-        QuantizationExtensionConfig(enable_quantized_training=True, recipe="all_block_fp8"),
-        model_compile_enabled=False,
-    )
-    routed = list(model_spec.model.traverse(RoutedExperts.Config))
-    assert len(routed) > 1
-    original_dispatchers = [config.token_dispatcher for _, config, _, _ in routed]
-    fqn, last_config, _, _ = routed[-1]
-    # The recipe shares its parameter-swap config across layers.
-    last_expert_quant_config = deepcopy(last_config.inner_experts._torchao_npu_config)
-    last_expert_quant_config.activation_config.scale_alg = None
-    last_config.inner_experts._torchao_npu_config = last_expert_quant_config
-    converter = converter_module.NpuAllToAllQuantizeConverter.Config(model_compile_enabled=False).build()
-
-    with pytest.raises(ValueError, match=r"inner_experts: .*scale_alg") as error:
-        converter.convert(model_spec.model)
-
-    assert f"model_spec.model.{fqn}.inner_experts" in str(error.value)
-    assert all(
-        config.token_dispatcher is original
-        for (_, config, _, _), original in zip(routed, original_dispatchers, strict=True)
-    )
-
-
-@pytest.mark.parametrize(
-    "use_late_override",
-    [False, True],
-    ids=["deepep", "deepep-late-override"],
-)
-def test_alltoall_quantization_preserves_deepep_backend(use_late_override, converter_module, monkeypatch):
-    from torchtitan.config.override import OverrideConfig, apply_overrides
-    from torchtitan.models.common.moe import RoutedExperts
-
-    from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.extensions.adaptor.torchao import deepep_token_dispatcher
-    from torchtitan_npu.models.deepseek_v4 import model_registry
-    from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
-
-    monkeypatch.setattr(deepep_token_dispatcher, "_dispatcher_cache", {})
-    model_spec = model_registry("debugmodel", moe_comm_backend="deepep")
-    for _, routed_config, _, _ in model_spec.model.traverse(RoutedExperts.Config):
-        routed_config.token_dispatcher.absorb_router_scores = True
-    converted = converter_module.apply_quantization_converter(
-        model_spec,
-        QuantizationExtensionConfig(
-            enable_quantized_training=True,
-            recipe="all_mxfp8",
-            all_to_all_quant_format="mxfp8",
-        ),
-        model_compile_enabled=False,
-    )
-    if use_late_override:
-        # Match Trainer's order: converter first, explicit overrides before build.
-        apply_overrides(
-            OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_deepep"]),
-            converted.model,
-        )
-    routed = list(converted.model.traverse(RoutedExperts.Config))
-    assert routed
-    parent_cls = AscDeepEPTokenDispatcher
-    for _, config, _, _ in routed:
-        token_dispatcher = config.token_dispatcher  # pyrefly: ignore [missing-attribute]
-        dispatcher_cls = type(token_dispatcher)._owner
-        assert issubclass(dispatcher_cls, parent_cls)
-        assert dispatcher_cls.__name__ == f"MXFP8{parent_cls.__name__}"
-        assert isinstance(token_dispatcher, dispatcher_cls.Config)
-        assert token_dispatcher.mxfp8_quant_params[0] == 32
-        assert token_dispatcher.absorb_router_scores is True
-        assert dispatcher_cls._dispatch_activation_exchange is not parent_cls._dispatch_activation_exchange
-        assert dispatcher_cls._combine_activation_exchange is not parent_cls._combine_activation_exchange
-
-
-def test_mxfp8_deepep_dispatcher_factory_is_cached_and_idempotent(monkeypatch):
-    from torchtitan_npu.extensions.adaptor.torchao import deepep_token_dispatcher
-    from torchtitan_npu.extensions.adaptor.torchao.deepep_token_dispatcher import get_mxfp8_deepep_dispatcher_cls
-    from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
-
-    monkeypatch.setattr(deepep_token_dispatcher, "_dispatcher_cache", {})
-    dispatcher_cls = get_mxfp8_deepep_dispatcher_cls(AscDeepEPTokenDispatcher)
-    assert dispatcher_cls.__name__ == "MXFP8AscDeepEPTokenDispatcher"
-    # Feeding an already-generated subclass is idempotent (no re-wrapping).
-    assert get_mxfp8_deepep_dispatcher_cls(dispatcher_cls) is dispatcher_cls
 
 
 @pytest.mark.parametrize("quant_format", ["mx", "block_mx"])
 def test_quantized_experts_preserve_wrappers_through_forward(monkeypatch, converter_module, quant_format):
     from torchtitan_npu.extensions.adaptor.torchao.converter import block_fp8_param_swap, mxfp8_param_swap
 
+    # Only the grouped-matmul boundary below runs; registration has no CPU op.
+    monkeypatch.setitem(sys.modules, "cann_ops_nn", ModuleType("cann_ops_nn"))
     wrapper_module = importlib.import_module(f"torchao_npu.wrapper_tensors.{quant_format}_wrapper_tensor")
     if quant_format == "mx":
         quant_config = mxfp8_param_swap()
@@ -687,22 +369,17 @@ def test_quantized_experts_preserve_wrappers_through_forward(monkeypatch, conver
     else:
         quant_config = block_fp8_param_swap()
         wrapper_cls = wrapper_module.BlockMXTrainingWeightWrapperTensor
-    monkeypatch.setitem(sys.modules, "cann_ops_nn.ops", ModuleType("cann_ops_nn.ops"))
-    source = converter_module.GroupedExperts.Config(dim=32, hidden_dim=32, num_experts=2)
+    source = converter_module.GroupedLinear.Config(group_size=2, in_features=32, out_features=32, num_linears=2)
     converter = converter_module.NpuQuantizeConverter.Config(
         base_config=quant_config,
         unified_npu_quant_modules=converter_module.UNIFIED_NPU_QUANTIZED_MODULES,
         specific_npu_quant_modules=converter_module.SPECIFIC_NPU_QUANTIZED_MODULES,
     ).build()
 
-    # Keep real quantize_, parameter wrappers, casts and torch._grouped_mm
-    # dispatch. Replace only the NPU grouped-matmul and SwiGLU boundaries.
     with torch.random.fork_rng(devices=[]):
-        experts = converter.convert(source).build()
-    for weight in (experts.w1_EFD, experts.w3_EFD, experts.w2_EDF):
-        assert isinstance(weight, wrapper_cls)
-        assert isinstance(weight.bfloat16().transpose(-2, -1), wrapper_cls)
-
+        projection = converter.convert(source).build()
+    assert isinstance(projection.weight, wrapper_cls)
+    assert isinstance(projection.weight.flatten(1, -2).bfloat16().transpose(-2, -1), wrapper_cls)
     matmul_calls = []
 
     def quantized_grouped_mm(x, weight, offsets, activation_config, weight_config):
@@ -710,40 +387,21 @@ def test_quantized_experts_preserve_wrappers_through_forward(monkeypatch, conver
         return torch.cat((x[:1] @ weight[0], x[1:] @ weight[1]))
 
     monkeypatch.setattr(wrapper_module, f"to_{quant_format}_then_grouped_mm", quantized_grouped_mm)
-    swiglu_calls = []
-
-    def swiglu(x, *, weight, group_index, clamp_limit):
-        swiglu_calls.append((x, weight, group_index, clamp_limit))
-        # This fixed boundary contract isolates dispatch from CANN numerics.
-        return (x[..., :32].float() * weight.reshape(-1, 1)).to(x.dtype)
-
-    monkeypatch.setattr(torch.ops, "cann_ops_nn", SimpleNamespace(swiglu_group=SimpleNamespace(default=swiglu)))
-    ascendc = importlib.import_module("torchtitan_npu.override.common.swiglu_group.ascendc")
-    monkeypatch.setattr(ascendc, "get_spmd_backend", lambda: "torch")
     with torch.no_grad():
         identity = torch.eye(32)
-        experts.w1_EFD.copy_(torch.stack((identity, identity * 2)))
-        experts.w3_EFD.copy_(torch.stack((identity * 0.5, identity * 1.5)))
-        experts.w2_EDF.copy_(torch.stack((identity * 3, identity * 4)))
-    scores = torch.tensor([0.25, 0.5, 0.75])
+        projection.weight.copy_(
+            torch.stack((torch.stack((identity, identity * 2)), torch.stack((identity * 3, identity * 4))))
+        )
 
-    output = experts(torch.full((3, 32), 0.25), torch.tensor([1, 2]), routed_scores_R=scores)
+    output = projection(torch.full((3, 32), 0.25, dtype=torch.bfloat16), torch.tensor([1, 3], dtype=torch.int32))
 
-    torch.testing.assert_close(output, torch.tensor([[0.1875], [1.0], [1.5]]).expand(3, 32))
-    assert len(matmul_calls) == 3
-    for offsets, activation_config, weight_config in matmul_calls:
-        torch.testing.assert_close(offsets, torch.tensor([1, 3], dtype=torch.int32))
-        assert activation_config is quant_config.activation_config
-        assert weight_config is quant_config.weight_config
-    assert len(swiglu_calls) == 1
-    packed, weight, group_index, clamp_limit = swiglu_calls[0]
-    torch.testing.assert_close(packed[:, :32], torch.tensor([[0.25], [0.5], [0.5]], dtype=torch.bfloat16).expand(3, 32))
-    torch.testing.assert_close(
-        packed[:, 32:], torch.tensor([[0.125], [0.375], [0.375]], dtype=torch.bfloat16).expand(3, 32)
-    )
-    torch.testing.assert_close(weight, scores)
-    assert group_index is None
-    assert clamp_limit == -1.0
+    expected = torch.tensor([[[0.25], [0.5]], [[0.75], [1.0]], [[0.75], [1.0]]], dtype=torch.bfloat16).expand(3, 2, 32)
+    torch.testing.assert_close(output, expected)
+    assert len(matmul_calls) == 1
+    offsets, activation_config, weight_config = matmul_calls[0]
+    torch.testing.assert_close(offsets, torch.tensor([1, 3], dtype=torch.int32))
+    assert activation_config is quant_config.activation_config
+    assert weight_config is quant_config.weight_config
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
@@ -751,9 +409,9 @@ def test_v41_recipe_couples_source_compressor_and_sparse_attention(converter_mod
     from torchao_npu.configs import DeepSeekV41QuantCompressorConfig, DeepSeekV41QuantSparseAttentionConfig
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4_1 import model_registry
+    from torchtitan_npu.models.deepseek_v4_1 import build_model_config
 
-    spec = model_registry("deepseek_v4_1_debugmodel")
+    spec = build_model_config("deepseek_v4_1_debugmodel")
     converted = converter_module.apply_quantization_converter(
         spec,
         QuantizationExtensionConfig(
@@ -764,7 +422,7 @@ def test_v41_recipe_couples_source_compressor_and_sparse_attention(converter_mod
         model_compile_enabled=False,
     )
 
-    for layer in converted.model.layers:
+    for layer in converted.layers:
         compressor = layer.attention.compressor
         compressor_quant = getattr(compressor, "_torchao_npu_config", None)
         attention_quant = getattr(layer.attention.inner_attention, "_torchao_npu_config", None)
@@ -780,15 +438,16 @@ def test_v41_recipe_couples_source_compressor_and_sparse_attention(converter_mod
 def _source_compressor_layer(spec, ratio):
     return next(
         i
-        for i, layer in enumerate(spec.model.layers)
+        for i, layer in enumerate(spec.layers)
         if layer.attention.compressor.is_source and layer.attention.compressor.compress_ratio == ratio
     )
 
 
 def _build_cpu_compressor(config):
     module = config.build()
+    module._apply(lambda value: value.to(dtype=torch.bfloat16) if value.is_floating_point() else value)
     module.init_states(buffer_device=torch.device("cpu"))
-    return module.to(dtype=torch.bfloat16)
+    return module
 
 
 def _capture_compressor_encoding(monkeypatch, width):
@@ -821,10 +480,11 @@ def test_v41_teacher_pair_survives_each_supported_switch_combination(
     from torchtitan.config.override import OverrideConfig, apply_overrides
 
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4_1 import model_registry
+    from torchtitan_npu.models.deepseek_v4_1 import build_model_config
+    from torchtitan_npu.models.deepseek_v4_1.indexer import InnerIndexer
 
     converted = converter_module.apply_quantization_converter(
-        model_registry("deepseek_v4_1_debugmodel"),
+        build_model_config("deepseek_v4_1_debugmodel"),
         QuantizationExtensionConfig(
             enable_quantized_training=True,
             enable_sparse_attention_quantization=sparse_enabled,
@@ -840,10 +500,10 @@ def test_v41_teacher_pair_survives_each_supported_switch_combination(
                 "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
             ]
         ),
-        converted.model,
+        converted,
     )
 
-    for layer in converted.model.layers:
+    for layer in converted.layers:
         selector = layer.attention.indexer.inner_indexer
         inner_attention = layer.attention.inner_attention
         selector_quant = getattr(selector, "_torchao_npu_config", None)
@@ -851,6 +511,10 @@ def test_v41_teacher_pair_survives_each_supported_switch_combination(
 
         assert isinstance(selector_quant, DeepSeekV41QuantLightningIndexerConfig) is li_enabled
         assert isinstance(attention_quant, DeepSeekV41QuantSparseAttentionConfig) is sparse_enabled
+        if inner_attention.compress_ratio > 0:
+            selector_module = selector.build()
+            assert isinstance(selector_module, InnerIndexer)
+            assert inner_attention.aux_loss is not None and inner_attention.aux_loss.mass_weighted
 
 
 @pytest.mark.parametrize("li_quantization", ["mxfp8", "fp8", "hif8"])
@@ -858,7 +522,7 @@ def test_v41_recipe_rejects_non_mxfp4_lightning_indexer(converter_module, li_qua
     with pytest.raises(ValueError, match="supports only li_quantization='mxfp4'"):
         converter_module._recipe_converters(
             "mix",
-            model_type=converter_module.ModelType.DSV4_1,
+            model_type=converter_module.ModelType.V4_1,
             enable_sparse_attention_quantization=True,
             enable_mxfp4_qat=False,
             dst_type_max=0.0,
@@ -871,13 +535,13 @@ def test_v41_recipe_rejects_non_mxfp4_lightning_indexer(converter_module, li_qua
 @pytest.mark.parametrize("ratio", [1, 2], ids=["full-resolution", "compressed"])
 def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(converter_module, monkeypatch, ratio):
     from torchtitan_npu.config.configs import QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4_1 import model_registry
+    from torchtitan_npu.models.deepseek_v4_1 import build_model_config
 
     # The CPU oracle replaces the custom kernel below; no NPU extension is loaded.
     monkeypatch.setitem(sys.modules, "custom_ops", ModuleType("custom_ops"))
-    reference_spec = model_registry("deepseek_v4_1_debugmodel")
+    reference_spec = build_model_config("deepseek_v4_1_debugmodel")
     converted = converter_module.apply_quantization_converter(
-        model_registry("deepseek_v4_1_debugmodel"),
+        build_model_config("deepseek_v4_1_debugmodel"),
         QuantizationExtensionConfig(
             enable_quantized_training=True,
             enable_sparse_attention_quantization=True,
@@ -885,24 +549,18 @@ def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(co
         ),
         model_compile_enabled=False,
     )
-    from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelCompressor41, ContextParallelConverter
-    from torchtitan_npu.models.deepseek_v4_1.sharding import set_deepseek_v4_1_sharding_config
-
-    set_deepseek_v4_1_sharding_config(converted.model, enable_sp=False, enable_ep=False)
-    ContextParallelConverter.Config().build().convert(converted.model)
     layer_id = _source_compressor_layer(reference_spec, ratio)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
-        reference = _build_cpu_compressor(reference_spec.model.layers[layer_id].attention.compressor)
-        quantized = _build_cpu_compressor(converted.model.layers[layer_id].attention.compressor)
-    assert isinstance(quantized, ContextParallelCompressor41)
+        reference = _build_cpu_compressor(reference_spec.layers[layer_id].attention.compressor)
+        quantized = _build_cpu_compressor(converted.layers[layer_id].attention.compressor)
     quantized.load_state_dict(reference.state_dict())
-    d = reference_spec.model.layers[layer_id].attention.compressor.wkv.out_features
+    d = reference_spec.layers[layer_id].attention.compressor.wkv.out_features
     captured = _capture_compressor_encoding(monkeypatch, d)
-    dim = reference_spec.model.dim
-    x_ref = torch.linspace(-1, 1, 4 * dim, dtype=torch.bfloat16).reshape(1, 4, dim).requires_grad_()
+    dim = reference_spec.dim
+    x_ref = torch.linspace(-1, 1, 4 * dim, dtype=torch.bfloat16).reshape(4, dim).requires_grad_()
     x_quant = x_ref.detach().clone().requires_grad_()
-    positions = torch.arange(4).unsqueeze(0)
+    positions = torch.arange(4)
 
     expected_kv, expected_latent = reference(x_ref, positions)
     actual_kv, actual_latent = quantized(x_quant, positions)
@@ -913,7 +571,7 @@ def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(co
     expected_qdq = torch.tensor([0.25, 0.5], dtype=actual_kv.dtype).repeat(actual_kv.numel() // 2).reshape_as(actual_kv)
     assert torch.equal(actual_kv, expected_qdq)
     assert actual_kv.dtype == expected_kv.dtype
-    reuser = converted.model.layers[layer_id + 1].attention.compressor.build()
+    reuser = converted.layers[layer_id + 1].attention.compressor.build()
     shared, latent = reuser(x_quant, positions, actual_kv)
     assert shared is actual_kv
     assert latent is None
@@ -931,41 +589,51 @@ def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(co
         torch.testing.assert_close(parameter.grad, reference_parameter.grad, rtol=0, atol=0)
 
 
-def test_v4_quantized_indexer_adapter_preserves_backward_record_and_frames(converter_module):
-    from torchao_npu.quantized_modules.deepseek_v4.attention_metadata import QuantV4Metadata
+def test_v4_quantized_indexer_adapter_preserves_backward_record_and_frames(converter_module, monkeypatch):
+    from torchao_npu.quantized_modules.deepseek_v4.attention_metadata import attach_selector_record
+    from torchtitan.models.common.attention import create_varlen_metadata_for_document
 
-    from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata
-    from torchtitan_npu.override.deepseek_v4.asc_metadata import (
+    from torchtitan_npu.models.deepseek_v4.metadata import build_v4_metadata
+    from torchtitan_npu.override.deepseek_v4.metadata import (
         AicpuGeometry,
         AicpuMetadata,
         AscLightningIndexerMetadata,
         AscSparseAttentionMetadata,
+        AscV4Metadata,
     )
 
-    positions = torch.arange(8).unsqueeze(0)
-    row = DeepSeekV4Metadata.from_positions(positions, 4)
+    positions = torch.arange(8)
+    documents = create_varlen_metadata_for_document(positions, max_num_documents=3, max_context_length=8)
+    row = build_v4_metadata(positions, ratio=4, build_slots=False)
     forward_record = torch.tensor([7], dtype=torch.int32)
     backward_record = torch.tensor([9], dtype=torch.int32)
-    metadata = QuantV4Metadata(
+    base_metadata = AscV4Metadata(
         ratio=row.ratio,
-        cu_seqlens=row.cu_seqlens,
+        documents=documents,
         position_k=row.position_k,
         q=row.q,
         swa_k=row.swa_k,
         cmp_k=row.cmp_k,
-        xchg=row.xchg,
         aicpu_metadata=AicpuMetadata(
             geometry=AicpuGeometry(
                 num_heads=2, head_dim=8, window_size=8, index_topk=4, index_num_heads=2, index_head_dim=4
             ),
             sparse_attn=AscSparseAttentionMetadata(),
-            lightning_indexer=AscLightningIndexerMetadata(fwd=forward_record, bwd=backward_record),
+            lightning_indexer=AscLightningIndexerMetadata(bwd=backward_record),
         ),
-        quant_mode=1,
     )
-    query = torch.zeros(1, 8, 2, 4, dtype=torch.bfloat16)
-    key = torch.zeros(1, 2, 4, dtype=torch.bfloat16)
-    weights = torch.zeros(1, 8, 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        torch.ops.cann_ops_transformer,
+        "quant_lightning_indexer_metadata",
+        lambda *a, **kw: forward_record,
+        raising=False,
+    )
+    metadata = attach_selector_record(base_metadata, geometry=base_metadata.aicpu_metadata.geometry, quant_mode=0)
+    assert metadata.documents is documents
+    torch.testing.assert_close(metadata.cu_seq_q, torch.tensor([0, 8, 8, 8], dtype=torch.int32))
+    query = torch.zeros(8, 2, 4, dtype=torch.bfloat16)
+    key = torch.zeros(2, 4, dtype=torch.bfloat16)
+    weights = torch.zeros(8, 2, dtype=torch.bfloat16)
 
     inputs = converter_module._prepare_quant_lightning_indexer_inputs(
         SimpleNamespace(index_topk=4), query, key, weights, metadata
@@ -983,23 +651,20 @@ def test_v4_quantized_indexer_adapter_preserves_backward_record_and_frames(conve
 
 
 def test_apply_quantization_converter_groups_converter_logs_across_layers(converter_module, caplog):
-    from torchtitan.models.common.moe import RoutedExperts
+    from torchtitan.config.parallelism import ParallelismConfig
 
     from torchtitan_npu.config.configs import KVNormQuantizationConfig, QuantizationExtensionConfig
-    from torchtitan_npu.models.deepseek_v4 import model_registry
+    from torchtitan_npu.models.deepseek_v4 import build_model_config
 
-    spec = model_registry("debugmodel", moe_comm_backend="standard", num_mtp_layers=0)
-    num_layers = len(spec.model.layers)
-    num_routed = len(list(spec.model.traverse(RoutedExperts.Config)))
-    assert num_layers == 4 and num_routed > 1
+    model_config = build_model_config("debugmodel", num_mtp_layers=0, parallelism=ParallelismConfig())
+    assert len(model_config.layers) == 4
 
     with caplog.at_level(logging.DEBUG):
         converter_module.apply_quantization_converter(
-            spec,
+            model_config,
             QuantizationExtensionConfig(
                 enable_quantized_training=True,
                 recipe="all_mxfp8",
-                all_to_all_quant_format="mxfp8",
                 kv_norm_quantization=KVNormQuantizationConfig(
                     format="mxfp8",
                     block_size=64,
@@ -1009,98 +674,52 @@ def test_apply_quantization_converter_groups_converter_logs_across_layers(conver
             model_compile_enabled=False,
         )
 
-    info_converter = [
-        record.getMessage()
+    info_records = [
+        record
         for record in caplog.records
         if record.levelno == logging.INFO and record.getMessage().startswith("[Converter] ")
     ]
-    debug_converter = [
+    debug_messages = [
         record.getMessage()
         for record in caplog.records
         if record.levelno == logging.DEBUG and record.getMessage().startswith("[Converter] ")
     ]
+    info_messages = [record.getMessage() for record in info_records]
 
-    assert info_converter
-    assert all(" matched=" in msg and " fqns=[" in msg for msg in info_converter)
-    assert len(info_converter) < len(debug_converter)
-    assert any(
-        "NpuQuantizeConverter:" in msg and "model_spec.model.layers.{0..3}.attention.wq_a" in msg
-        for msg in info_converter
+    assert info_messages
+    assert all(" matched=" in msg and " fqns=[" in msg for msg in info_messages)
+    assert len(info_messages) < len(debug_messages)
+    assert sum(int(m.group(1)) for msg in info_messages if (m := re.search(r"matched=(\d+)", msg))) == len(
+        debug_messages
     )
     assert any(
-        "KVNormFakeQuantConverter:" in msg
-        and "model_spec.model.layers.{0..3}.attention.kv_norm" in msg
-        and "model_spec.model.layers.{2,3}.attention.compressor.norm" in msg
-        for msg in info_converter
+        record.name == "torchtitan_npu.extensions.adaptor.torchao.recipes"
+        and "NpuQuantizeConverter:" in record.getMessage()
+        and "model.layers.{0..3}.attention.wq_a" in record.getMessage()
+        for record in info_records
     )
-    assert any("NpuAllToAllQuantizeConverter:" in msg and f"matched={num_routed}" in msg for msg in info_converter)
-    assert any("model_spec.model.layers.0.attention.wq_a " in msg for msg in debug_converter)
+    assert any(
+        record.name == "torchtitan_npu.extensions.adaptor.torchao.components.deepseek_v4"
+        and "KVNormFakeQuantConverter:" in record.getMessage()
+        and "matched=5" in record.getMessage()
+        and "fqns=['model.layers.{0..3}.attention.kv_norm', 'model.layers.2.attention.compressor.norm']"
+        in record.getMessage()
+        for record in info_records
+    )
+    assert any("model.layers.0.attention.wq_a " in msg for msg in debug_messages)
 
 
-def test_selective_ac_save_op_hooks_deduplicate_repeated_logs(converter_module, monkeypatch, caplog):
-    from torchtitan.distributed import activation_checkpoint as ac
+def test_quantization_converter_empty_match_emits_no_converter_logs(converter_module, caplog):
+    source = converter_module.Linear.Config(in_features=4, out_features=4)
+    converter = converter_module.NpuQuantizeConverter.Config(
+        base_config=converter_module.mxfp8_param_swap(),
+        filter_fn=lambda _cfg, _fqn: False,
+        require_match=False,
+        unified_npu_quant_modules=converter_module.UNIFIED_NPU_QUANTIZED_MODULES,
+    ).build()
 
-    from torchtitan_npu.extensions.adaptor.torchao import param_swaps
+    with caplog.at_level(logging.DEBUG):
+        converted = converter.convert(source)
 
-    monkeypatch.setattr(ac, "_get_default_save_ops", lambda: set())
-    monkeypatch.setattr(converter_module, "_AC_BLOCK_OPS_PATCHED", [False])
-    monkeypatch.setattr(param_swaps, "_AC_QUANT_CODES_PATCHED", [False])
-
-    resolved_ops: dict[str, object] = {
-        "npu.npu_moe_token_permute.default": object(),
-        "torchtitan_npu.npu_moe_re_routing.default": object(),
-        "torchtitan_npu.npu_moe_token_unpermute.default": object(),
-        "cann_ops_transformer.sparse_flash_mla.default": object(),
-    }
-    monkeypatch.setattr(param_swaps, "_resolve_torch_op", lambda path: resolved_ops.get(path))
-
-    converter_module._save_block_ops_under_selective_ac(2)
-    param_swaps._save_quant_codes_under_selective_ac(True)
-
-    with caplog.at_level(logging.INFO):
-        for _ in range(4):
-            ac._get_default_save_ops()
-        resolved_ops["cann_ops_transformer.lightning_indexer.default"] = object()
-        ac._get_default_save_ops()
-
-    block_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("save_block_ops_level=2:")]
-    hif8_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("enable_save_quant_codes:")]
-    assert len(block_logs) == 2
-    assert "not registered: cann_ops_transformer.lightning_indexer.default" in block_logs[0]
-    assert "not registered:" not in block_logs[1]
-    assert len(hif8_logs) == 1
-
-
-def test_selective_ac_save_block_ops_mhc_level_tracks_fused_mhc_pre(converter_module, monkeypatch):
-    """The mHC level must save the ops the mHC forward actually dispatches.
-
-    The unified AscHcPre forward runs ``cann_ops_transformer.mhc_pre_sinkhorn``
-    on both A3 and A5, so that op has to be on the mHC save list while the
-    now caller-less split-only ``npu.npu_mhc_pre`` must not be.
-    """
-    from torchtitan.distributed import activation_checkpoint as ac
-
-    from torchtitan_npu.extensions.adaptor.torchao import param_swaps
-
-    monkeypatch.setattr(ac, "_get_default_save_ops", lambda: set())
-    monkeypatch.setattr(converter_module, "_AC_BLOCK_OPS_PATCHED", [False])
-
-    resolved_ops: dict[str, object] = {
-        "cann_ops_transformer.mhc_pre_sinkhorn.default": object(),
-        "cann_ops_transformer.mhc_post.default": object(),
-        "npu.npu_mhc_sinkhorn.default": object(),
-    }
-    requested: list[str] = []
-
-    def _fake_resolve(path):
-        requested.append(path)
-        return resolved_ops.get(path)
-
-    monkeypatch.setattr(param_swaps, "_resolve_torch_op", _fake_resolve)
-
-    converter_module._save_block_ops_under_selective_ac(3)
-    ops = ac._get_default_save_ops()
-
-    assert "cann_ops_transformer.mhc_pre_sinkhorn.default" in requested
-    assert "npu.npu_mhc_pre.default" not in requested
-    assert set(ops) == set(resolved_ops.values())
+    assert converted is source
+    assert not [record for record in caplog.records if record.getMessage().startswith("[Converter] ")]

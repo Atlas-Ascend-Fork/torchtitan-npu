@@ -17,81 +17,11 @@ from torchao_npu.quantization.quant_configs import (
     HiF8QuantizeConfig,
     MXQuantizeConfig,
 )
-from torchtitan.tools.logging import logger
-
-# extension.quantization.enable-save-quant-codes ops added to the
-# selective-AC save list. Other ops that can be added here:
-# npu.npu_quantize.default, npu.npu_dynamic_quant.default and
-# npu.npu_quant_matmul.default.
-_QUANT_CODE_SAVE_OPS = ("npu.npu_grouped_matmul.default",)
-
-_AC_QUANT_CODES_PATCHED = [False]
-
-
-def _resolve_torch_op(path: str):
-    """``torch.ops`` lookup by dotted path, or None if not registered yet."""
-    obj = torch.ops
-    try:
-        for part in path.split("."):
-            obj = getattr(obj, part)
-    except (AttributeError, RuntimeError):
-        return None
-    return obj
-
-
-def _patch_selective_ac_save_ops(
-    patched_flag: list[bool],
-    op_paths: tuple[str, ...],
-    log_prefix: str,
-) -> None:
-    """Wrap ``ac._get_default_save_ops`` once to include extra ops and deduplicate logs."""
-    if not op_paths or patched_flag[0]:
-        return
-    try:
-        from torchtitan.distributed import activation_checkpoint as ac
-    except ImportError:
-        return
-    patched_flag[0] = True
-    orig = ac._get_default_save_ops
-    last_logged: tuple[tuple[str, ...], tuple[str, ...]] | None = None
-
-    def _get_default_save_ops():
-        nonlocal last_logged
-        ops = orig()
-        added, missing = [], []
-        for path in op_paths:
-            op = _resolve_torch_op(path)
-            if op is None:
-                missing.append(path)
-            else:
-                ops.add(op)
-                added.append(path)
-        summary = (tuple(added), tuple(missing))
-        if summary != last_logged:
-            last_logged = summary
-            logger.info(
-                "%s: added %s to the selective-AC save list%s",
-                log_prefix,
-                ", ".join(added) or "nothing",
-                f" (not registered: {', '.join(missing)})" if missing else "",
-            )
-        return ops
-
-    ac._get_default_save_ops = _get_default_save_ops
 
 
 def _save_quant_codes_under_selective_ac(enable: bool) -> None:
-    """extension.quantization.enable-save-quant-codes: keep the quantized
-    matmul's operands and result across the selective-AC boundary instead of
-    re-deriving them in the backward.
-
-    Must be called at model-setup time, before parallelization wraps the
-    blocks: torchtitan reads ``_get_default_save_ops`` when it installs
-    activation checkpointing.
-    """
-    if not enable:
-        return
-    _patch_selective_ac_save_ops(_AC_QUANT_CODES_PATCHED, _QUANT_CODE_SAVE_OPS, "enable_save_quant_codes")
+    if enable:
+        raise NotImplementedError("NPU selective rematerialization save policies are not supported in this upgrade")
 
 
 def mxfp8_param_swap() -> ParamSwapConfig:
@@ -151,20 +81,10 @@ def _param_swap_without_prequantize(param_swap: ParamSwapConfig) -> ParamSwapCon
     )
 
 
-def _hif8_param_swap(
-    save_quant_codes: bool,
-    scale_interval: int = 1,
-    amax_history_len: int = 16,
-) -> ParamSwapConfig:
-    # scale_interval 1 is current/constant tensor scaling: every quantize call
-    # recomputes its scale via npu_dynamic_quant, no persisted per-parameter
-    # state. Above 1 installs the delayed scaler, which is what makes the
-    # parameter-swap handler allocate each weight's scale slots.
+def _hif8_param_swap(save_quant_codes: bool) -> ParamSwapConfig:
+    # Current/constant tensor scaling only: every quantize call recomputes
+    # its scale via npu_dynamic_quant, no persisted per-parameter state.
     hif8_config = HiF8QuantizeConfig()
-    if scale_interval > 1:
-        from torchao_npu.ops import hif8_delayed
-
-        hif8_delayed.enable(scale_interval, amax_history_len=amax_history_len)
     _save_quant_codes_under_selective_ac(save_quant_codes)
     return ParamSwapConfig(
         weight_config=hif8_config,

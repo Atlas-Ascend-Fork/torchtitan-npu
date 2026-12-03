@@ -9,7 +9,7 @@ import importlib
 import pytest
 import torch
 from torch.utils.checkpoint import DefaultDeviceType
-from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
 from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import preprocess
 from tests.unit_tests.models.mtp_test_utils import build_cpu_model
@@ -20,7 +20,13 @@ from torchtitan_npu.models.deepseek_v4_1.vision.data import build_image_token_la
 def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
     # CPU-only checkpoint inputs otherwise inherit the registered NPU backend.
     monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
-    registry = importlib.import_module("torchtitan_npu.models.deepseek_v4_1")
+    # The recipe-level test has no trainer mesh; skip the SPMD input annotation.
+    from torchtitan.distributed import spmd_types as spmd_types_module
+    from torchtitan.models.common import decoder as decoder_module
+
+    monkeypatch.setattr(decoder_module, "annotate_input_spmd_types", lambda _ctx, batch, _layouts: batch)
+    monkeypatch.setattr(spmd_types_module, "annotate_input_spmd_types", lambda _ctx, batch, _layouts: batch)
+    registry = importlib.import_module("torchtitan_npu.models.deepseek_v4_1.flavors")
     make_config = registry._make_v41_config
 
     def tiny_config(**kwargs):
@@ -42,7 +48,7 @@ def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
         return make_config(**kwargs)
 
     monkeypatch.setattr(registry, "_make_v41_config", tiny_config)
-    config = registry.model_registry("deepseek_v4_1_debugmodel").model
+    config = registry.build_model_config("deepseek_v4_1_debugmodel")
     if not with_engram:
         for layer in config.layers:
             layer.engram = None
@@ -56,23 +62,25 @@ def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
         model = build_cpu_model(config)
     with torch.no_grad():
         for layer in model.layers.values():
-            layer.moe.router.gate.weight.zero_()
-            bias = torch.arange(layer.moe.router.num_experts, dtype=torch.float32)
-            layer.moe.expert_bias_E.copy_(bias)
-            layer.moe.router.bias_vl.copy_(bias.flip(0))
+            layer.feed_forward.router.gate.weight.zero_()
+            bias = torch.arange(layer.feed_forward.router.num_experts, dtype=torch.float32)
+            layer.feed_forward.expert_bias_E.copy_(bias)
+            layer.feed_forward.router.bias_vl.copy_(bias.flip(0))
     checkpointed = copy.deepcopy(model)
-    FullAC.Config().build().apply(checkpointed)
+    FullActivationRematConfig().apply(checkpointed)
 
     # Real image protocol without depending on the synthetic RNG fallback.
     ids, types, feature_ids = build_image_token_layout([(3, 3)], span_start=2, vocab_size=64)
-    tokens = torch.arange(128).remainder(32).unsqueeze(0)
-    tokens[:, 2 : ids.numel()] = ids[2:]
+    # The folded-token multimodal stack: one flat row of tokens, with the
+    # modality fields describing that same row.
+    tokens = torch.arange(128).remainder(32)
+    tokens[2 : ids.numel()] = ids[2:]
     token_types = torch.full_like(tokens, -1)
-    token_types[:, : types.numel()] = types
+    token_types[: types.numel()] = types
     indices = torch.full_like(tokens, -1)
-    indices[:, : feature_ids.numel()] = feature_ids
+    indices[: feature_ids.numel()] = feature_ids
     inputs = dict(
-        positions=torch.arange(128).unsqueeze(0),
+        positions=torch.arange(128),
         pixel_values=torch.linspace(-1, 1, 9 * 588).reshape(1, 9, 588),
         image_grid=torch.tensor([[3, 3]]),
         image_feature_indices=indices,
@@ -100,7 +108,7 @@ def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
         for layer in checkpointed.layers.values():
             if layer.engram is not None:
                 engram_handles.append(layer.engram.register_forward_hook(capture_engram, with_kwargs=True))
-    handle = checkpointed.layers["0"].moe.router.register_forward_hook(capture_route, with_kwargs=True)
+    handle = checkpointed.layers["0"].feed_forward.router.register_forward_hook(capture_route, with_kwargs=True)
     try:
         _, _, kwargs = preprocess(model, tokens, tokens, inputs["positions"], **modality)
         expected = model(tokens, **kwargs)

@@ -40,6 +40,7 @@ def test_register_group_returns_aligned_authoritative_layout():
         ((torch.ones(4)[::2],), "contiguous"),
         ((torch.ones(4),) * 2, "share storage"),
     ],
+    ids=("empty-group", "noncontiguous-tensor", "shared-storage"),
 )
 def test_register_group_rejects_invalid_storage(tensors, message):
     with pytest.raises(ValueError, match=message):
@@ -112,10 +113,77 @@ def test_storage_copy_does_not_bump_destination_autograd_version():
     value = torch.arange(4.0, requires_grad=True)
     expected = value.detach().clone()
     loss = value.square().sum()
-    version = value._version
+    value.untyped_storage().fill_(0)
 
     _copy_logical_storage(expected, value)
 
-    assert value._version == version
+    torch.testing.assert_close(value, expected)
     loss.backward()
     torch.testing.assert_close(value.grad, 2 * expected)
+
+
+def test_storage_copy_rejects_broadcast_without_writing():
+    source = torch.tensor([7], dtype=torch.uint8)
+    destination = torch.zeros(100, dtype=torch.uint8)
+
+    with pytest.raises(RuntimeError, match="size does not match"):
+        _copy_logical_storage(source, destination)
+
+    torch.testing.assert_close(destination, torch.zeros_like(destination))
+
+
+def test_retire_group_protects_every_member(monkeypatch):
+    stream = object()
+    recorded = []
+    members = tuple(SimpleNamespace(record_stream=recorded.append) for _ in range(2))
+    handle = SwapGroupHandle(tensors_npu=members, transfer="H2D", device_waited=True)
+    engine = product_engine.SwapEngine
+    releases = []
+    monkeypatch.setattr(engine, "_handles", {"group": (handle,)})
+    monkeypatch.setattr(engine, "_release_worker", SimpleNamespace(enqueue=lambda *args: releases.append(args)))
+    monkeypatch.setattr(
+        product_engine, "torch_npu", SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream))
+    )
+    engine.remove_device_waited("group")
+    assert recorded == [stream, stream]
+    assert len(releases) == 1
+    assert releases[0][2] == "cpu"
+
+
+def test_empty_replica_rank_keeps_adapter_gradient_without_decoding(monkeypatch):
+    from torchtitan_npu.extensions.experiment.moe_offload.packed_replicas import ADAPTER_NAMES, PackedReplicaBank
+    from torchtitan_npu.extensions.experiment.moe_offload.replica_layout import ReplicaLayout
+
+    layout = ReplicaLayout([[1], [0]], 1)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: 0)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    bank = PackedReplicaBank(layout, object())
+    factors = {key: torch.ones((1, 2, 2), requires_grad=True) for key in ADAPTER_NAMES}
+    owner = SimpleNamespace(get_parameter=factors.__getitem__)
+    calls = []
+
+    def exchange(local, *, trainable):
+        calls.append(trainable)
+        return local
+
+    monkeypatch.setattr(bank, "_rows", exchange)
+    weights = bank.weights(owner, torch.empty(0, dtype=torch.long))
+    assert calls == [True]
+    weights[ADAPTER_NAMES[0]].sum().backward()
+    for factor in factors.values():
+        torch.testing.assert_close(factor.grad, torch.zeros_like(factor))
+
+
+def test_placement_digest_rejects_peer_with_different_slot_ids(monkeypatch):
+    from torchtitan_npu.extensions.experiment.moe_offload.replica_routing import verify_replica_placement
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+
+    def gather(peers, local, *, group):
+        peers[0].copy_(local)
+        peers[1].copy_(local)
+        peers[1][0] ^= 1
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    with pytest.raises(ValueError, match="across EP ranks"):
+        verify_replica_placement("01" * 32, object(), torch.device("cpu"))

@@ -3,213 +3,144 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import spmd_types as spmd
 import torch
 from torch import nn
-from torchtitan.distributed.context_parallel import cp_shard
-from torchtitan.models.common.decoder import TransformerBlock
-from torchtitan.models.common.moe import MoE
-from torchtitan.models.common.rope import RoPE
-from torchtitan.models.utils import get_moe_model_nparams_and_flops
+from torchtitan.config import derive
+from torchtitan.models.base.module import Module
+from torchtitan.models.common.flops import get_nparams_and_active_nparams
+from torchtitan.models.common.linear import Linear
+from torchtitan.models.deepseek_v3.mtp import MTPDecoder
+from torchtitan.models.deepseek_v4.model import DeepSeekV4Model as TorchTitanV4Model
+from torchtitan.models.deepseek_v4.model import DeepSeekV4TransformerBlock as DeepSeekV4TransformerBlock
 
-from .metadata import DeepSeekV4Metadata
-from .mhc import HcPost, HcPre
-from .mtp import DeepSeekV4MTPDecoder, MTPBatch, prepare_mtp_batch
+from torchtitan_npu.models.common.attention_metadata import AttentionMetadataMap, GeometryAttentionMetadataMixin
+from torchtitan_npu.models.common.linear import SharedLinear
+
+from .mtp import _mtp_head_context
 
 if TYPE_CHECKING:
-    from .mtp import DeepSeekV4MTPTransformerBlock
+    from torchtitan.config import TrainingConfig
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.distributed.parallelism_context import ParallelismContext
+
+    from .compressor import Indexer
 
 
-def _causal_pairs(document_lengths: list[int], ratio: int, *, limit: int | None = None) -> int:
-    """Sum capped, causally complete KV blocks over the queries of each document."""
-    pairs = 0
-    for length in document_lengths:
-        blocks = length // ratio
-        if limit is not None:
-            blocks = min(blocks, limit)
-        # Block j first becomes visible at query position ratio * j (one-based).
-        pairs += blocks * (length + 1) - ratio * blocks * (blocks + 1) // 2
-    return pairs
+def _require_attention_metadata(metadata: AttentionMetadataMap, layer: Any) -> Any:
+    key = getattr(layer.attention, "attention_metadata_key", type(layer.attention.inner_attention))
+    entry = metadata.get(key)
+    if entry is None:
+        raise ValueError(f"no attention metadata was built for {key!r}")
+    return entry
 
 
-class DeepSeekV4TransformerBlock(TransformerBlock):
-    @dataclass(kw_only=True, slots=True)
-    class Config(TransformerBlock.Config):
-        # DeepSeek-V4 has no non-MoE layer; ``moe`` is required (overrides the
-        # inherited ``MoE.Config | None = None``).
-        moe: MoE.Config  # pyrefly: ignore [bad-override]
-        hc_attn_pre: HcPre.Config
-        hc_ffn_pre: HcPre.Config
-        hc_post: HcPost.Config
+class DeepSeekV4Model(GeometryAttentionMetadataMixin, TorchTitanV4Model):
+    supports_pipeline_parallel = False
 
-    def __init__(self, config: Config):
-        super().__init__()
-        cfg = config
+    def parallelize(self, **kwargs):
+        from torchtitan_npu.models.common.moe import validate_dispatcher_capacity
 
-        self.moe_enabled = True
+        parallelism = kwargs["parallelism"]
+        if parallelism.tensor_parallel_degree != 1 or parallelism.pipeline_parallel_degree != 1:
+            raise NotImplementedError("DeepSeek-V4 eager training requires TP=PP=1.")
+        validate_dispatcher_capacity(self.config, training=kwargs["training"], parallelism=parallelism)
+        return super().parallelize(**kwargs)
 
-        self.attention = cfg.attention.build()
-        self.attention_norm = cfg.attention_norm.build()
-        self.ffn_norm = cfg.ffn_norm.build()
-        self.moe = cfg.moe.build()
+    @classmethod
+    def _register_optimizer_hooks(cls, optimizers, model_parts, parallelism_context):
+        from torchtitan.models.common.aux_loss import register_aux_loss_zero_hook
+        from torchtitan.models.common.moe import register_moe_load_balancing_hook
 
-        self.hc_attn_pre = cfg.hc_attn_pre.build()
-        self.hc_ffn_pre = cfg.hc_ffn_pre.build()
-        self.hc_post = cfg.hc_post.build()
+        from .peft_adapter import is_lora_parameter
 
-    def forward(
+        if not any(is_lora_parameter(name) for model in model_parts for name, _ in model.named_parameters()):
+            register_moe_load_balancing_hook(optimizers, model_parts, parallelism_context)
+        register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
+
+    def _apply_fsdp(
         self,
-        x: torch.Tensor,
-        input_ids: torch.Tensor,
-        attention_metadata: DeepSeekV4Metadata | None,
-        positions: torch.Tensor | None = None,
-    ):
-        residual = x
-        x, post, comb = self.hc_attn_pre(x)
-        x = self.attention(self.attention_norm(x), attention_metadata, positions)
-        x = self.hc_post(x, residual, post, comb)
-        residual = x
-        x, post, comb = self.hc_ffn_pre(x)
-        x = self.moe(self.ffn_norm(x), input_ids=input_ids)
-        x = self.hc_post(x, residual, post, comb)
-        return x
+        *,
+        parallelism_context: "ParallelismContext",
+        training: "TrainingConfig",
+        parallelism: "ParallelismConfig",
+    ) -> None:
+        # The released FP32 override rejected BF16 storage with a BF16 policy.
+        # Preserving that rejection avoids silently enabling a different policy.
+        if training.mixed_precision_param == "bfloat16":
+            for name, parameter in Module.named_preserve_dtype_params(self):  # pyrefly: ignore [missing-attribute]
+                if parameter.dtype is not torch.float32:
+                    raise ValueError(
+                        f"DeepSeek-V4 requires FP32 storage for protected parameter {name!r} "
+                        f"with mixed_precision_param='bfloat16', got {parameter.dtype}. "
+                        "Use FP32 master parameters or mixed_precision_param='float32'."
+                    )
+        if not getattr(parallelism, "disable_expert_replication", False):
+            super()._apply_fsdp(
+                parallelism_context=parallelism_context,
+                training=training,
+                parallelism=parallelism,
+            )
+            return
 
+        from torchtitan.config import TORCH_DTYPE_MAP
+        from torchtitan.distributed.fsdp import resolve_fsdp_mesh, resolve_sparse_fsdp_mesh
+        from torchtitan.models.deepseek_v3.mtp import apply_fsdp_to_mtp_decoder
 
-def _check_indexer_teacher_pair(override) -> None:
-    """Reject half of the SMLAG/SLIKG bridge before building any modules.
+        from torchtitan_npu.models.common.fsdp import disable_expert_replication_dims
 
-    Quantization replaces the BF16 config nodes before the override pass, but its
-    recipe still declares these ports (and may legitimately leave exact BF16
-    entries unmatched). Check the requested contract, rather than requiring a
-    particular concrete BF16 config type.
-    """
-    requested = {(entry if isinstance(entry, str) else entry[0]).split("=", 1)[0] for entry in override.imports or ()}
-    prefix = "torchtitan_npu.override.deepseek_v4."
-    provider = prefix + "sparse_attn.asc" in requested
-    consumers = {prefix + "lightning_indexer." + backend for backend in ("asc", "pypto", "pypto_pro")}
-    consumer = bool(requested & consumers)
-    if provider != consumer:
-        raise ValueError(
-            "DeepSeek V4 fused indexer teacher requires sparse_attn.asc and one of "
-            "lightning_indexer.{asc,pypto,pypto_pro} together: SMLAG provides the teacher "
-            "and SLIKG consumes it. Enable both or neither, including quantized recipes. "
-            f"Requested teacher ports: {sorted(requested & (consumers | {prefix + 'sparse_attn.asc'}))}"
+        dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
+        edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
+        edp_mesh_dims = disable_expert_replication_dims(self, edp_mesh, edp_mesh_dims, ep_degree=parallelism_context.ep)
+        apply_fsdp_to_mtp_decoder(
+            self,  # pyrefly: ignore [bad-argument-type]
+            dp_mesh,
+            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
+            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            pp_enabled=parallelism_context.pp_enabled,
+            cpu_offload=training.enable_cpu_offload,
+            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
+            ep_degree=parallelism_context.ep,
+            edp_mesh=edp_mesh,
+            dp_mesh_dims=dp_mesh_dims,
+            edp_mesh_dims=edp_mesh_dims,
+            symm_mem_scope=parallelism.fsdp_symm_mem_scope,
         )
 
-
-class DeepSeekV4Model(DeepSeekV4MTPDecoder):
     @dataclass(kw_only=True, slots=True)
-    class Config(DeepSeekV4MTPDecoder.Config):
+    class Config(TorchTitanV4Model.Config):
+        _supports_disable_expert_replication: ClassVar[bool] = True
+        mtp_isolate_gradients: bool = False
         vocab_size: int
         compress_ratios: tuple[int, ...]
         n_layers: int
 
-        def update_from_config(self, *, config, **kwargs):
-            _check_indexer_teacher_pair(config.override)
-            if hasattr(config, "training"):
-                seq_len = config.training.seq_len
-                for _, rope_cfg, _, _ in self.traverse(RoPE.Config):
-                    setattr(rope_cfg, "max_seq_len", seq_len)  # noqa: B010
-
-            DeepSeekV4MTPDecoder.Config.update_from_config(self, config=config, **kwargs)
-            parallelism = config.parallelism
-            training = getattr(config, "training", None)
-            local_batch_size = getattr(training, "local_batch_size", 1)
-            if parallelism.context_parallel_degree > 1 and local_batch_size != 1:
-                # CP addresses one packed row per rank: the permutation, the routing tables and
-                # the kernels' ragged layout are all defined on a single sequence, so a batched
-                # row is refused here rather than per forward call.
-                raise ValueError(
-                    "DeepSeek V4 runs context parallelism on one packed row per rank "
-                    f"(training.local_batch_size=1), got {local_batch_size}"
-                )
-
-            tp = parallelism.tensor_parallel_degree
-            if tp > 1:
-                for i in range(self.n_layers):
-                    layer_cfg = self.layers[i]
-                    n_heads = layer_cfg.attention.n_heads
-                    if n_heads % tp != 0:
-                        raise ValueError(f"n_heads ({n_heads}) must be divisible by tp ({tp})")
-                    n_groups = layer_cfg.attention.n_groups
-                    if n_groups % tp != 0:
-                        raise ValueError(f"n_groups ({n_groups}) must be divisible by tp ({tp})")
-
-            # Context parallel is supported on the AscendC fused path only: the
-            # core's own metadata (its records depend on the frames) derives the
-            # rank-local frames when the model's preprocessing hands the CP mesh
-            # to the seam, and only the fused kernels take those frames through
-            # their own metadata.  The compressor is CP-agnostic either way: its
-            # carry is applied by ``ContextParallelCompressor`` outside it.
-            from .sharding import set_deepseek_v4_sharding_config
-
-            set_deepseek_v4_sharding_config(
-                self,
-                enable_sp=parallelism.enable_sequence_parallel,
-                enable_ep=parallelism.expert_parallel_degree > 1,
-            )
-            if parallelism.context_parallel_degree > 1:
-                from torchtitan_npu.models.deepseek_v4.context_parallel import ContextParallelConverter
-
-                ContextParallelConverter.Config().build().convert(self)
-
-        # Backport https://github.com/pytorch/torchtitan/pull/4441 and
-        # https://github.com/pytorch/torchtitan/pull/6325 (causal/document pairs),
-        # https://github.com/pytorch/torchtitan/pull/6372 (Indexer forward/backward).
-        # Remove this estimator and the TrainerEx batch accounting after updating
-        # the pinned TorchTitan to a version that provides batch FLOPs estimation.
-        def attention_flops_for_documents(self, document_lengths: list[int]) -> int:
-            flops = 0
-            pair_counts: dict[tuple[int, int | None], int] = {}
-            for layer in (*self.layers, *self.mtp_layers):
-                attention = layer.attention
-                inner = attention.inner_attention
-                window_key = (1, inner.window_size)
-                if window_key not in pair_counts:
-                    pair_counts[window_key] = _causal_pairs(document_lengths, 1, limit=inner.window_size)
-                attention_pairs = pair_counts[window_key]
-
-                ratio = attention.compress_ratio
-                if ratio > 1:
-                    prefix_key = (ratio, None)
-                    if prefix_key not in pair_counts:
-                        pair_counts[prefix_key] = _causal_pairs(document_lengths, ratio)
-                    prefix_pairs = pair_counts[prefix_key]
-
-                    if attention.indexer is None:
-                        attention_pairs += prefix_pairs
-                    else:
-                        selected_key = (ratio, inner.index_topk)
-                        if selected_key not in pair_counts:
-                            pair_counts[selected_key] = _causal_pairs(document_lengths, ratio, limit=inner.index_topk)
-                        selected_pairs = pair_counts[selected_key]
-                        attention_pairs += selected_pairs
-                        indexer = attention.indexer
-                        index_dim = indexer.num_index_heads * indexer.index_head_dim
-                        flops += 2 * index_dim * prefix_pairs
-                        if inner.aux_loss is not None:
-                            flops += 4 * index_dim * selected_pairs
-
-                flops += 12 * attention.n_heads * attention.head_dim * attention_pairs
-            return flops
-
         def get_nparams_and_flops(self, model: nn.Module, seq_len: int) -> tuple[int, int]:
             deepseek_v4_model = cast("DeepSeekV4Model", model)
-            first_attention = self.layers[0].attention
-            head_dims = 2 * first_attention.head_dim
-            nparams, num_flops_per_token = get_moe_model_nparams_and_flops(
-                self,
-                deepseek_v4_model,
-                first_attention.n_heads,
-                head_dims,
-                seq_len,
-            )
+            nparams, active_nparams = get_nparams_and_active_nparams(deepseek_v4_model)
+            num_flops_per_token = 6 * active_nparams
 
-            num_flops_per_token -= 6 * len(self.layers) * first_attention.n_heads * head_dims * seq_len
+            for layers in (self.layers, self.mtp_layers or ()):
+                for layer in layers:
+                    attention = layer.attention
+                    inner_attention = attention.inner_attention
+                    num_flops_per_token += (
+                        6 * attention.n_heads * (2 * attention.head_dim) * min(seq_len, inner_attention.window_size)
+                    )
 
-            num_flops_per_token += self.attention_flops_for_documents([seq_len]) // seq_len
+                    if attention.compress_ratio > 1:
+                        compressed_seq_len = seq_len // attention.compress_ratio
+                        if attention.compress_ratio == 4:
+                            indexer = cast("Indexer.Config", attention.indexer)
+                            num_flops_per_token += (
+                                6 * indexer.num_index_heads * indexer.index_head_dim * compressed_seq_len
+                            )
+                            compressed_seq_len = min(compressed_seq_len, inner_attention.index_topk)
+                        num_flops_per_token += 6 * attention.n_heads * (2 * attention.head_dim) * compressed_seq_len
 
             model_mtp_layers = deepseek_v4_model.mtp_layers
             if model_mtp_layers is not None:
@@ -218,86 +149,148 @@ class DeepSeekV4Model(DeepSeekV4MTPDecoder):
                 num_flops_per_token += (
                     6
                     * (self.hc_mult - 1)
-                    * sum(
-                        param.numel()
-                        for mtp_layer in model_mtp_layers
-                        for param in cast("DeepSeekV4MTPTransformerBlock", mtp_layer).h_proj.parameters()
-                    )
+                    * sum(param.numel() for mtp_layer in model_mtp_layers for param in mtp_layer.h_proj.parameters())
                 )
 
             return nparams, num_flops_per_token
 
     def __init__(self, config: Config):
+        if config.mtp_isolate_gradients:
+            if not config.mtp_layers or type(config.lm_head) is not Linear.Config:
+                raise ValueError("MTP gradient isolation requires MTP layers and an unmodified Linear LM head.")
+            config = derive(config, type(config), lm_head=derive(config.lm_head, SharedLinear.Config))
         super().__init__(config)
+        self.mtp_isolate_gradients = config.mtp_isolate_gradients
+        if not config.mtp_layers:
+            self.mtp_layers = None  # pyrefly: ignore [bad-assignment]
 
-        self.lora_config = getattr(config, "lora", None)
+        mtp_layers = cast("nn.ModuleList | None", self.mtp_layers)
+        for layer in (*self.layers.values(), *(mtp_layers if mtp_layers is not None else ())):
+            # The training router policy also covers adapter/quantization children.
+            router = cast("nn.Module | None", getattr(layer.feed_forward, "router", None))
+            if router is not None:
+                for module in router.modules():
+                    names = tuple(name for name, parameter in module._parameters.items() if parameter is not None)
+                    setattr(module, "_preserve_dtype_params", names)  # noqa: B010 -- API backported on existing modules
+            attention = cast("nn.Module", layer.attention)
+            sink = cast("nn.Module | nn.Parameter", attention.attn_sink)
+            if isinstance(sink, nn.Parameter):
+                setattr(attention, "_preserve_dtype_params", ("attn_sink",))  # noqa: B010
+            else:
+                setattr(sink, "_preserve_dtype_params", ("weight",))  # noqa: B010
 
-    def preprocess_inputs(
+    # Prepare aligned tokens, labels and validity masks with the upstream producer.
+    preprocess_inputs = MTPDecoder.preprocess_inputs
+
+    def forward(  # pyrefly: ignore [bad-override]
         self,
-        input_dict: dict[str, torch.Tensor],
-        labels: torch.Tensor,
+        tokens: torch.Tensor | tuple[torch.Tensor, ...],
+        positions: torch.Tensor | None = None,
         *,
-        parallel_dims: Any,
-        device: torch.device,
-        parallelism: Any,
-        max_num_documents: int | None = None,
-        max_context_length: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-        """Prepare the MTP batch on the global row, then shard both for context parallel.
+        attention_metadata: AttentionMetadataMap,
+        mtp_input_valid_masks: tuple[torch.Tensor, ...] | None = None,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        if self.mtp_layers is not None:
+            if not isinstance(tokens, tuple) or len(tokens) != len(self.mtp_layers) + 1:
+                raise ValueError("MTP requires one token tensor per objective.")
+            if mtp_input_valid_masks is None or len(mtp_input_valid_masks) != len(self.mtp_layers):
+                raise ValueError("MTP requires one validity mask per depth.")
+            main_tokens = tokens[0]
+        else:
+            if not isinstance(tokens, torch.Tensor):
+                raise ValueError("Decoder without MTP requires one token tensor.")
+            main_tokens = tokens
+        if aux_loss_denominators is not None and aux_loss_denominators.numel() != (
+            1 + (0 if self.mtp_layers is None else len(self.mtp_layers))
+        ):
+            raise ValueError("Expected one routing denominator per objective.")
 
-        The base seam (upstream #4116) builds each attention backend's metadata
-        once per microbatch and shards the inputs for context parallel.  The MTP
-        depths' rolled tokens have to be derived from the *global* row — a shift
-        across a shard boundary is not a shift — so they are prepared here,
-        before the base call, and cut by the same ``cp_shard`` afterwards: the
-        layout is the permutation that shard shards by, so the depths land on the
-        rows that predict them (a local slice, no communication).
-
-        The layout itself -- **a per-document token order**, named by
-        ``--parallelism.context-parallel-load-balancer`` (``doc_chunk`` or ``doc_zigzag``) -- is
-        the seam's: the shard builds its balancer from the row and permutes the replicated row
-        before slicing, so no rank moves anything.  The depths ride the same shard,
-        handed the same row's positions, so the two agree row for row by
-        construction.  Without context parallel or without MTP depths nothing changes.
-        """
-        cp_mesh = parallel_dims.get_mesh("cp") if parallel_dims.cp_enabled else None
-        positions = input_dict.get("positions")
-        mtp_batch = None
-        if cp_mesh is not None and self.mtp_layers is not None:
-            mtp_batch = prepare_mtp_batch(
-                input_dict["input"],
-                labels,
+        input_ids = main_tokens.detach().long()
+        hidden = self.tok_embeddings(main_tokens) if self.tok_embeddings is not None else main_tokens
+        hidden = hidden.unsqueeze(1).repeat(1, self.hc_mult, 1)
+        with spmd.no_typecheck():
+            main_aux_loss_denominator = None if aux_loss_denominators is None else aux_loss_denominators[0]
+        for layer in self.layers.values():
+            hidden = layer(
+                hidden,
+                input_ids,
+                _require_attention_metadata(attention_metadata, layer),
                 positions,
-                len(self.mtp_layers),
+                padding_mask=padding_mask,
+                aux_loss_denominator=main_aux_loss_denominator,
             )
+        main_hidden = self.hc_head(hidden)
+        main_hidden = self.norm(main_hidden) if self.norm is not None else main_hidden
 
-        inputs, labels, extra_kwargs = super().preprocess_inputs(  # pyrefly: ignore [not-callable]
-            input_dict,
-            labels,
-            parallel_dims=parallel_dims,
-            device=device,
-            parallelism=parallelism,
-            max_num_documents=max_num_documents,
-            max_context_length=max_context_length,
-        )
-        if mtp_batch is not None:
-            # Narrowing for the type checker: the branch above only builds the batch with a mesh.
-            assert cp_mesh is not None, "the MTP batch is only prepared under context parallel"
-            # The batch rides the same shard the inputs did: the permutation ``_cp_shard`` built for
-            # this batch is the layout, and re-deriving it here would risk a second, different one.
-            tensors, _ = cp_shard(
-                cp_mesh,
-                tuple(mtp_batch),
-                None,
-                parallelism.context_parallel_load_balancer,
-                1,
-                permutation=getattr(self, "_cp_permutation", None),  # pyrefly: ignore [unexpected-keyword]
+        if self.mtp_layers is None:
+            if self._skip_lm_head or self.lm_head is None:
+                return main_hidden
+            return self.lm_head(main_hidden)
+        if self.tok_embeddings is None:
+            raise ValueError("DeepSeek-V4 MTP forward requires token embeddings.")
+
+        outputs = [
+            main_hidden,
+            *self._forward_mtp_layers(
+                hidden,
+                cast("tuple[torch.Tensor, ...]", tokens),
+                cast("tuple[torch.Tensor, ...]", mtp_input_valid_masks),
+                attention_metadata=attention_metadata,
+                positions=positions,
+                padding_mask=padding_mask,
+                aux_loss_denominators=aux_loss_denominators,
+            ),
+        ]
+        if not self._skip_lm_head and self.lm_head is not None:
+            outputs[0] = self.lm_head(outputs[0])
+            with _mtp_head_context(self.lm_head, isolate_gradients=self.mtp_isolate_gradients):
+                outputs[1:] = [self.lm_head(item) for item in outputs[1:]]
+        return tuple(outputs)
+
+    def _forward_mtp_layers(
+        self,
+        prev_hc_hidden: torch.Tensor,
+        tokens: tuple[torch.Tensor, ...],
+        mtp_input_valid_masks: tuple[torch.Tensor, ...],
+        *,
+        attention_metadata: AttentionMetadataMap,
+        positions: torch.Tensor | None = None,
+        padding_mask: torch.Tensor | None = None,
+        aux_loss_denominators: torch.Tensor | None = None,
+    ) -> list[torch.Tensor]:
+        mtp_outputs = []
+        prev_hc_hidden = prev_hc_hidden.detach() if self.mtp_isolate_gradients else prev_hc_hidden
+        for depth, layer in enumerate(self.mtp_layers, 1):
+            mtp_tokens = tokens[depth]
+            with torch.no_grad() if self.mtp_isolate_gradients else nullcontext():
+                mtp_embed = self.tok_embeddings(mtp_tokens)
+            # The upstream block runs the configured NPU components. Select its
+            # geometry metadata here before passing the native block arguments.
+            with spmd.no_typecheck():
+                aux_loss_denominator = None if aux_loss_denominators is None else aux_loss_denominators[depth]
+            prev_hc_hidden, prediction_hidden = layer(
+                mtp_embed,
+                prev_hc_hidden,
+                mtp_tokens.detach().long(),
+                mtp_input_valid_masks[depth - 1],
+                _require_attention_metadata(attention_metadata, layer),
+                positions,
+                padding_mask=padding_mask,
+                aux_loss_denominator=aux_loss_denominator,
             )
-            extra_kwargs["mtp_batch"] = MTPBatch(*tensors)
-        return inputs, labels, extra_kwargs
+            mtp_outputs.append(prediction_hidden)
+        return mtp_outputs
 
 
 class GraphTrainerDeepSeekV4Model(DeepSeekV4Model):
+    def parallelize(self, **kwargs):
+        from .parallelize import parallelize_graph_trainer_deepseek_v4
+
+        kwargs.pop("skip_dp", None)
+        return parallelize_graph_trainer_deepseek_v4(self, **kwargs)
+
     """DeepSeek V4 model variant for the GraphTrainer compilation path.
 
     Wraps ``init_states`` with ``disable_active_parametrization`` so that
@@ -307,13 +300,39 @@ class GraphTrainerDeepSeekV4Model(DeepSeekV4Model):
 
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV4Model.Config):
-        pass
+        _supports_disable_expert_replication: ClassVar[bool] = False
 
-    def prepare_aclgraph(self, **kwargs) -> None:
-        """Prepare this instance only when the ACLGraph pass is enabled."""
-        from .aclgraph import prepare_aclgraph_model
+    def _get_attention_metadata(
+        self,
+        positions: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        max_num_documents: int | None = None,
+        max_context_length: int | None = None,
+    ):
+        from .metadata import DeepSeekV4Metadata
 
-        prepare_aclgraph_model(self, **kwargs)
+        metadata = super()._get_attention_metadata(
+            positions,
+            padding_mask=padding_mask,
+            max_num_documents=max_num_documents,
+            max_context_length=max_context_length,
+        )
+        if max_num_documents is None:
+            for backend, value in metadata.items():
+                if isinstance(value, DeepSeekV4Metadata) and value.documents is not None and value.ratio > 1:
+                    # Fix the projection offsets for graph replay. Kernel frames keep only nonempty documents.
+                    cu = value.documents.cu_seq_q
+                    with spmd.local():
+                        pad = positions.numel() // value.ratio + 1 - cu.numel()
+                        torch._check(pad >= 0, lambda: "Document offsets exceed the compressed row capacity")
+                        padded = torch.nn.functional.pad(cu, (0, pad), value=positions.numel())
+                        if spmd.is_type_checking():
+                            spmd.assert_type(padded, spmd.get_local_type(cu), spmd.get_partition_spec(cu))
+                    metadata[backend] = replace(
+                        value, documents=value.documents._replace(cu_seq_q=padded, cu_seq_k=padded)
+                    )
+        return metadata
 
     def init_states(
         self,

@@ -13,57 +13,24 @@ and routed-expert row builder.  V4.1 re-declares its own copies in
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated
-
-import tyro
-from torchao.quantization.quant_api import quantize_
-from torchtitan.models.common.linear import Linear
-from torchtitan.models.common.moe import GroupedExperts
+from torchtitan.models.common.linear import GroupedLinear, Linear
 
 from torchtitan_npu.models.deepseek_v4.compressor import InnerIndexer as DeepSeekV4InnerIndexer
-from torchtitan_npu.override.common.swiglu_group.ascendc import AscGroupedExperts, _ensure_cann_ops_loaded
 from torchtitan_npu.patches.torchtitan.models.common.linear import BatchedLinear
 
 from ..filters import any_config_filter
 from ..param_swaps import _hif8_param_swap, block_fp8_param_swap, mxfp8_param_swap
 from ..recipes import FilterSpec, ParamSwapSpec, RecipeContext
 
-if TYPE_CHECKING:
-    from torchao.core.config import AOBaseConfig
-
-
-class NpuQuantizedAscGroupedExpertsModule(AscGroupedExperts):
-    """Parameter-quantized routed experts with the AscGroupedExperts forward."""
-
-    @dataclass(kw_only=True, slots=True)
-    class Config(AscGroupedExperts.Config):
-        _torchao_npu_config: Annotated[AOBaseConfig | None, tyro.conf.Suppress] = None
-
-    def __init__(self, config: Config) -> None:
-        super().__init__(config)
-        if config._torchao_npu_config is None:
-            raise ValueError(f"{type(self).__name__}.Config requires _torchao_npu_config")
-        _ensure_cann_ops_loaded()
-        quantize_(
-            self,
-            config._torchao_npu_config,
-            filter_fn=lambda candidate, _fqn: candidate is self,
-        )
-
-
-# Per-model "config-node type -> dedicated quantized module class" overrides the
-# generic class factory.  Empty for models without a specialized expert path.
-SPECIFIC_NPU_QUANTIZED_MODULES: dict[type, type] = {
-    GroupedExperts.Config: NpuQuantizedAscGroupedExpertsModule,
-    AscGroupedExperts.Config: NpuQuantizedAscGroupedExpertsModule,
-}
+# Projection owners retain their forward and sharding behavior through the
+# generic parameter-swap subclass; the activation override is independent.
+SPECIFIC_NPU_QUANTIZED_MODULES: dict[type, type] = {}
 
 # Per-model config-node types that may be param-swapped, and those to skip.
 UNIFIED_NPU_QUANTIZED_MODULES = (
     Linear.Config,
     BatchedLinear.Config,
-    GroupedExperts.Config,
+    GroupedLinear.Config,
     DeepSeekV4InnerIndexer.Config,
 )
 
@@ -74,11 +41,25 @@ _DENSE = (
     ".attention.wo_a",
     ".attention.wo_b",
     ".attention.indexer.wq_b",
-    ".moe.shared_experts.w1",
-    ".moe.shared_experts.w2",
-    ".moe.shared_experts.w3",
+    ".feed_forward.shared_experts.w13",
+    ".feed_forward.shared_experts.w2",
 )
-_ROUTED = (".moe.routed_experts.inner_experts",)
+_ROUTED = (".feed_forward.routed_experts.w13", ".feed_forward.routed_experts.w2")
+
+# Default FSDP pre-quantize whitelist: the dense projections above minus the
+# stacked gate/up weight.  Pre-quantizing turns one all-gather payload into
+# ``qdata`` plus two scale grids, which FSDP2 only reassembles for dim-0 shards;
+# ``w13`` is a stacked ``[2, F, D]`` Linear sharded on dim 1, so a larger dense
+# mesh crashes.  ``w13`` keeps quantization, gathered in high precision.
+_PREQUANTIZABLE_DENSE = (
+    ".attention.wq_a",
+    ".attention.wq_b",
+    ".attention.wkv",
+    ".attention.wo_a",
+    ".attention.wo_b",
+    ".attention.indexer.wq_b",
+    ".feed_forward.shared_experts.w2",
+)
 
 
 class V4FilterKeys:
@@ -97,7 +78,7 @@ V4_FILTER_SPECS: dict[str, FilterSpec] = {
 }
 
 V4_PREQUANTIZE_DEFAULT_FQNS: dict[str, tuple[str, ...]] = {
-    V4FilterKeys.DENSE: _DENSE,
+    V4FilterKeys.DENSE: _PREQUANTIZABLE_DENSE,
     V4FilterKeys.ROUTED_EXPERT: _ROUTED,
 }
 
@@ -124,11 +105,7 @@ DEEPSEEK_V4_RECIPE_MATRIX = {
     ],
     "all_hif8": lambda filters, ctx: [
         ParamSwapSpec(
-            swap_config=_hif8_param_swap(
-                ctx.enable_save_quant_codes,
-                ctx.hif8_scale_interval,
-                ctx.hif8_amax_history_len,
-            ),
+            swap_config=_hif8_param_swap(ctx.enable_hif8_save_quant_codes),
             filter=any_config_filter(filters[V4FilterKeys.DENSE], filters[V4FilterKeys.ROUTED_EXPERT]),
         ),
     ],

@@ -6,8 +6,8 @@
 """DeepSeek-V4's PyPTO-Pro LI forward and auxiliary KL-gradient backward.
 
 Select ``lightning_indexer.pypto_pro`` together with ``sparse_attn.asc``. The latter
-builds the packed metadata and emits the teacher on ``topk_scores``' gradient after the
-indexer loss has normalized it; this indexer owns the LI/LIG autograd bridge. The optional PyPTO-Pro runtime
+builds the packed metadata and emits the teacher on ``topk_scores``' gradient;
+this selector owns the LI/LIG autograd bridge. The optional PyPTO-Pro runtime
 is loaded only inside the real NPU callbacks in ``ops.pypto_pro.li_lig_wrapper``.
 
 The kernels require BF16 query/key, FP32 weights, 64 indexer heads of width
@@ -18,25 +18,102 @@ the LIG implementation in ``ops/pypto_pro/sparse_lightning_indexer_kl_loss_grad/
 and ``ops/pypto_pro/LICENSE``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import torch
+from torch.utils._pytree import SUPPORTED_NODES, register_dataclass
 
 from torchtitan_npu.models.deepseek_v4.compressor import InnerIndexer
 from torchtitan_npu.ops.pypto_pro.li_lig_wrapper import (
     lightning_indexer_indices,
     sparse_lightning_indexer_kl_loss_grad,
 )
-from torchtitan_npu.override import _IS_A5
 from torchtitan_npu.override.a3_workaround import A3KeyWorkaround
-from torchtitan_npu.override.deepseek_v4.asc_metadata import AscV4Metadata
-from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import kernel_options
+from torchtitan_npu.override.deepseek_v4.lightning_indexer.ascendc import sort_indices_and_scores
+from torchtitan_npu.override.deepseek_v4.metadata import (
+    AscV4Metadata,
+    lightning_indexer_options,
+)
 
 
-def _pro_options(metadata: AscV4Metadata, ratio: int) -> dict:
-    key_frame = metadata.cmp_k
-    assert key_frame is not None, "the indexer needs the entry's compressed frame"
-    options = kernel_options(ratio=ratio, q=metadata.q, cmp_k=key_frame)
+@dataclass(kw_only=True, slots=True)
+class _ProMetadata(AscV4Metadata):
+    """The packed frames checked before the layer graph and the versions used at kernel launch."""
+
+    frame_tensors: tuple[torch.Tensor, ...]
+    frame_versions: tuple[int, ...]
+    key_tokens: int
+
+
+if _ProMetadata not in SUPPORTED_NODES:
+    register_dataclass(_ProMetadata, serialized_type_name=f"{_ProMetadata.__module__}.{_ProMetadata.__name__}")
+
+
+def _frame_tensors(metadata: AscV4Metadata) -> tuple[torch.Tensor, ...]:
+    key = metadata.cmp_k
+    if key is None:
+        raise ValueError("PyPTO-Pro requires a compressed key frame")
+    return metadata.q.cu_seqlens, metadata.q.seqused, key.cu_seqlens, key.seqused, metadata.position_k
+
+
+def _validate_compact_frames(metadata: AscV4Metadata) -> _ProMetadata:
+    """LI and LIG read packed boundaries and cannot limit a frame to its seqused prefix."""
+    if not isinstance(metadata, AscV4Metadata):
+        raise TypeError("PyPTO-Pro requires metadata from sparse_attn.asc")
+    geometry = metadata.aicpu_metadata.geometry
+    if (geometry.index_num_heads, geometry.index_head_dim) != (64, 128):
+        raise ValueError("PyPTO-Pro LI/LIG training requires 64 indexer heads of width 128")
+    tensors = _frame_tensors(metadata)
+    q_cu, q_used, k_cu, k_used, positions = tensors
+    if (
+        q_cu.ndim != 1
+        or q_cu.numel() < 2
+        or k_cu.shape != q_cu.shape
+        or q_used.shape != (q_cu.numel() - 1,)
+        or k_used.shape != q_used.shape
+    ):
+        raise ValueError("PyPTO-Pro compact frames require one length per document")
+    q_lengths, k_lengths = torch.diff(q_cu), torch.diff(k_cu)
+    compact = (
+        (q_cu[0] == 0)
+        & (k_cu[0] == 0)
+        & (q_cu[-1] == positions.numel())
+        & (q_lengths >= 0).all()
+        & (k_lengths >= 0).all()
+        & (q_used == q_lengths).all()
+        & (k_used == k_lengths).all()
+    )
+    # Read the extent and check all conditions in one device synchronization.
+    key_tokens = int(torch.where(compact, k_cu[-1], -1))
+    if key_tokens < 0:
+        raise ValueError("PyPTO-Pro requires compact query and key frames covering the packed operands")
+    try:
+        versions = tuple(tensor._version for tensor in tensors)
+    except RuntimeError as error:
+        raise ValueError(
+            "PyPTO-Pro frame tensors need tracked versions; build metadata outside inference_mode"
+        ) from error
+    return _ProMetadata(
+        **{field.name: getattr(metadata, field.name) for field in fields(AscV4Metadata)},
+        frame_tensors=tensors,
+        frame_versions=versions,
+        key_tokens=key_tokens,
+    )
+
+
+def _pro_options(metadata: _ProMetadata, ratio: int) -> dict:
+    if any(
+        checked is not current
+        for checked, current in zip(metadata.frame_tensors, _frame_tensors(metadata), strict=True)
+    ):
+        raise ValueError("PyPTO-Pro frame tensors were replaced; rebuild metadata before launching LI/LIG")
+    key = metadata.cmp_k
+    assert key is not None
+    options = lightning_indexer_options(ratio=ratio, q=metadata.q, cmp_k=key)
+    # The real opaque callbacks also reject in-place changes using host version counters.
+    del options["seqused_q"], options["seqused_k"]
+    options["guard_tensors"] = list(metadata.frame_tensors)
+    options["guard_versions"] = list(metadata.frame_versions)
     return options
 
 
@@ -53,15 +130,14 @@ class _PyPTOProIndexerTND(torch.autograd.Function):
         ratio,
         attention_metadata,
     ):
-        if not isinstance(attention_metadata, AscV4Metadata):
-            raise TypeError("the fused indexer needs AscV4Metadata")
-        # Absent on arch22, whose indexer schedules itself: the kernel takes ``metadata=None``.
-        # ZigZag hands the selector a ``head`` / ``tail`` entry, and those are built before the
-        # routing is attached to the outer entry, so a sub-entry is what this call receives.
-        if attention_metadata.xchg is not None or attention_metadata.head is not None:
-            raise ValueError("PyPTO-Pro does not support context parallel: its kernels read compact frames")
+        if not isinstance(attention_metadata, _ProMetadata):
+            raise TypeError("PyPTO-Pro requires the compact metadata prepared by its indexer config")
         li_metadata = attention_metadata.aicpu_metadata.lightning_indexer.fwd
-        topk_indices, values = lightning_indexer_indices(
+        if li_metadata is None:
+            raise ValueError("the fused selector needs the entry's forward record")
+        torch._check(idx_q.shape[0] == attention_metadata.position_k.numel())
+        torch._check(idx_k.shape[0] == attention_metadata.key_tokens)
+        topk_indices, topk_scores = lightning_indexer_indices(
             idx_q,
             idx_k,
             idx_w,
@@ -69,14 +145,11 @@ class _PyPTOProIndexerTND(torch.autograd.Function):
             metadata=li_metadata,
             **_pro_options(attention_metadata, ratio),
         )
-        # The kernel emits the usable picks first and pads with ``-1``/``-inf``, which is the
-        # order and the mask the teacher edge is already read in.
-        # The carrier is a fresh leaf whose value is the kernel's scores and whose gradient is the
-        # teacher: ``requires_grad_`` on the kernel's output would be an intermediate tensor, which
-        # a compiled region refuses to hand back.
-        topk_scores = topk_indices.new_empty(values.shape, dtype=torch.float32, requires_grad=True)
-        with torch.no_grad():
-            topk_scores.copy_(values)
+        # Sort before saving: SMLAG emits the teacher in the returned slot order.
+        # Descending puts -1 padding after valid document-local positions.
+        topk_indices, topk_scores = sort_indices_and_scores(topk_indices, topk_scores)
+        topk_scores = topk_scores.float().masked_fill(topk_indices < 0, -torch.inf)
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(idx_q, idx_k, idx_w, topk_indices)
         ctx.ratio = ratio
         ctx.attention_metadata = attention_metadata
@@ -86,18 +159,19 @@ class _PyPTOProIndexerTND(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_indices, attn_softmax_l1_norm):  # pyrefly: ignore [bad-override]
         del grad_indices
+        if attn_softmax_l1_norm is None:
+            return (None,) * 6
         idx_q, idx_k, idx_w, topk_indices = ctx.saved_tensors
         metadata = ctx.attention_metadata
         slig_metadata = metadata.aicpu_metadata.lightning_indexer.bwd
         if slig_metadata is None:
-            raise ValueError("the fused indexer needs the entry's backward metadata")
-        teacher = attn_softmax_l1_norm
+            raise ValueError("the fused selector needs the entry's backward record")
         dq, dk, dw, _ = sparse_lightning_indexer_kl_loss_grad(
             q=idx_q,
             k=idx_k,
             w=idx_w,
             sparse_indices=topk_indices,
-            attn_softmax_l1_norm=teacher,
+            attn_softmax_l1_norm=attn_softmax_l1_norm,
             metadata=slig_metadata,
             **_pro_options(metadata, ctx.ratio),
         )
@@ -105,29 +179,25 @@ class _PyPTOProIndexerTND(torch.autograd.Function):
 
 
 class PyPTOProInnerIndexer(InnerIndexer):
-    """Standalone indexer over compile-safe, lazily loaded PyPTO-Pro kernels."""
+    """Standalone selector over compile-safe, lazily loaded PyPTO-Pro kernels."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(InnerIndexer.Config):
-        pass
+        @staticmethod
+        def prepare_attention_metadata(metadata: AscV4Metadata) -> _ProMetadata:
+            return _validate_compact_frames(metadata)
 
-    def forward(self, idx_q_BLHiDi, idx_k_BNDi, idx_w_BLHi, *, attention_metadata):
+    def forward(self, idx_q, idx_k, idx_w, *, attention_metadata):
         if not isinstance(attention_metadata, AscV4Metadata):
             raise TypeError("PyPTOProInnerIndexer requires the entry the fused attention built.")
         topk_indices, topk_scores = _PyPTOProIndexerTND.apply(
-            idx_q_BLHiDi.flatten(0, 1),
+            idx_q,
             # index_select stays outside the Function so dk scatters back to
             # the gathered whole-row keys before the CP wrapper reduce-scatters.
-            A3KeyWorkaround.indexer_keys(idx_k_BNDi.flatten(0, 1), attention_metadata, a5=_IS_A5)
-            .unsqueeze(1)
-            .contiguous(),
-            idx_w_BLHi.flatten(0, 1).float(),
+            A3KeyWorkaround.indexer_keys(idx_k, attention_metadata).unsqueeze(1).contiguous(),
+            idx_w.float(),
             self.index_topk,
             attention_metadata.ratio,
             attention_metadata,
         )
-        batch, seqlen = idx_q_BLHiDi.shape[:2]
-        return (
-            topk_indices.reshape(batch, seqlen, -1),
-            topk_scores.reshape(batch, seqlen, -1),
-        )
+        return topk_indices.squeeze(1), topk_scores.squeeze(1)

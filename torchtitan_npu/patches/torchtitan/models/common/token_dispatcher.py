@@ -1,4 +1,5 @@
-# Pending upstream PR: https://github.com/pytorch/torchtitan/pull/4095
+# Pending upstream PR: https://github.com/pytorch/torchtitan/pull/5543
+# Pending upstream PR: https://github.com/pytorch/torchtitan/pull/5323
 
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -6,37 +7,53 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Backport standard-dispatch support for pre-W2 router-score absorption.
+"""Adapt PR 5543 score transport and PR 5323 EP submesh caching.
+
+The PR 5543 rematerialization changes are not included.
 
 The TorchTitan revision pinned by ``requirements.txt`` applies scores after
-combine. This patch adds the opt-in score transport needed by standard EP1/EP2
-dispatch while keeping the default path numerically identical. DeepEP only
-exposes the same ``absorb_router_scores`` configuration knob here; pre-W2
-absorption is implemented by the NPU dispatcher override. HybridEP,
-MinimalAsyncEP, and TorchAO keep their pinned behavior and are not patched here.
-The dispatcher contract follows the upstream design in
-https://github.com/pytorch/torchtitan/pull/4095.
+combine and re-slices ``mesh["ep"]`` on every ``BaseEPTokenDispatcher.ep_mesh``
+access.
+
+- Router-score absorption (PR 5543): adds opt-in pre-W2 score transport to
+  standard EP1/EP2 dispatch (``LocalTokenDispatcher`` and
+  ``AllToAllTokenDispatcher``) while keeping the default path numerically
+  identical. ``DeepEPTokenDispatcher`` only exposes the same
+  ``absorb_router_scores`` knob here (pre-W2 absorption lives in the NPU
+  dispatcher override), while ``HybridEP``, ``MinimalAsyncEP``, and ``TorchAO``
+  keep their pinned router-score behavior.
+- EP submesh caching (PR 5323): replaces ``BaseEPTokenDispatcher.ep_mesh`` at
+  import time so the sliced EP submesh is cached on the active sparse mesh
+  keyed by ``_dim_group_names``, avoiding repeated ``DeviceMesh.__getitem__``
+  construction across MoE layers and forward/backward passes. Every dispatcher
+  inheriting ``BaseEPTokenDispatcher.ep_mesh`` (including ``AllToAll``,
+  ``TorchAO``, ``DeepEP``, ``HybridEP``, and subclasses) uses this cache.
+
+Remove this module after the TorchTitan dependency includes the PRs.
 """
 
+# pylint: disable=huawei-invalid-name
+
 from dataclasses import dataclass
+from typing import Any
 
 import spmd_types as spmd
 import torch
-from torchtitan.distributed.spmd_types import current_spmd_mesh, maybe_set_sparse_mesh
-from torchtitan.distributed.utils import get_spmd_backend
-from torchtitan.models.common.token_dispatcher import (
+import torch_remat as remat
+from torchtitan.distributed.spmd_types import maybe_set_sparse_mesh
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllDispatchMetadata as TorchTitanAllToAllDispatchMetadata,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     AllToAllTokenDispatcher as TorchTitanAllToAllTokenDispatcher,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     DeepEPTokenDispatcher as TorchTitanDeepEPTokenDispatcher,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     LocalDispatchMetadata as TorchTitanLocalDispatchMetadata,
 )
-from torchtitan.models.common.token_dispatcher import (
+from torchtitan.models.common.moe.token_dispatcher import (
     LocalTokenDispatcher as TorchTitanLocalTokenDispatcher,
 )
 from torchtitan.ops.scatter_add import deterministic_scatter_add
@@ -76,7 +93,7 @@ class LocalTokenDispatcher(TorchTitanLocalTokenDispatcher):
         num_local_tokens_per_expert_E: torch.Tensor,
     ):
         (
-            routed_input_RD,
+            routed_input_rd,
             token_indices_experts_sorted_N,
             topk_scores_experts_sorted_N,
         ) = self._local_reorder(x_TD, topk_scores_TK, topk_expert_ids_TK)
@@ -89,20 +106,15 @@ class LocalTokenDispatcher(TorchTitanLocalTokenDispatcher):
             topk_scores_experts_sorted_N=topk_scores_experts_sorted_N,
             routed_scores_R=routed_scores_R,
         )
-        return routed_input_RD, num_local_tokens_per_expert_E, metadata
+        return routed_input_rd, num_local_tokens_per_expert_E, metadata
 
-    def combine(  # pyrefly: ignore [bad-override]
+    # Preserve upstream dimension-annotated keyword parameters.
+    def combine(  # pylint: disable=invalid-name
         self,
         routed_output_RD: torch.Tensor,
-        metadata: LocalDispatchMetadata,
+        metadata: TorchTitanLocalDispatchMetadata,
         x_TD: torch.Tensor,
-        *,
-        num_local_tokens_after_padding: int | None = None,
-        local_seq_len_after_padding: int | None = None,
     ) -> torch.Tensor:
-        # Local dispatch has no SP all-gather. Accept the legacy arguments so
-        # the shared MoE compatibility path can call both dispatcher variants.
-        del num_local_tokens_after_padding, local_seq_len_after_padding
         out_TD = torch.zeros_like(x_TD)
         # Patch override: the config is the single source of truth; skip the
         # multiply when grouped experts applied scores before down projection.
@@ -126,7 +138,7 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
         num_local_tokens_per_expert_E: torch.Tensor,
         num_global_tokens_per_local_expert_EP_e: torch.Tensor,
         ep_size: int,
-    ) -> tuple[torch.Tensor, list[int], list[int]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Patch override: keep exactly two blocking _to_copy CPU copies
         # in this method. Upstream's graph_trainer ep_overlap pass tags the
         # ops launched here (annotate_moe_ep_regions wraps this override)
@@ -152,13 +164,10 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
             .sum(dim=1)
             .to(torch.device("cpu"), non_blocking=False)
         )
-        input_splits_list = input_splits.tolist()
-        output_splits_list = output_splits.tolist()
-
         return (
             num_global_tokens_per_local_expert_E,
-            input_splits_list,
-            output_splits_list,
+            input_splits,
+            output_splits,
         )
 
     @dataclass(kw_only=True, slots=True)
@@ -196,19 +205,12 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
         # so they can follow the same EP all-to-all as routed activations.
         routed_scores_N = topk_scores_experts_sorted_N if self.absorb_router_scores else None
 
-        if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
-            for axis in ("dp", "cp", "tp"):
-                spmd.mutate_type(num_local_tokens_per_expert_E, axis, src=spmd.P, dst=spmd.V)
+        if spmd.is_type_checking():
+            spmd.mutate_type(num_local_tokens_per_expert_E, src=spmd.P, dst={"dp": spmd.V, "cp": spmd.V, "tp": spmd.V})
 
         with maybe_set_sparse_mesh():
-            pg = (
-                current_spmd_mesh().get_group(  # pyrefly: ignore [missing-attribute]
-                    "ep"
-                )
-                if get_spmd_backend() == "spmd_types"
-                else self.ep_mesh.get_group()
-            )
-            if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
+            pg = "ep"
+            if spmd.is_type_checking():
                 num_local_tokens_per_expert_E = spmd.reinterpret_mesh(
                     num_local_tokens_per_expert_E, spmd.current_mesh()
                 )
@@ -222,15 +224,22 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
                 )
                 (
                     num_global_tokens_per_local_expert_E,
-                    input_splits_list,
-                    output_splits_list,
+                    input_splits,
+                    output_splits,
                 ) = self._sync_token_count_exchange(
                     num_local_tokens_per_expert_E,
                     num_global_tokens_per_local_expert_EP_e,
                     ep_size,
                 )
 
-            routed_input_RD = self._dispatch_token_exchange(routed_input_ND, pg, output_splits_list, input_splits_list)
+            input_splits_list = input_splits.tolist()
+            output_splits_list = output_splits.tolist()
+            routed_input_rd = remat.region(
+                self._dispatch_token_exchange,
+                self.remat_region_name("ep_communication.dispatch"),
+                recompute=self.remat_should_recompute("ep_communication"),
+            )(routed_input_ND, pg, output_splits_list, input_splits_list)
+            remat.recompute_needs_tensor(routed_input_rd)
             # Patch override: transport router scores through EP in their
             # original dtype, alongside the routed activations.
             routed_scores_rank_major_R = (
@@ -240,16 +249,14 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
                 if routed_scores_N is not None
                 else None
             )
+            input_shape = routed_input_rd.shape
             (
-                input_shape,
-                routed_input_RD,
+                routed_input_rd,
                 permuted_indices,
                 num_global_tokens_per_local_expert_e,
-                routed_scores_R,
-            ) = self._permute(
-                routed_input_RD,
-                num_global_tokens_per_local_expert_E,
-                routed_scores_rank_major_R,
+            ) = self._permute(routed_input_rd, num_global_tokens_per_local_expert_E)
+            routed_scores_R = (
+                routed_scores_rank_major_R[permuted_indices] if routed_scores_rank_major_R is not None else None
             )
 
         metadata = AllToAllDispatchMetadata(
@@ -262,48 +269,17 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
             # Patch override: expose the EP-aligned scores to grouped experts.
             routed_scores_R=routed_scores_R,
         )
-        return routed_input_RD, num_global_tokens_per_local_expert_e, metadata
+        return routed_input_rd, num_global_tokens_per_local_expert_e, metadata
 
-    def _permute(  # pyrefly: ignore[bad-override]
-        self,
-        routed_input_RD: torch.Tensor,
-        num_global_tokens_per_local_expert_E: torch.Tensor,
-        routed_scores_rank_major_R: torch.Tensor | None = None,
-    ):
-        """Reorder rank-major tokens (and optional scores) to expert-major."""
-        (
-            input_shape,
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_e,
-        ) = super()._permute(
-            routed_input_RD,
-            num_global_tokens_per_local_expert_E,
-        )
-        # Patch override: scores must follow the same rank-major -> expert-major
-        # index mapping as routed_input_RD.
-        routed_scores_R = (
-            routed_scores_rank_major_R[permuted_indices] if routed_scores_rank_major_R is not None else None
-        )
-        return (
-            input_shape,
-            routed_input_RD,
-            permuted_indices,
-            num_global_tokens_per_local_expert_e,
-            routed_scores_R,
-        )
-
-    def combine(  # pyrefly: ignore [bad-override]
+    # Preserve upstream dimension-annotated keyword parameters.
+    def combine(  # pylint: disable=invalid-name
         self,
         routed_output_RD: torch.Tensor,
-        metadata: AllToAllDispatchMetadata | LocalDispatchMetadata,
+        metadata: TorchTitanAllToAllDispatchMetadata | TorchTitanLocalDispatchMetadata,
         x_TD: torch.Tensor,
-        *,
-        num_local_tokens_after_padding: int | None = None,
-        local_seq_len_after_padding: int | None = None,
     ) -> torch.Tensor:
         if self.ep_mesh is None:
-            assert isinstance(metadata, LocalDispatchMetadata)
+            assert isinstance(metadata, TorchTitanLocalDispatchMetadata)
             return LocalTokenDispatcher.combine(
                 self,  # pyrefly: ignore [bad-argument-type]
                 routed_output_RD,
@@ -311,40 +287,19 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
                 x_TD,
             )
 
-        assert isinstance(metadata, AllToAllDispatchMetadata)
+        assert isinstance(metadata, TorchTitanAllToAllDispatchMetadata)
         with maybe_set_sparse_mesh():
-            pg = (
-                current_spmd_mesh().get_group(  # pyrefly: ignore [missing-attribute]
-                    "ep"
-                )
-                if get_spmd_backend() == "spmd_types"
-                else self.ep_mesh.get_group()
-            )
+            pg = "ep"
             routed_output_RD = self._unpermute(routed_output_RD, metadata.input_shape, metadata.permuted_indices)
             routed_output_RD = self._combine_token_exchange(
                 routed_output_RD, pg, metadata.input_splits, metadata.output_splits
             )
 
-        if get_spmd_backend() == "spmd_types" and spmd.is_type_checking():
+        if spmd.is_type_checking():
             routed_output_RD = spmd.reinterpret_mesh(routed_output_RD, spmd.current_mesh())
 
-        legacy_seq_padding = num_local_tokens_after_padding is not None
-        if legacy_seq_padding:
-            if local_seq_len_after_padding is None:
-                raise ValueError("local_seq_len_after_padding is required with legacy SP padding")
-            out_TD = torch.zeros(
-                num_local_tokens_after_padding * getattr(self, "sp_size", 1),
-                x_TD.shape[-1],
-                device=x_TD.device,
-                dtype=x_TD.dtype,
-            )
-            token_indices_experts_sorted_N = self._sp_global_token_indices(  # pyrefly: ignore [missing-attribute]
-                metadata.token_indices_experts_sorted_N,
-                local_seq_len_after_padding,
-            )
-        else:
-            out_TD = torch.zeros_like(x_TD)
-            token_indices_experts_sorted_N = metadata.token_indices_experts_sorted_N
+        out_TD = torch.zeros_like(x_TD)
+        token_indices_experts_sorted_n = metadata.token_indices_experts_sorted_N
         # Patch override: use the dispatcher config instead of a per-call flag;
         # grouped experts may have absorbed scores before the down projection.
         if not self.absorb_router_scores:
@@ -352,52 +307,83 @@ class AllToAllTokenDispatcher(TorchTitanAllToAllTokenDispatcher):
                 routed_output_RD.to(torch.float32) * metadata.topk_scores_experts_sorted_N.reshape(-1, 1)
             ).to(routed_output_RD.dtype)
 
-        assert isinstance(token_indices_experts_sorted_N, torch.Tensor)
+        assert isinstance(token_indices_experts_sorted_n, torch.Tensor)
         return deterministic_scatter_add(
             out_TD,
-            token_indices_experts_sorted_N.reshape(-1, 1).expand(-1, out_TD.shape[-1]),
+            token_indices_experts_sorted_n.reshape(-1, 1).expand(-1, out_TD.shape[-1]),
             routed_output_RD,
         )
 
 
 class DeepEPTokenDispatcher(TorchTitanDeepEPTokenDispatcher):
-    """Expose score absorption and expert width for backend-specific DeepEP dispatchers."""
+    """Expose the absorption setting for backend-specific DeepEP dispatchers."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(TorchTitanDeepEPTokenDispatcher.Config):
         absorb_router_scores: bool = False
-        # MoonEP sizes its private HCCL symmetric heap in ``init_buffer`` during
-        # parallelize and only sees this config, so ``make_routed_experts_config``
-        # (the sole pre-override place seeing both it and ``inner_experts.hidden_dim``)
-        # fills the width here. Plain DeepEP ignores it.
-        expert_hidden_dim: int | None = None
 
     def __init__(self, config: Config):
         super().__init__(config)
         self.absorb_router_scores = config.absorb_router_scores
 
 
+_EP_SUBMESH_ATTR = "_torchtitan_npu_cached_ep_submesh"
+
+
+def _ep_submesh_cache_key(mesh: Any) -> tuple[str, ...] | None:
+    dim_group_names = getattr(mesh, "_dim_group_names", None)
+    if isinstance(dim_group_names, (list, tuple)):
+        return tuple(dim_group_names)
+    return None
+
+
+def _cached_ep_mesh(self) -> Any:
+    """Return the active 1D EP mesh without repeated ``DeviceMesh.__getitem__`` slicing."""
+    import torchtitan.models.common.moe.token_dispatcher as native_token_dispatcher
+
+    with spmd.no_typecheck():
+        mesh = native_token_dispatcher.spmd_sparse_mesh()
+        if mesh is None:
+            return None
+        cache_key = _ep_submesh_cache_key(mesh)
+        cached = getattr(mesh, _EP_SUBMESH_ATTR, None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_key:
+            return cached[1]
+        submesh = mesh["ep"]
+        try:
+            setattr(mesh, _EP_SUBMESH_ATTR, (cache_key, submesh))
+        except (AttributeError, TypeError):
+            return submesh
+        return submesh
+
+
 def apply() -> None:
     import torchtitan.models.common.config_utils
-    import torchtitan.models.common.token_dispatcher as token_dispatcher_module
+    import torchtitan.models.common.moe.moe
+    import torchtitan.models.common.moe.token_dispatcher
 
-    token_dispatcher_module.LocalTokenDispatcher = LocalTokenDispatcher  # pyrefly: ignore [bad-assignment]
-    token_dispatcher_module.AllToAllTokenDispatcher = AllToAllTokenDispatcher  # pyrefly: ignore [bad-assignment]
-    token_dispatcher_module.DeepEPTokenDispatcher = DeepEPTokenDispatcher  # pyrefly: ignore [bad-assignment]
+    torchtitan.models.common.moe.token_dispatcher.BaseEPTokenDispatcher.ep_mesh = (  # pyrefly: ignore [bad-assignment]
+        property(_cached_ep_mesh)
+    )
+    torchtitan.models.common.moe.token_dispatcher.LocalTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
+        LocalTokenDispatcher
+    )
+    torchtitan.models.common.moe.token_dispatcher.AllToAllTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
+        AllToAllTokenDispatcher
+    )
+    torchtitan.models.common.moe.token_dispatcher.DeepEPTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
+        DeepEPTokenDispatcher
+    )
+
+    torchtitan.models.common.moe.moe.LocalTokenDispatcher = LocalTokenDispatcher
 
     # Patch override: DeepSeek-V4's ``_make_moe_config()`` calls
     # ``config_utils.make_routed_experts_config()``, whose module-level
     # ``from`` imports cached the upstream dispatcher classes. Refresh those
     # bindings so its factory builds configs with the patched dispatcher
     # contracts.
-    torchtitan.models.common.config_utils.LocalTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
-        LocalTokenDispatcher
-    )
     torchtitan.models.common.config_utils.AllToAllTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
         AllToAllTokenDispatcher
-    )
-    torchtitan.models.common.config_utils.DeepEPTokenDispatcher = (  # pyrefly: ignore [bad-assignment]
-        DeepEPTokenDispatcher
     )
 
 

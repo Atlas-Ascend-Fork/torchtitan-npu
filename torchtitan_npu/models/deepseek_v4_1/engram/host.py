@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import logging
+import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import cast
 
@@ -14,6 +17,10 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.device_mesh import DeviceMesh
+
+from .checkpoint import checkpoint_shard
+from .core import EngramTable
+from .lookup import HostEngramLookup, _lookup_grad_rows, _lookup_rows
 
 try:  # torch builds differ in the opaque-object custom-class API surface
     from torch._library.opaque_object import (  # pyrefly: ignore [missing-module-attribute]
@@ -24,18 +31,18 @@ try:  # torch builds differ in the opaque-object custom-class API surface
     _HAS_OPAQUE_OBJECT_API = True
 except ImportError:  # torch build without the opaque-object custom-class API
     _HAS_OPAQUE_OBJECT_API = False
-from torchtitan.tools.logging import logger
 
-from .checkpoint import checkpoint_shard
-from .core import EngramTable
-from .lookup import HostEngramLookup, _lookup_grad_rows, _lookup_rows
-
-_JOINT_TABLE_MESHES: dict[tuple[dist.ProcessGroup, dist.ProcessGroup], DeviceMesh] = {}
+logger = logging.getLogger(__name__)
 
 
-def _joint_table_mesh(parallel_dims) -> DeviceMesh:
-    mesh = parallel_dims.get_mesh(["efsdp", "ep"])
-    key = (mesh.get_group("efsdp"), mesh.get_group("ep"))
+_JOINT_TABLE_MESHES: dict[tuple[dist.ProcessGroup, ...], DeviceMesh] = {}
+
+
+def _joint_table_mesh(parallelism_context, *, include_dp_replicate: bool = False) -> DeviceMesh:
+    candidate_axes = ("dp_replicate", "edp_shard", "ep") if include_dp_replicate else ("edp_shard", "ep")
+    axes = [axis for axis in candidate_axes if parallelism_context.get_optional_mesh(axis) is not None]
+    mesh = parallelism_context.get_mesh(axes)
+    key = tuple(mesh.get_group(axis) for axis in axes)
     if key not in _JOINT_TABLE_MESHES:
         ranks = mesh.mesh.flatten().tolist()
         group = dist.new_group(ranks=ranks, use_local_synchronization=True)
@@ -60,14 +67,17 @@ class HostEngramTable(EngramTable):
         super().__init__(config)
         self.pin_memory = config.pin_memory
         self.shard_over_efsdp = config.shard_over_efsdp
+        self._shard_over_dp_replicate = False
         self._table_mesh: DeviceMesh | None = None
         self._efsdp_size = 1
         self._ep_rank = 0
         self._ep_size = 1
-        self._pending_sparse_grad: torch.Tensor | None = None
+        self._pending_sparse_grad: torch.Tensor | None
+        self.register_buffer("_pending_sparse_grad", None, persistent=False)
         self._grad_keepalive = torch.zeros((), requires_grad=True)
         self._replica_group: dist.ProcessGroup | None = None
         self._replica_size = 1
+        self.graph_training = False
         # Opaque custom-op handles may not be created inside a compiled
         # region, so materialize one per table up front and reuse it. On torch
         # builds without the opaque-object API the legacy lookup runs instead.
@@ -76,15 +86,16 @@ class HostEngramTable(EngramTable):
 
     def forward(
         self,
-        input_ids_BL: torch.Tensor,
-        positions_BL: torch.Tensor | None = None,
+        input_ids_T: torch.Tensor,
+        positions_T: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
         # EngramTable flattens the token/head axes with ``view``. Nested FSDP
         # warns that returning a view can lose its pre-backward hook if a
         # caller later performs an in-place op, so end the view chain at this
         # module boundary.
-        return super().forward(input_ids_BL, positions_BL, **kwargs).clone()
+        with torch.set_grad_enabled(torch.is_grad_enabled() and (self.weight.requires_grad or self.graph_training)):
+            return super().forward(input_ids_T, positions_T, **kwargs).clone()
 
     def _mark_host_weight(self) -> None:
         # Optimizer construction follows parallelize/to_empty, so preserve the
@@ -112,18 +123,31 @@ class HostEngramTable(EngramTable):
     def lookup_mesh(self):
         return self._table_mesh if self._table_mesh is not None else self.ep_mesh
 
-    def parallelize(self, parallel_dims) -> None:
-        ep_mesh = parallel_dims.get_optional_mesh("ep")
+    def _checkpoint_suffix(self) -> str:
+        if self._table_mesh is not None:
+            return f".efsdp_ep_shard_{self._table_mesh.get_local_rank():05d}_of_{self._table_mesh.size():05d}"
+        if self._ep_size <= 1:
+            return ""
+        return f".ep_shard_{self._ep_rank:05d}_of_{self._ep_size:05d}"
+
+    def _parallelize(self, parallelism_context) -> None:
+        ep_mesh = parallelism_context.get_optional_mesh("ep")
         ep_size = ep_mesh.size() if ep_mesh is not None else 1
         self._table_mesh = None
         self._efsdp_size = 1
         if self.shard_over_efsdp:
             if ep_size <= 1:
                 raise ValueError("Engram EFSDP sharding requires EP > 1.")
-            efsdp_mesh = parallel_dims.get_optional_mesh("efsdp")
-            self._efsdp_size = efsdp_mesh.size() if efsdp_mesh is not None else 1
+            efsdp_axes = ("dp_replicate", "edp_shard") if self._shard_over_dp_replicate else ("edp_shard",)
+            self._efsdp_size = math.prod(
+                m.size() for axis in efsdp_axes if (m := parallelism_context.get_optional_mesh(axis)) is not None
+            )
             if self._efsdp_size > 1:
-                self._table_mesh = _joint_table_mesh(parallel_dims)
+                self._table_mesh = (
+                    _joint_table_mesh(parallelism_context, include_dp_replicate=True)
+                    if self._shard_over_dp_replicate
+                    else _joint_table_mesh(parallelism_context)
+                )
         shard_size = ep_size * self._efsdp_size
         if self.num_embeddings % shard_size != 0:
             raise ValueError(
@@ -135,7 +159,7 @@ class HostEngramTable(EngramTable):
         global_weight = self._parameters.pop("weight")
         assert isinstance(global_weight, torch.nn.Parameter)
         try:
-            super().parallelize(parallel_dims)
+            super()._parallelize(parallelism_context)
         finally:
             local_rows = self.num_embeddings // shard_size
             local_weight = torch.nn.Parameter(
@@ -274,8 +298,9 @@ class HostEngramTable(EngramTable):
         ).coalesce()
 
     def _apply(self, fn, recurse=True):
-        """Apply device transforms to metadata while keeping weight on CPU."""
+        """Apply device transforms to metadata while keeping weight and pending sparse grad on CPU."""
         weight = self._parameters.pop("weight")
+        pending_sparse_grad = self._buffers.pop("_pending_sparse_grad", None)
         assert isinstance(weight, torch.nn.Parameter)
         try:
             result = super()._apply(fn, recurse=recurse)
@@ -289,6 +314,7 @@ class HostEngramTable(EngramTable):
                 )
                 weight = torch.nn.Parameter(materialized, requires_grad=weight.requires_grad)
             self.register_parameter("weight", weight)
+            self.register_buffer("_pending_sparse_grad", pending_sparse_grad, persistent=False)
             self._mark_host_weight()
         return result
 
@@ -390,21 +416,53 @@ class HostEngramTable(EngramTable):
             self._pending_sparse_grad.shape,
         ).coalesce()
 
-    def _distributed_lookup(self, row_ids_N: torch.Tensor) -> torch.Tensor:
+    def validate_graph_training(self) -> None:
+        if not _HAS_OPAQUE_OBJECT_API:
+            raise RuntimeError("GraphTrainer Host Engram requires the torch opaque-object custom-op API.")
+
+    def enable_graph_training(self) -> None:
+        """Use an explicit gate anchor after the sparse optimizer owns the table.
+
+        The CPU weight is updated by SparseAdam using pending sparse gradients;
+        it must not be a dense gradient target of the joint graph.
+        """
+        if self.graph_training:
+            return
+        self.validate_graph_training()
+        self.graph_training = self.weight.requires_grad
+        self.weight.requires_grad_(False)
+
+    @contextmanager
+    def graph_trainer_calibration_context(self):
+        """Discard candidate-run sparse gradients without altering training state."""
+        pending = self._pending_sparse_grad
+        try:
+            yield
+        finally:
+            self._pending_sparse_grad = pending
+
+    def _distributed_lookup(
+        self, row_ids: torch.Tensor, *, gradient_anchor: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if self.graph_training:
+            if gradient_anchor is None:
+                raise ValueError("GraphTrainer Host Engram requires a differentiable gate anchor.")
+            if torch.is_grad_enabled() and not gradient_anchor.requires_grad:
+                raise ValueError("GraphTrainer Host Engram requires a trainable gate scale or hidden-state input.")
         if not _HAS_OPAQUE_OBJECT_API:
             # Torch builds without the opaque-object API keep the legacy
             # autograd lookup: eager training only.
             if torch.compiler.is_compiling():
                 raise RuntimeError("Torch Host Engram lookup currently supports eager training only.")
-            return HostEngramLookup.apply(self.weight, row_ids_N, self, self._grad_keepalive)
+            return HostEngramLookup.apply(self.weight, row_ids, self, self._grad_keepalive)
         # The host lookup runs behind a custom-op boundary so torch.compile
         # fullgraph treats it as an opaque node instead of tracing the
         # data-dependent all_to_all / CPU row access. The same op serves the
         # eager path, so numerics are identical in both modes.
         return _host_engram_lookup(
             self.weight,
-            row_ids_N,
-            self._grad_keepalive,
+            row_ids,
+            gradient_anchor if self.graph_training else self._grad_keepalive,
             self._ep_size > 1,
             self._host_lookup_handle,
         )[0]

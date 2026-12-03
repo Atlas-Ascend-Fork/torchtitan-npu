@@ -12,23 +12,7 @@ LR scheduler 更新仍由上游完成。路由重放只固定专家 ID，gate sc
 使用 `torchrun -m torchtitan_npu.train` 启动，使 NPU 配置转换构造 `TrainerEx`。
 `scripts/run_train.sh` 和 `scripts/run_train_multinodes.sh` 默认使用 NPU 入口。
 
-使用单卡 DeepSeek-V4 调试脚本的示例：
-
-```bash
-HF_ASSETS_PATH="$PWD/tests/assets/deepseek_v3" \
-CKPT_SAVE_LOAD_PATH="$PWD/outputs/anticipatory_run/checkpoint" \
-bash examples/deepseek_v4/debug/deepseek_v4_mini_1p_cpt_2k_a3.sh \
-  --training.steps 1000 \
-  --checkpoint.enable --checkpoint.no-load-only --checkpoint.interval 50 \
-  --anticipatory.enable \
-  --anticipatory.delay-steps 8 \
-  --anticipatory.active-steps 32
-```
-
-从仓库根目录运行；`tests/assets/deepseek_v3` 需包含已准备好的 tokenizer.json 和 tokenizer_config.json，
-数据使用 `tests/assets/c4_test`。checkpoint 目录需可写，独立实验应使用新的目录。
-该示例通过训练 loss 的趋势和波动自动检测异常。
-启动脚本可能恢复现有 checkpoint；进行独立实验时应使用独立的输出目录。
+原单卡 example 已删除。当前通过 `torchtitan_npu_recipes.tests.models.deepseek_v4` 选择调试配置；该 0.3.0 功能的配置接口尚待迁移，不能将下表中的旧 CLI 参数直接传给 0.4.0 launcher。
 
 ## 配置参数
 
@@ -204,7 +188,7 @@ token 计数，并重置 FSDP 临时状态；编译本身不负责撤销额外�
 | `torchtitan_npu/extensions/experiment/anticipatory_routing/cache.py`    | 管理路由模式、microbatch slot 和专家 ID 存储。                               |
 | `torchtitan_npu/extensions/experiment/anticipatory_routing/data.py`     | 管理可恢复 iterator、完整 step 读取及仅前向工作副本。                                |
 | `torchtitan_npu/extensions/experiment/anticipatory_routing/detector.py` | 维护 loss 趋势统计，判定 spike 并回溯 onset。                                        |
-| `torchtitan_npu/extensions/experiment/anticipatory_routing/router.py`     | 通过 HashRouter 配置 override 接入录制与重放，查找 router 并创建、绑定共享缓存。                                            |
+| `torchtitan_npu/extensions/experiment/anticipatory_routing/router.py`     | 查找 router 并绑定共享缓存，在实例选择专家后接入录制与重放。                                            |
 
 ## 验证范围
 
@@ -252,7 +236,7 @@ profiler 仍按实际执行的外层迭代推进，结构化日志的 step 标�
 
 真实入口集成用例 `dsv4_anticipatory_recovery` 注册到 models/deepseek_v4 suite，
 使用单卡真实 DeepSeek-V4 recipe、CLI 配置和原生 checkpointer，训练目标仅在测试入口中
-一次性放大以触发真实检测器，验证 override 生效及 WARMUP → ACTIVE → DRAIN → NORMAL。
+一次性放大以触发真实检测器，验证缓存接线及 WARMUP → ACTIVE → DRAIN → NORMAL。
 生产配置不增加手动触发参数。执行命令：
 
 ```bash

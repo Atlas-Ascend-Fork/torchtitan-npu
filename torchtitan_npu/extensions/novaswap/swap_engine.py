@@ -89,13 +89,15 @@ class _AsyncReleaseWorker:
             for handle_id in finished:
                 self._entries.pop(handle_id, None)
 
-    def wait_for_name(self, tensor_name: str, *, release_target: str | None = None) -> None:
+    def wait_for_name(self, tensor_name: str | None, *, release_target: str | None = None) -> None:
         """Wait until retired storage owned by one tensor name is released."""
         if release_target is not None and release_target not in {"cpu", "npu"}:
             raise ValueError(f"unsupported release target {release_target!r}")
 
         def matches(entry_tensor: str, entry_target: str) -> bool:
-            return entry_tensor == tensor_name and (release_target is None or entry_target == release_target)
+            return (tensor_name is None or entry_tensor == tensor_name) and (
+                release_target is None or entry_target == release_target
+            )
 
         with self._condition:
             while any(
@@ -352,7 +354,7 @@ class SwapEngine:
             except Exception as exc:
                 if cleanup_error is None:
                     cleanup_error = exc
-        release_worker.drain_completed()
+        release_worker.wait_for_name(None)
         if cleanup_error is not None:
             raise RuntimeError("Failed to reset one or more swap handles") from cleanup_error
 
@@ -407,7 +409,10 @@ class SwapEngine:
             raise RuntimeError("SwapEngine release worker is not initialized")
         current_stream = torch_npu.npu.current_stream()
         for handle in handles:
-            if handle.tensor_npu is not None:
+            if isinstance(handle, SwapGroupHandle):
+                for tensor in handle.tensors_npu:
+                    tensor.record_stream(current_stream)
+            elif handle.tensor_npu is not None:
                 # H2D allocates on the prefetch path; protect queued consumers
                 # when checkpoint drops the Python tensor after recomputation.
                 handle.tensor_npu.record_stream(current_stream)

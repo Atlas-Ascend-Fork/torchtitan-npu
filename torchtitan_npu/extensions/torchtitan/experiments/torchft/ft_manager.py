@@ -7,7 +7,7 @@
 """Synchronous TorchFT manager for the NPU FSDP/EP training path."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 
 import torch
@@ -16,8 +16,6 @@ import torchft
 from torch.distributed._composable.fsdp.fully_shard import FSDPModule
 from torchtitan.experiments.torchft.manager import TorchFTManager
 
-from torchtitan_npu.extensions.torchtitan.experiments.torchft import preempt
-from torchtitan_npu.extensions.torchtitan.experiments.torchft.last_words.worker import LastWordsConfig
 from torchtitan_npu.extensions.torchtitan.experiments.torchft.manager import ManagerEx
 from torchtitan_npu.extensions.torchtitan.experiments.torchft.process_group import ProcessGroupHCCLEx
 
@@ -59,44 +57,34 @@ def _install_all_reduce_hooks(
 
 
 class FTManagerEx(TorchFTManager):
-    manager: ManagerEx  # pyrefly: ignore [bad-override-mutable-attribute]
-
     @dataclass(kw_only=True, slots=True)
     class Config(TorchFTManager.Config):
         enable: bool = True
-        enable_preemption: bool = False
-        """Enable Lighthouse planned preemption for workers started by the node launcher."""
-        process_group: str = "hccl"
+        process_group: str = "hccl"  # pyrefly: ignore [bad-override]
+        use_async_quorum: bool = False
         quorum_timeout_seconds: int = 60
         """Allow time for replica-local state export, loading and disk operations."""
         device_recovery_timeout_seconds: int = 60
         max_consecutive_hccl_recoveries: int = 3
         quorum_warmup_timeout_ms: int = 90000
-        enable_elastic: bool = True
-        """Allow runtime replica shrink, healing and externally initiated rejoin."""
-        last_words: LastWordsConfig = field(default_factory=LastWordsConfig)
 
     @staticmethod
     def validate_config(config: Config) -> None:
-        config.last_words.validate()
-        if not config.enable_elastic and config.min_replica_size != config.group_size:
-            raise ValueError("Fixed membership requires min_replica_size == group_size")
         if not config.enable or config.process_group != "hccl":
             raise ValueError("NPU TorchFT requires enabled HCCL fault tolerance")
         if config.semi_sync_method is not None:
             raise ValueError("NPU TorchFT supports synchronous training only; LocalSGD and DiLoCo are unsupported")
+        if config.use_async_quorum:
+            raise ValueError("NPU TorchFT requires synchronous quorum; use_async_quorum must be False")
         if config.group_size < 2:
             raise ValueError("NPU TorchFT requires at least two elastic DP replicas")
         if not 1 <= config.min_replica_size <= config.group_size:
             raise ValueError("min_replica_size must be between 1 and group_size")
-        if config.enable_preemption and config.min_replica_size == config.group_size:
-            raise ValueError("Planned preemption requires min_replica_size < group_size")
         if not 0 <= config.replica_id < config.group_size:
             raise ValueError("replica_id must be between 0 and group_size - 1")
 
     def __init__(self, config: Config) -> None:
         self.validate_config(config)
-        worker_dir = preempt.worker_directory(config.replica_id) if config.enable_preemption else None
         self.group_size = config.group_size
         self.replica_id = config.replica_id
         # Required by TorchTitan's optimizer container interface. Quorum
@@ -121,11 +109,9 @@ class FTManagerEx(TorchFTManager):
             use_async_quorum=False,
             replica_id=f"torchtitan_ft_{config.replica_id}",
             init_sync=True,
+            timeout=timedelta(milliseconds=config.timeout_ms),
             quorum_timeout=timedelta(seconds=config.quorum_timeout_seconds),
         )
-        self._manager.elastic_enabled = config.enable_elastic
-        if worker_dir is not None:
-            preempt.record_worker(self._manager, worker_dir)
         self.replicate_pg = torchft.process_group.ManagedProcessGroup(self._manager)
         self.replicate_pg.register("dp_replicate")
 

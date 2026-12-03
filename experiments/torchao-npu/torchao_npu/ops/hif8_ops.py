@@ -5,27 +5,14 @@
 
 """Per-tensor HiF8 low-precision matmul operators for NPU.
 
-Each op supports both scaling modes, selected by whether the caller passes
-the weight's two HiF8 scale tensors (``act_state``/``weight_state``, supplied
-by ``HiF8TrainingWeightWrapperTensor`` when
-``--extension.quantization.hif8-scale-interval`` is above 1):
-
-* without them: current/constant tensor scaling (CTS), every quantize call
-  recomputing its scale from the tensor at hand via
-  ``torch_npu.npu_dynamic_quant``.
-* with them: delayed tensor scaling (DTS), every quantize call reading the
-  persistent scale those tensors hold.
-
-The three quantization points per op are the forward activation, the forward
-weight, and ``dY``; the gradient's scale is the second slot of the activation
-state, so it has to reach ``backward`` through ``save_for_backward``. Neither
-``dA`` nor ``dB`` quantizes an operand again: both reuse the forward codes.
+Current/constant tensor scaling (CTS) only: every quantize call recomputes
+its scale fresh via ``torch_npu.npu_dynamic_quant``. There is no persistent
+per-parameter scale state and no delayed/windowed scaling.
 """
 
 import torch
 import torch_npu
 
-from torchao_npu.ops.hif8_delayed import ROLE_ACTIVATION, ROLE_GRAD, ROLE_WEIGHT
 from torchao_npu.quantization.quant_configs import HiF8QuantizeConfig
 from torchao_npu.quantization.quant_primitives.hif8 import quantize_hifloat8
 
@@ -64,8 +51,6 @@ class _HiF8QuantMM(torch.autograd.Function):
         B: torch.Tensor,
         config_A: HiF8QuantizeConfig,
         config_B: HiF8QuantizeConfig,
-        act_state: torch.Tensor | None = None,
-        weight_state: torch.Tensor | None = None,
     ):
         assert A.ndim >= 2, f"A must be >=2D, got {A.ndim}D"
         assert B.ndim == 2, f"B must be 2D, got {B.ndim}D"
@@ -73,8 +58,8 @@ class _HiF8QuantMM(torch.autograd.Function):
 
         A_flat = _ensure_bf16_or_fp16(A.reshape(-1, A.shape[-1]))
 
-        A_q, A_s = quantize_hifloat8(A_flat, config_A, act_state, ROLE_ACTIVATION)
-        B_q, B_s = quantize_hifloat8(B, config_B, weight_state, ROLE_WEIGHT)
+        A_q, A_s = quantize_hifloat8(A_flat, config_A)
+        B_q, B_s = quantize_hifloat8(B, config_B)
 
         Y = torch_npu.npu_quant_matmul(
             A_q,
@@ -91,15 +76,7 @@ class _HiF8QuantMM(torch.autograd.Function):
 
         Y.requires_grad_(A.requires_grad or B.requires_grad)
 
-        # The gradient's scale lives in the activation state's second slot, so
-        # the backward needs that tensor -- and it can only arrive through
-        # save_for_backward: a tensor parked on ``ctx`` is not traced by
-        # AOTAutograd. Appended rather than always saved so the CTS path's
-        # saved set is byte-for-byte what it was.
-        if act_state is None:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s)
-        else:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s, act_state)
+        ctx.save_for_backward(A_q, A_s, B_q, B_s)
         ctx.A_dtype = A_flat.dtype
         ctx.config_A = config_A
         ctx.config_B = config_B
@@ -108,14 +85,12 @@ class _HiF8QuantMM(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(ctx, dY: torch.Tensor):
-        A_q, A_s, B_q, B_s, *dts_state = ctx.saved_tensors
+        A_q, A_s, B_q, B_s = ctx.saved_tensors
         A_dtype = ctx.A_dtype
         config_A = ctx.config_A
         config_B = ctx.config_B
 
-        dY_q, dY_s = quantize_hifloat8(
-            dY.reshape(-1, dY.shape[-1]), config_A, dts_state[0] if dts_state else None, ROLE_GRAD
-        )
+        dY_q, dY_s = quantize_hifloat8(dY.reshape(-1, dY.shape[-1]), config_A)
 
         dA = torch_npu.npu_quant_matmul(
             dY_q,
@@ -140,7 +115,7 @@ class _HiF8QuantMM(torch.autograd.Function):
         if dY.ndim != 2:
             dA = dA.reshape(*dY.shape[:-1], *dA.shape[1:])
 
-        return dA, dB, None, None, None, None
+        return dA, dB, None, None
 
 
 def to_hif8_then_mm(
@@ -148,19 +123,13 @@ def to_hif8_then_mm(
     B: torch.Tensor,
     config_A: HiF8QuantizeConfig,
     config_B: HiF8QuantizeConfig,
-    act_state: torch.Tensor | None = None,
-    weight_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run per-tensor HiF8 matrix multiplication ``A @ B``.
 
     ``A`` may have leading dimensions; they are flattened during the
     operation and restored in the result. ``B`` must be two-dimensional.
-
-    ``act_state`` / ``weight_state`` are the weight's persistent HiF8 scale
-    tensors; both ``None`` (the default) selects current scaling. See
-    :func:`torchao_npu.quantization.quant_primitives.hif8.quantize_hifloat8`.
     """
-    return _HiF8QuantMM.apply(A, B, config_A, config_B, act_state, weight_state)
+    return _HiF8QuantMM.apply(A, B, config_A, config_B)
 
 
 class _HiF8QuantGroupedMM(torch.autograd.Function):
@@ -175,8 +144,6 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
         group_list: torch.Tensor,
         config_A: HiF8QuantizeConfig,
         config_B: HiF8QuantizeConfig,
-        act_state: torch.Tensor | None = None,
-        weight_state: torch.Tensor | None = None,
     ):
         assert A.ndim == 2, f"A must be 2D, got {A.ndim}D"
         assert B.ndim == 3, f"B must be 3D, got {B.ndim}D"
@@ -188,8 +155,8 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
         A_c = _ensure_bf16_or_fp16(A)
         B_dtype = B.dtype
 
-        A_q, A_s = quantize_hifloat8(A_c, config_A, act_state, ROLE_ACTIVATION)
-        B_q, B_s = quantize_hifloat8(B, config_B, weight_state, ROLE_WEIGHT)
+        A_q, A_s = quantize_hifloat8(A_c, config_A)
+        B_q, B_s = quantize_hifloat8(B, config_B)
 
         # scale slot: [E], the per-tensor weight scale broadcast per expert,
         # times the activation's per-tensor scale.
@@ -213,12 +180,7 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
         Y.requires_grad_(A.requires_grad or B.requires_grad)
 
         ctx.B_dtype = B_dtype
-        # See _HiF8QuantMM.forward: the gradient's scale slot rides along with
-        # the saved tensors, appended so CTS saves exactly what it used to.
-        if act_state is None:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s, group_list)
-        else:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s, group_list, act_state)
+        ctx.save_for_backward(A_q, A_s, B_q, B_s, group_list)
         ctx.A_dtype = A_c.dtype
         ctx.config_A = config_A
         ctx.config_B = config_B
@@ -227,7 +189,7 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(ctx, dY: torch.Tensor):
-        A_q, A_s, B_q, B_s, group_list, *dts_state = ctx.saved_tensors
+        A_q, A_s, B_q, B_s, group_list = ctx.saved_tensors
         A_dtype = ctx.A_dtype
         config_A = ctx.config_A
         config_B = ctx.config_B
@@ -235,7 +197,7 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
 
         num_experts = B_q.shape[0]
 
-        dY_q, dY_s = quantize_hifloat8(dY, config_A, dts_state[0] if dts_state else None, ROLE_GRAD)
+        dY_q, dY_s = quantize_hifloat8(dY, config_A)
 
         # B's per-tensor scale is unchanged by transpose (a single global
         # scalar), so B_q's transpose is reused directly instead of
@@ -280,7 +242,7 @@ class _HiF8QuantGroupedMM(torch.autograd.Function):
 
         if dB.dtype != ctx.B_dtype:
             dB = dB.to(ctx.B_dtype)
-        return dA, dB, None, None, None, None, None
+        return dA, dB, None, None, None
 
 
 def to_hif8_then_grouped_mm(
@@ -289,16 +251,12 @@ def to_hif8_then_grouped_mm(
     group_list: torch.Tensor,
     config_A: HiF8QuantizeConfig,
     config_B: HiF8QuantizeConfig,
-    act_state: torch.Tensor | None = None,
-    weight_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run per-tensor HiF8 grouped matmul ``A @ B``.
 
     ``group_list`` contains cumulative row offsets for the expert groups.
-    ``act_state`` / ``weight_state`` select delayed scaling; see
-    :func:`to_hif8_then_mm`.
     """
-    return _HiF8QuantGroupedMM.apply(A, B, group_list, config_A, config_B, act_state, weight_state)
+    return _HiF8QuantGroupedMM.apply(A, B, group_list, config_A, config_B)
 
 
 class _HiF8QuantBMM(torch.autograd.Function):
@@ -319,8 +277,6 @@ class _HiF8QuantBMM(torch.autograd.Function):
         B: torch.Tensor,
         config_A: HiF8QuantizeConfig,
         config_B: HiF8QuantizeConfig,
-        act_state: torch.Tensor | None = None,
-        weight_state: torch.Tensor | None = None,
     ):
         assert A.ndim == 3, f"A must be 3D, got {A.ndim}D"
         assert B.ndim == 3, f"B must be 3D, got {B.ndim}D"
@@ -329,8 +285,8 @@ class _HiF8QuantBMM(torch.autograd.Function):
 
         A_c = _ensure_bf16_or_fp16(A)
 
-        A_q, A_s = quantize_hifloat8(A_c, config_A, act_state, ROLE_ACTIVATION)
-        B_q, B_s = quantize_hifloat8(B, config_B, weight_state, ROLE_WEIGHT)
+        A_q, A_s = quantize_hifloat8(A_c, config_A)
+        B_q, B_s = quantize_hifloat8(B, config_B)
 
         Y = torch_npu.npu_quant_matmul(
             A_q,
@@ -344,11 +300,7 @@ class _HiF8QuantBMM(torch.autograd.Function):
 
         Y.requires_grad_(A.requires_grad or B.requires_grad)
 
-        # See _HiF8QuantMM.forward.
-        if act_state is None:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s)
-        else:
-            ctx.save_for_backward(A_q, A_s, B_q, B_s, act_state)
+        ctx.save_for_backward(A_q, A_s, B_q, B_s)
         ctx.A_dtype = A_c.dtype
         ctx.config_A = config_A
         ctx.config_B = config_B
@@ -357,13 +309,13 @@ class _HiF8QuantBMM(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
     def backward(ctx, dY: torch.Tensor):
-        A_q, A_s, B_q, B_s, *dts_state = ctx.saved_tensors
+        A_q, A_s, B_q, B_s = ctx.saved_tensors
         A_dtype = ctx.A_dtype
         config_A = ctx.config_A
         config_B = ctx.config_B
         assert dY.ndim == 3, f"dY must be 3D, got {dY.ndim}D"
 
-        dY_q, dY_s = quantize_hifloat8(dY, config_A, dts_state[0] if dts_state else None, ROLE_GRAD)
+        dY_q, dY_s = quantize_hifloat8(dY, config_A)
 
         # dgrad  dA = dY @ B^T  (contract over N)
         dA = torch_npu.npu_quant_matmul(
@@ -387,7 +339,7 @@ class _HiF8QuantBMM(torch.autograd.Function):
             x2_dtype=config_A.elem_dtype,
         )
 
-        return dA, dB, None, None, None, None
+        return dA, dB, None, None
 
 
 def to_hif8_then_bmm(
@@ -395,14 +347,11 @@ def to_hif8_then_bmm(
     B: torch.Tensor,
     config_A: HiF8QuantizeConfig,
     config_B: HiF8QuantizeConfig,
-    act_state: torch.Tensor | None = None,
-    weight_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run per-tensor HiF8 batched matmul ``A @ B``.
 
     Both operands must be 3D and share the leading batch dimension.
     Quantization configs are drawn from ``config_A`` (for A and dY) and
-    ``config_B`` (for B). ``act_state`` / ``weight_state`` select delayed
-    scaling; see :func:`to_hif8_then_mm`.
+    ``config_B`` (for B).
     """
-    return _HiF8QuantBMM.apply(A, B, config_A, config_B, act_state, weight_state)
+    return _HiF8QuantBMM.apply(A, B, config_A, config_B)

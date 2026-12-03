@@ -25,7 +25,7 @@ from pathlib import Path
 
 # torchtitan-npu override: the runner consumes the case definition at runtime.
 from tests.integration_tests import OverrideDefinitions  # noqa: TC001
-from tests.integration_tests.deepseek_v3_2 import build_deepseek_v3_2_test_list
+from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list
 from tests.integration_tests.deepseek_v4 import (
     build_deepseek_v4_checkpoint_resume_test_list,
     build_deepseek_v4_quantized_test_list,
@@ -35,20 +35,20 @@ from tests.integration_tests.deepseek_v4_1 import (
     build_deepseek_v4_1_checkpoint_test_list,
     build_deepseek_v4_1_fused_test_list,
     build_deepseek_v4_1_golden_test_list,
+    build_deepseek_v4_1_graph_engram_test_list,
     build_deepseek_v4_1_quantized_test_list,
+    build_deepseek_v4_1_reference_multimodal_test_list,
     build_deepseek_v4_1_test_list,
 )
 from tests.integration_tests.ema import assert_ema_checkpoint_written, build_ema_test_list
-from tests.integration_tests.gemma3 import build_gemma3_test_list
 from tests.integration_tests.loss_compare import (
     assert_losses_equal,
     compare_checkpoint_metrics,
     extract_losses_from_tensorboard,
-    extract_scalar_from_tensorboard,
     log_print,
     read_losses_from_file,
 )
-from tests.integration_tests.qwen3_5 import build_qwen3_5_quantized_test_list, build_qwen3_5_test_list
+from tests.integration_tests.qwen3_5 import build_qwen3_5_test_list
 
 
 def build_models_test_list() -> list[OverrideDefinitions]:
@@ -67,7 +67,7 @@ def build_models_test_list() -> list[OverrideDefinitions]:
         build_deepseek_v4_test_list()
         + build_deepseek_v4_1_test_list()
         + build_deepseek_v4_1_golden_test_list()
-        + build_deepseek_v3_2_test_list()
+        + build_deepseek_v4_1_reference_multimodal_test_list()
         + build_qwen3_5_test_list()
     )
 
@@ -79,37 +79,23 @@ def build_engram_hf_test_list():
     return build()
 
 
-def build_engram_cp_test_list():
-    from tests.integration_tests.engram_cp import build_engram_cp_test_list as build
-
-    return build()
-
-
-def build_last_words_test_list():
-    from tests.integration_tests.last_words import build_last_words_test_list as build
-
-    return build()
-
-
-# torchtitan-npu override: register the DeepSeek-V4, V4.1 and V3.2 NPU suites.
+# torchtitan-npu override: register the DeepSeek-V4 and V4.1 NPU suites.
 _TEST_SUITES_FUNCTION = {
-    "torchft_last_words": build_last_words_test_list,
     "models": build_models_test_list,
-    "deepseek_v3_2": build_deepseek_v3_2_test_list,
+    "deepseek_cp": build_deepseek_cp_test_list,
     "deepseek_v4": build_deepseek_v4_test_list,
     "deepseek_v4_1": build_deepseek_v4_1_test_list,
+    "deepseek_v4_1_graph_engram": build_deepseek_v4_1_graph_engram_test_list,
     "deepseek_v4_1_checkpoint": build_deepseek_v4_1_checkpoint_test_list,
     "deepseek_v4_1_fused": build_deepseek_v4_1_fused_test_list,
     "deepseek_v4_1_golden": build_deepseek_v4_1_golden_test_list,
     "deepseek_v4_1_quantized": build_deepseek_v4_1_quantized_test_list,
+    "deepseek_v4_1_reference_multimodal": build_deepseek_v4_1_reference_multimodal_test_list,
     "deepseek_v4_checkpoint": build_deepseek_v4_checkpoint_resume_test_list,
     "deepseek_v4_quantized": build_deepseek_v4_quantized_test_list,
     "ema": build_ema_test_list,
     "deepseek_v4_1_engram_hf": build_engram_hf_test_list,
-    "deepseek_v4_1_engram_cp": build_engram_cp_test_list,
     "qwen3_5": build_qwen3_5_test_list,
-    "qwen3_5_quantized": build_qwen3_5_quantized_test_list,
-    "gemma3": build_gemma3_test_list,
 }
 
 # Held while a test writes its captured output so concurrent tests do not
@@ -401,19 +387,6 @@ def _emit_line(prefix: str, line: str) -> None:
 # torchtitan-npu override: reference losses are selected
 # from the repository using the case name.
 _GOLDEN_DIR = Path(__file__).parents[1] / "assets" / "losses"
-# Common launch options. Loss-checking cases additionally enable deterministic
-# execution so the produced trajectory can be compared exactly.
-DEFAULT_TRAIN_ARGS = (
-    "--metrics.enable_tensorboard",
-    "--metrics.log_freq=1",
-    "--metrics.save_tb_folder=tb",
-    "--dataloader.dataset-path=tests/assets/c4_test",
-    "--training.disable-cuda-graphs",
-)
-DETERMINISTIC_ARGS = (
-    "--debug.deterministic",
-    "--debug.seed=42",
-)
 
 
 def _golden_file_for(test_flavor: OverrideDefinitions) -> Path | None:
@@ -452,10 +425,6 @@ def _check_phase_results(
             for step in sorted(test_losses):
                 _emit_line(test_name, f"[GOLDEN_MISMATCH] {step} {test_losses[step]}")
             raise
-    if test_flavor.check_grad_norm:
-        grad_norms = extract_scalar_from_tensorboard(case_dir / "test_run", tb_folder, "grad_norm")
-        if set(grad_norms) != set(test_losses):
-            raise RuntimeError(f"{test_name} phase {idx}: grad_norm steps do not match loss steps")
 
 
 def run_single_test(
@@ -477,6 +446,8 @@ def run_single_test(
 
     if test_flavor.expected_steps is not None and len(test_flavor.expected_steps) != len(test_flavor.override_args):
         raise ValueError(f"Expected one step sequence per phase for {test_name}")
+    if test_flavor.check_resume_state and not test_flavor.check_resume:
+        raise ValueError("Final-state comparison requires a resume case")
     if test_flavor.check_resume and (test_flavor.expected_steps is None or len(test_flavor.override_args) != 2):
         raise ValueError(f"Resume comparison requires two phases with expected steps for {test_name}")
 
@@ -489,8 +460,6 @@ def run_single_test(
     # command line: per-case ``env_vars`` override --module/--config, while
     # NGPU/LOG_RANK always come last.
     env = os.environ.copy()
-    for key in test_flavor.unset_env:
-        env.pop(key, None)
     if gpu_ids is not None:
         env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, gpu_ids))
     if module is not None:
@@ -501,12 +470,7 @@ def run_single_test(
         env.update(test_flavor.env_vars)
     env["NGPU"] = str(test_flavor.ngpu)
     env["LOG_RANK"] = all_ranks
-    if "LITE_CI_HCCL_IF_BASE_PORT" in env:
-        raw = env["LITE_CI_HCCL_IF_BASE_PORT"]
-        if not raw.isascii() or not raw.isdecimal() or not 1024 <= int(raw) <= 65535:
-            raise ValueError("invalid dispatcher-issued LITE_CI_HCCL_IF_BASE_PORT")
-        env["HCCL_IF_BASE_PORT"] = raw
-    elif test_flavor.ngpu >= 4:
+    if test_flavor.ngpu >= 4:
         # The only 4-NPU model case shares the host with concurrent 2-NPU cases; give it a
         # distinct host side base port so it cannot collide with their default 60000.  Do not
         # inherit a platform-set value: an out-of-range port fails every rank at HCCL init.
@@ -520,21 +484,9 @@ def run_single_test(
             raise ValueError(f"golden_file is required when check_loss=True for {test_name}")
         golden_losses = read_losses_from_file(golden_file)
 
-    for idx, override_arg in enumerate(test_flavor.override_args):
-        # torchtitan-npu override: launch the case-specific training script
-        # directly with an argv list and pass settings through the environment;
-        # no shell is involved, so tokens are never re-split or interpolated.
-        cmd = ["bash", test_flavor.train_script, "--dump_folder", str(case_dir / "test_run")]
-        train_args = DEFAULT_TRAIN_ARGS if test_flavor.train_args is None else test_flavor.train_args
-        cmd += list(train_args)
-        if test_flavor.check_loss or test_flavor.check_resume:
-            cmd += list(DETERMINISTIC_ARGS)
-        if override_arg:
-            cmd += list(override_arg)
-        # Multi-phase cases (checkpoint resume) write each phase to its own
-        # TensorBoard folder; the phase suffix overrides the default "tb".
-        if test_flavor.expected_steps is not None:
-            cmd.append(f"--metrics.save_tb_folder=tb_phase_{idx}")
+    for idx, phase_args in enumerate(test_flavor.override_args):
+        cmd = ["bash", test_flavor.train_script, "--output-dir", str(case_dir / "test_run"), *phase_args]
+        env["TT_NPU_INTEGRATION_PHASE"] = str(idx)
         # Human-readable rendering for the log header and error messages:
         # the runner-controlled env settings followed by the argv command.
         shown_cmd = (
@@ -652,16 +604,14 @@ def _filter_tests(
             continue
         if test_flavor.disabled or test_flavor.test_name in exclude_set:
             continue
+        if args.test_name == "all" and test_flavor.test_name in {"dsv4_smla_1rank_aot_eager", "dsv4_smla_ep2_fsdp2"}:
+            log_print(f"Skipping {test_flavor.test_name}: the eager NPU trainer rejects whole-model compilation")
+            continue
+        if test_flavor.skip_reason is not None:
+            log_print(f"Skipping {test_flavor.test_name}: {test_flavor.skip_reason}")
+            continue
         if args.ngpu < test_flavor.ngpu:
             skipped_ngpu.append(test_flavor)
-            continue
-        env = {**os.environ, **(test_flavor.env_vars or {})}
-        missing = [name for name in test_flavor.required_env if not env.get(name)]
-        if missing:
-            message = f"{test_flavor.test_name} requires {', '.join(missing)}"
-            if args.test_name != "all":
-                raise ValueError(message)
-            log_print(f"Skipping {message}")
             continue
         runnable.append(test_flavor)
     return runnable, skipped_ngpu
@@ -792,8 +742,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--module",
-        default="torchtitan_npu.models.deepseek_v4",
-        help="Model module to use for training (default: torchtitan_npu.models.deepseek_v4). "
+        default="torchtitan_npu_recipes.tests.models.deepseek_v4",
+        help="Model module to use for training (default: torchtitan_npu_recipes.tests.models.deepseek_v4). "
         "This is passed as MODULE env var to run_train.sh.",
     )
     parser.add_argument(

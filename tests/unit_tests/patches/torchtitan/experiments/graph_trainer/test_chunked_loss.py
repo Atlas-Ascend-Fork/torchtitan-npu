@@ -17,8 +17,9 @@ from torch.distributed.device_mesh import init_device_mesh
 from torchtitan.experiments.graph_trainer.common_utils import accumulate_param_grads_, compute_annotated_loss
 from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
+from torchtitan.models.common.linear import Linear
 
-from torchtitan_npu.models.deepseek_v4.config_registry import graph_trainer_deepseek_v4_flash_43layers_16experts
+from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import graph_trainer_deepseek_v4_debugmodel
 
 pytestmark = pytest.mark.cpu
 
@@ -32,15 +33,13 @@ def _dense_reference(hidden, labels, weight, num_chunks, valid_tokens):
         # this reference uses no chunk-loss wrapper or distributed collectives.
         chunk_losses = [
             F.cross_entropy(
-                F.linear(h, weight.to(hidden.dtype)).float().flatten(0, 1),
-                target.flatten(),
+                F.linear(h, weight.to(hidden.dtype)).float(),
+                target,
                 reduction="sum",
                 ignore_index=-100,
             )
             / valid_tokens
-            for h, target in zip(
-                rank_hidden.chunk(num_chunks, dim=1), rank_labels.chunk(num_chunks, dim=1), strict=True
-            )
+            for h, target in zip(rank_hidden.chunk(num_chunks), rank_labels.chunk(num_chunks), strict=True)
         ]
         losses.append(torch.stack(chunk_losses).sum())
     hidden_grad, weight_grad = torch.autograd.grad(torch.stack(losses).sum(), (hidden, weight))
@@ -60,15 +59,15 @@ def _assert_coalesced_microbatch_gradients(rank, rendezvous, dtype):
         mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp_shard",))
         generator = torch.Generator().manual_seed(42)
         weight = torch.randn(13, 4, generator=generator) * 0.3
-        hidden = torch.randn(2, 1, 16, 4, generator=generator).to(dtype)
-        labels = torch.randint(13, (2, 1, 16), generator=generator)
-        labels[0, 0, 1] = -100
-        labels[1, 0, 12] = -100
+        hidden = torch.randn(2, 16, 4, generator=generator).to(dtype)
+        labels = torch.randint(13, (2, 16), generator=generator)
+        labels[0, 1] = -100
+        labels[1, 12] = -100
         valid_tokens = (labels != -100).sum()
-        cfg = graph_trainer_deepseek_v4_flash_43layers_16experts()
+        cfg = graph_trainer_deepseek_v4_debugmodel()
         cfg.loss.num_chunks = 8
-        loss_fn = cfg.loss.build(compile_config=None)
-        head = torch.nn.Linear(4, 13, bias=False)
+        loss_fn = cfg.loss.build()
+        head = Linear.Config(in_features=4, out_features=13, bias=False, inplace_wgrad_accum=False).build()
         with torch.no_grad():
             head.weight.copy_(weight)
         data_parallel(
@@ -81,7 +80,7 @@ def _assert_coalesced_microbatch_gradients(rank, rendezvous, dtype):
         loss_fn.set_lm_head(head)
 
         def step(local_hidden, targets, token_count):
-            loss = compute_annotated_loss(loss_fn, local_hidden, targets, {"global_valid_tokens": token_count})
+            loss = compute_annotated_loss(loss_fn, local_hidden, targets, {"global_loss_token_counts": token_count})
             grads = torch.autograd.grad(loss * 0.25, (local_hidden, head._parameters["weight"]))
             return loss, *grads
 
@@ -149,11 +148,13 @@ def _assert_coalesced_microbatch_gradients(rank, rendezvous, dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 def test_coalesced_chunk_loss_uses_one_rs_and_preserves_microbatch_gradients(tmp_path, dtype):
-    # Workers must not inherit the parent's process group or autograd threads.
     mp.start_processes(
         _assert_coalesced_microbatch_gradients,
         args=(str(tmp_path / "rendezvous"), dtype),
         nprocs=2,
         join=True,
+        # Profiling from a forked child can segfault after the pytest parent
+        # has initialized torch/torch_npu worker threads.  Spawn a clean
+        # interpreter for the distributed check instead.
         start_method="spawn",
     )

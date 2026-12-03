@@ -7,114 +7,60 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 import tyro
-from torchtitan.components.optimizer import OptimizersContainer, ParamGroupConfig
-from torchtitan.config import ParallelismConfig as _BaseParallelismConfig
+from torchtitan.components.optim import Optim, OptimizersContainer
 from torchtitan.config import TrainingConfig as _BaseTrainingConfig
-from torchtitan.tools.profiler import Profiler as _BaseProfiler
+from torchtitan.config.parallelism import ParallelismConfig as _BaseParallelismConfig
+from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout
+from torchtitan.observability.profiler import Profiler as _BaseProfiler
 
-QuantizationRecipe = Literal[
-    "all_mxfp8",
-    "all_hif8",
-    "mix",
-    "all_block_fp8",
-    "W4A8_MXFP",
-    "W8A8_MXFP8",
-]
+QuantizationRecipe = Literal["all_mxfp8", "all_hif8", "mix", "all_block_fp8"]
 LIQuantization = Literal["mxfp4", "mxfp8", "fp8", "hif8"]
 KVNormQuantization = Literal["mxfp8"]
+
+
+@dataclass(kw_only=True, slots=True)
+class ModelCompileConfig:
+    """NPU block compilation, applied by the model before FSDP wrapping."""
+
+    backend: str = "inductor"
+    fullgraph: bool = True
+
+
+@dataclass(kw_only=True, slots=True)
+class CompileConfig:
+    """Upstream non-model compilation plus an explicit NPU model policy."""
+
+    components: list[str] = field(default_factory=list)
+    model: Annotated[ModelCompileConfig | None, tyro.conf.AvoidSubcommands] = None
 
 
 @dataclass(frozen=True, slots=True)
 class MuonOptimizerProfile:
     """Model-owned metadata required to construct DistMuon.
 
-    The profile intentionally excludes scalar optimizer hyperparameters. Those
-    are public CLI fields on :class:`OptimizerConfig` and are materialized only
-    after Tyro has applied command-line overrides.
+    Scalar hyperparameters belong to the recipe's typed optimizer configs.
     """
 
     muon_pattern: str
-    optimizer_factory_kwargs: Mapping[str, Mapping[str, Any]]
+    compute_sharding_by_fqn: Mapping[str, ComputeLayout]
+    bucket_configs: tuple[BucketConfig, ...]
 
 
 @dataclass(kw_only=True, slots=True)
 class OptimizerConfig(OptimizersContainer.Config):
-    """NPU optimizer CLI schema while preserving recipe-provided AdamW configs."""
+    """Final typed optimizer groups, with the NPU CPU-offload carrier."""
 
-    name: Literal["AdamW", "Muon"] = "AdamW"
-    lr: float = 1e-5
-    beta1: float = 0.9
-    beta2: float = 0.95
-    eps: float = 1e-8
-    weight_decay: float = 0.1
-    muon_momentum: float = 0.95
-    muon_enable_nesterov: bool = True
-    muon_ns_steps: int = 5
-    muon_adjust_lr_fn: Literal["original", "match_rms_adamw", "spectral_unclamped"] = "match_rms_adamw"
-    muon_ns_coefficients: tuple[float, float, float] = (
-        3.4445,
-        -4.7750,
-        2.0315,
-    )
-    muon_eps: float = 1e-7
-    muon_enable_hsdp_replica_dedup: bool = False
-    """Assign each DistMuon tensor state to one HSDP replica domain."""
-    _muon_profile: Annotated[MuonOptimizerProfile | None, tyro.conf.Suppress] = None
     _cpu_offload: Annotated[bool, tyro.conf.Suppress] = False
-    """Carrier for ``--training.enable-cpu-offload``, set by the trainer
-    config so the optimizer-container override can branch on it; not a
-    user-facing switch."""
 
-    def materialize(self) -> None:
-        """Turn an explicit Muon selection into upstream optimizer groups.
 
-        ``AdamW`` is intentionally a strict no-op so converting every NPU
-        recipe to this schema cannot alter its existing optimizer behavior.
-        """
-        if self.name == "AdamW":
-            return
-        if self._muon_profile is None:
-            raise ValueError("optimizer.name=Muon requires a recipe with a DSV4 Muon profile")
+@dataclass(kw_only=True, slots=True)
+class OptimConfig(Optim.Config):
+    """Optimization policy with the NPU optimizer container config."""
 
-        self.param_groups = [
-            ParamGroupConfig(
-                pattern=self._muon_profile.muon_pattern,
-                optimizer_name="DistMuon",
-                optimizer_kwargs={
-                    "lr": self.lr,
-                    "weight_decay": self.weight_decay,
-                    "momentum": self.muon_momentum,
-                    "nesterov": self.muon_enable_nesterov,
-                    "ns_steps": self.muon_ns_steps,
-                    "adjust_lr_fn": self.muon_adjust_lr_fn,
-                    "ns_coefficients": self.muon_ns_coefficients,
-                    "eps": self.muon_eps,
-                    "fused": False,
-                    "foreach": False,
-                },
-            ),
-            ParamGroupConfig(
-                pattern=r".*",
-                optimizer_name="AdamW",
-                optimizer_kwargs={
-                    "lr": self.lr,
-                    "betas": (self.beta1, self.beta2),
-                    "eps": self.eps,
-                    "weight_decay": self.weight_decay,
-                    "fused": True,
-                    "foreach": False,
-                },
-            ),
-        ]
-        self.optimizer_factory_kwargs_by_name = {
-            name: dict(kwargs) for name, kwargs in self._muon_profile.optimizer_factory_kwargs.items()
-        }
-        self.optimizer_factory_kwargs_by_name["DistMuon"]["enable_hsdp_replica_dedup"] = (
-            self.muon_enable_hsdp_replica_dedup
-        )
+    optimizer: OptimizersContainer.Config = field(default_factory=OptimizerConfig)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -156,15 +102,9 @@ class QuantizationExtensionConfig:
     """
 
     enable_quantized_training: bool = False
-    all_to_all_quant_format: Literal["mxfp8"] | None = None
-    """Dispatch forward/combine backward format; the model selects the EP backend."""
     enable_sparse_attention_quantization: bool = False
     recipe: QuantizationRecipe = "all_block_fp8"
     enable_mxfp4_qat: bool = False
-    """Enable MXFP4 fake quant for DeepSeek routed experts in ``mix`` and
-    ``all_block_fp8``. Qwen3.5 ``W4A8_MXFP`` enables it intrinsically for dense
-    weights and does not require this switch.
-    """
     li_quantization: LIQuantization | None = None
     """LI Q/K format.
 
@@ -174,12 +114,10 @@ class QuantizationExtensionConfig:
     dst_type_max: float = 0.0
     enable_fsdp_prequantize: bool = False
     fsdp_prequantize_dtype: Literal["fp8", "mxfp4"] = "fp8"
-    """Communication format for FSDP-prequantized routed experts.
+    """Routed-expert communication format when FSDP prequantization is enabled.
 
-    ``mxfp4`` requires MXFP4 QAT and only applies to DeepSeek routed experts.
-    Selected dense weights retain FP8 communication under DeepSeek
-    ``all_block_fp8`` and Qwen3.5 ``W4A8_MXFP``/``W8A8_MXFP8``; selecting ``mxfp4`` for a
-    Qwen3.5 dense-model recipe is rejected when ``mxfp4`` is selected.
+    MXFP4 requires MXFP4 QAT. Selected dense weights retain FP8 communication
+    under the ``all_block_fp8`` recipe.
     """
     fsdp_prequantize_fqns: list[str] | None = None
     """FQN suffix patterns that ENABLE FSDP pre-quantize, only meaningful with
@@ -191,36 +129,15 @@ class QuantizationExtensionConfig:
     configuration and raises ``ValueError``.
     """
     kv_norm_quantization: KVNormQuantizationConfig = field(default_factory=KVNormQuantizationConfig)
-    enable_save_quant_codes: bool = False
-    """Keep a quantized matmul's operands and result across the selective-AC
-    boundary instead of re-deriving them in the backward. Off by default
-    (bit-identical to not patching the save list at all); only the all_hif8
-    recipe wires this flag today."""
+    enable_hif8_save_quant_codes: bool = False
+    """Keep HiF8's quantized operands and result across the
+    selective-AC boundary instead of re-deriving them in the backward. Off
+    by default (bit-identical to not patching the save list at all)."""
     save_block_ops_level: int = 0
-    """Add NPU ops to the selective-AC MUST_SAVE list, by level: 1 is
-    MoE-routing, 2 adds attention, 3 adds mHC (cumulative;
-    recipe-independent). Off (0) by default."""
-    hif8_scale_interval: int = 1
-    """HiF8 delayed tensor scaling (DTS) interval, in optimizer steps. 1
-    (default) is current scaling; above 1 refreshes the scale once per window
-    from an amax MAX-all-reduced across ranks. ``all_hif8`` only."""
-    hif8_amax_history_len: int = 16
-    """How many past amax observations -- one per window, taken on its last
-    step -- each HiF8 DTS scale is the max of. 16 by default; 1 makes the
-    newest observation the whole history. Read only when
-    ``hif8_scale_interval`` is above 1."""
+    """Add attention/mHC/MoE-routing NPU ops to the selective-AC MUST_SAVE
+    list (1-3, cumulative; recipe-independent). Off (0) by default."""
 
     def validate(self) -> None:
-        if self.all_to_all_quant_format not in (None, "mxfp8"):
-            raise ValueError("all_to_all_quant_format must be None or 'mxfp8'")
-        if self.all_to_all_quant_format == "mxfp8":
-            if not self.enable_quantized_training:
-                raise ValueError("all_to_all_quant_format='mxfp8' requires enable_quantized_training=True")
-            if self.recipe not in ("all_mxfp8", "all_block_fp8", "mix"):
-                raise ValueError(
-                    "all_to_all_quant_format='mxfp8' requires an MX-compatible expert recipe "
-                    "(all_mxfp8, all_block_fp8, or mix)"
-                )
         if self.fsdp_prequantize_dtype not in ("fp8", "mxfp4"):
             raise ValueError("fsdp_prequantize_dtype must be fp8 or mxfp4")
         if self.li_quantization not in (None, "mxfp4", "mxfp8", "fp8", "hif8"):
@@ -229,21 +146,6 @@ class QuantizationExtensionConfig:
             raise ValueError(
                 "fsdp_prequantize_fqns is explicitly empty while enable_fsdp_prequantize is enabled; "
                 "unset it to use the recipe default whitelist, or list the FQN patterns to enable."
-            )
-        if self.hif8_scale_interval < 1:
-            raise ValueError(f"hif8_scale_interval must be >= 1 (1 = current scaling), got {self.hif8_scale_interval}")
-        if self.hif8_amax_history_len < 1:
-            raise ValueError(f"hif8_amax_history_len must be >= 1, got {self.hif8_amax_history_len}")
-        if self.hif8_scale_interval > 1 and self.recipe != "all_hif8":
-            raise ValueError(
-                f"hif8_scale_interval={self.hif8_scale_interval} only applies to the all_hif8 recipe, "
-                f"got recipe={self.recipe!r}"
-            )
-        if self.hif8_scale_interval > 1 and self.dst_type_max != 0.0:
-            raise ValueError(
-                f"hif8_scale_interval={self.hif8_scale_interval} (delayed scaling) takes each "
-                f"quantization point's target from its role (15 for the activation and the weight, "
-                f"224 for the gradient), so dst_type_max must stay 0, got {self.dst_type_max}"
             )
 
 
@@ -273,63 +175,6 @@ class ExtensionConfig:
 
 
 @dataclass(kw_only=True, slots=True)
-class ParallelismExtensionConfig:
-    """NPU-only parallelism knobs, namespaced so the CLI stays ``--parallelism.extensions.*``.
-
-    Kept in one nested group instead of flat fields on ``ParallelismConfig``: the
-    upstream schema is the review surface for parallelism, and these switches only
-    exist because of this repository's NPU paths.
-    """
-
-    disable_expert_replication: bool = False
-    """Shard routed experts across the dense replica axis as well as EFSDP."""
-
-    context_parallel_intra_degree: int = -1
-    """CP ranks that may share one AllToAllV, i.e. the NPUs of one supernode.
-
-    ``-1`` keeps the whole CP axis as one all-to-all domain, which is the flat exchange and the
-    only shape today's hardware needs.  ``8`` covers ``cp=16`` over two 8-NPU supernodes, ``128``
-    a full supernode; the exchange lives in ``extensions/torchtitan/distributed/cp_exchange``.
-
-    A CP axis that is wider than one supernode reads its exchange plan on the host, so it cannot
-    run under ``torch.compile``: that combination raises instead of tracing a graph that would
-    disagree with the flat exchange.  A CP axis that fits in one supernode keeps the flat
-    collective and compiles normally.
-    """
-
-
-@dataclass(kw_only=True, slots=True)
-class ParallelismConfig(_BaseParallelismConfig):
-    """NPU parallelism options."""
-
-    extensions: ParallelismExtensionConfig = field(default_factory=ParallelismExtensionConfig)
-
-    def __post_init__(self) -> None:
-        _BaseParallelismConfig.__post_init__(self)
-        intra = self.extensions.context_parallel_intra_degree
-        if intra != -1 and (intra < 1 or self.context_parallel_degree % intra):
-            raise ValueError(
-                f"context_parallel_intra_degree ({intra}) must be -1 (whole CP axis) or divide "
-                f"context_parallel_degree ({self.context_parallel_degree}): pass the NPU count of one "
-                "supernode, e.g. 128 or 8"
-            )
-        if intra > 0 and self.tensor_parallel_degree != 1:
-            # Supernodes are runs of NPUs, and the CP axis only holds consecutive NPUs while TP is
-            # 1: with TP=2 an `intra` block of CP ranks would span twice as many NPUs.
-            raise ValueError(
-                f"context_parallel_intra_degree requires tensor_parallel_degree == 1, got {self.tensor_parallel_degree}"
-            )
-        if not self.extensions.disable_expert_replication:
-            return
-        if self.data_parallel_replicate_degree <= 1 or self.expert_parallel_degree <= 1:
-            raise ValueError("disable_expert_replication requires data_parallel_replicate_degree > 1 and EP > 1")
-        if self.spmd_backend not in ("full_dtensor", "spmd_types"):
-            raise ValueError("disable_expert_replication requires full_dtensor or spmd_types")
-        if (self.tensor_parallel_degree, self.context_parallel_degree, self.pipeline_parallel_degree) != (1, 1, 1):
-            raise ValueError("disable_expert_replication currently requires TP=CP=PP=1")
-
-
-@dataclass(kw_only=True, slots=True)
 class TrainingExtensionConfig:
     """NPU extensions owned by the training configuration."""
 
@@ -341,11 +186,12 @@ class TrainingExtensionConfig:
 class TrainingConfig(_BaseTrainingConfig):
     """Training options that are specific to NPU execution."""
 
+    replica_placement_digest: str = field(default="", init=False, repr=False)
     enable_activation_offload: bool = False
     """Offload FullAC layer-boundary activations to host memory."""
 
     activation_offload_min_bytes: int = 1 << 20
-    """Minimum eligible activation size for the first offload prototype."""
+    """Minimum activation size in bytes to offload."""
 
     extension: TrainingExtensionConfig = field(
         default_factory=TrainingExtensionConfig,
@@ -382,3 +228,24 @@ class ProfilerConfig(_BaseProfiler.Config):
     extension: ProfilerExtensionConfig = field(
         default_factory=ProfilerExtensionConfig,
     )
+
+
+@dataclass(kw_only=True, slots=True)
+class ParallelismConfig(_BaseParallelismConfig):
+    """TorchTitan parallelism configuration with NPU-specific extensions."""
+
+    disable_expert_replication: bool = False
+    """Shard routed experts across dense HSDP replicas so experts keep replica degree 1."""
+
+    def __post_init__(self) -> None:
+        base_post_init = getattr(_BaseParallelismConfig, "__post_init__", None)
+        if base_post_init is not None:
+            base_post_init(self)
+        if not self.disable_expert_replication:
+            return
+        if self.data_parallel_replicate_degree <= 1:
+            raise ValueError("disable_expert_replication requires data_parallel_replicate_degree > 1")
+        if self.expert_parallel_degree <= 1:
+            raise ValueError("disable_expert_replication requires expert_parallel_degree > 1")
+        if self.tensor_parallel_degree != 1 or self.context_parallel_degree != 1 or self.pipeline_parallel_degree != 1:
+            raise ValueError("disable_expert_replication currently requires TP=CP=PP=1")

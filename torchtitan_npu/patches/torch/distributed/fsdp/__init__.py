@@ -1,22 +1,16 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
-# This file wraps PyTorch composable FSDP internals
-# (torch/distributed/fsdp/_fully_shard/_fsdp_param.py and
-# _fsdp_collectives.py, torch 2.14.0.dev+git194fcb011f) as the downstream part
-# of https://github.com/pytorch/pytorch/issues/156784.
+# This file adapts PyTorch composable FSDP internals
+# (torch/distributed/fsdp/_fully_shard/_fsdp_param.py, _fsdp_param_group.py,
+# and _fsdp_collectives.py, torch 2.15.0) for quantized multi-input payloads
+# pending pytorch/pytorch#202101 and NPU compute-stream buffer reuse pending
+# pytorch/pytorch#202343 and pytorch/pytorch#206795.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Mixed-precision and NPU buffer-lifetime adaptations for composable FSDP.
+# Upstream-PR: https://github.com/pytorch/pytorch/pull/206795
 
-A ``MixedPrecisionPolicy`` holds one dtype for a whole parameter group, but
-DeepSeek-V4 keeps a few parameters in FP32 while the rest of the model computes
-in the training dtype.  :func:`policy_overrides` installs an exact-FQN policy
-mapping for the duration of a block, and every policy built inside that block
-carries the mapping, so it reaches ``fully_shard`` through the ordinary
-``mp_policy`` argument.  ``init_dtype_attrs`` then resolves each parameter's own
-policy during lazy initialization, and ``foreach_reduce`` unifies the resulting
-mixed gradients before the native single-dtype reduce-scatter.
+"""Compatibility and NPU buffer-lifetime adaptations for composable FSDP.
 
 The ``all_gather_inputs`` relaxation lets quantized tensor subclasses return
 multiple all-gather inputs (data + scales) under uneven sharding: the patched
@@ -26,47 +20,50 @@ https://github.com/pytorch/pytorch/issues/202040, with the same relaxation
 proposed in https://github.com/pytorch/pytorch/pull/202101.  Retire this patch
 once a released torch carries the fix.
 
-Optional AG/RS compute-stream allocation adapts the pinned FSDP communication
-interfaces to NPU stream-local memory reuse. AG enables native asynchronous
-unshard, moving allocation, cast and copy-in to the current stream; configure
-explicit forward prefetching to overlap communication with compute. This is
-the mechanism exposed by upstream pytorch/pytorch#202343. RS redirects its
-output allocation and retains native communication streams.
-Both options are disabled by default and read once at import time. Backend
+Optional compute-stream allocation adapts the pinned FSDP communication
+interfaces to NPU stream-local memory reuse via a single switch
+(``TORCHTITAN_NPU_FSDP_ALLOC_ON_COMPUTE_STREAM=1``, disabled by default and
+read once at import time). When enabled, AG uses native asynchronous unshard
+(moving allocation, cast, and copy-in to the current stream; configure explicit
+forward prefetching to overlap communication with compute — the mechanism
+exposed by upstream https://github.com/pytorch/pytorch/pull/202343), RS
+redirects its output allocation to the compute stream while retaining native
+communication streams (skipping CPU targets and HSDP partial-accumulation steps
+where ``all_reduce_grads=False``; tracked upstream as
+https://github.com/pytorch/pytorch/issues/206728 and proposed in
+https://github.com/pytorch/pytorch/pull/206795), and
+``MULTI_STREAM_MEMORY_REUSE`` defaults to ``2`` if unset or empty. Backend
 requirements and supported paths are documented in
-``docs/feature_guides/fsdp_compute_stream_allocation.md``.
+``docs/feature_guides/fsdp_compute_stream_allocation.md``. Retire the
+compute-stream monkey patches once a released torch carries #202343 and #206795.
 """
 
 from __future__ import annotations
 
 import inspect
 import os
-from contextlib import contextmanager
 from functools import wraps
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from torch.distributed.fsdp import MixedPrecisionPolicy
-from torch.distributed.fsdp._fully_shard import _fsdp_collectives, _fsdp_param_group
+from torch.distributed.fsdp._fully_shard import _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_param import (
     FSDPParam,
     ShardedState,
     _to_dtype_if_needed,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+from . import foreach_reduce as _foreach_reduce_owner
 
-_ORIGINAL_POLICY_INIT = MixedPrecisionPolicy.__init__
-_ORIGINAL_INIT_DTYPE_ATTRS = FSDPParam.init_dtype_attrs
-_ORIGINAL_FOREACH_REDUCE = _fsdp_collectives.foreach_reduce
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _ORIGINAL_PARAM_GROUP_INIT = _fsdp_param_group.FSDPParamGroup.__init__
 _ORIGINAL_ALL_GATHER_INPUTS = FSDPParam.all_gather_inputs
 # ``property.fget`` is statically ``Callable | None``; this named property has a getter.
 _ORIGINAL_ALL_GATHER_INPUTS_FGET = cast("Callable[[FSDPParam], Any]", _ORIGINAL_ALL_GATHER_INPUTS.fget)
-_FOREACH_REDUCE_SIGNATURE = inspect.signature(_ORIGINAL_FOREACH_REDUCE)
-_RS_ALLOC_ON_COMPUTE_STREAM = os.getenv("TORCHTITAN_NPU_FSDP_RS_ALLOC_ON_COMPUTE_STREAM", "0") == "1"
-_AG_ALLOC_ON_COMPUTE_STREAM = os.getenv("TORCHTITAN_NPU_FSDP_AG_ALLOC_ON_COMPUTE_STREAM", "0") == "1"
+_ALLOC_ON_COMPUTE_STREAM = os.getenv("TORCHTITAN_NPU_FSDP_ALLOC_ON_COMPUTE_STREAM", "0") == "1"
+_DEFAULT_MULTI_STREAM_MEMORY_REUSE = "2"
 
 
 class _ComputeStreamAllocator:
@@ -83,7 +80,8 @@ class _ComputeStreamAllocator:
         with self._device_handle.stream(self._compute_stream):
             output = self._comm.allocate(size, dtype=dtype, device=device)
         if caller != self._compute_stream:
-            # Order recycled storage and allocation work before side-stream use.
+            # ``reduce_scatter_input`` is allocated on ``_compute_stream`` and never
+            # read by ``all_reduce_stream``; only side-stream outputs need cross-stream tracking.
             caller.wait_stream(self._compute_stream)
             output.record_stream(caller)
             for stream in self._extra_streams:
@@ -102,73 +100,29 @@ def _patched_param_group_init(self, *args, **kwargs):
     self.unshard_async_op = True
 
 
-@contextmanager
-def policy_overrides(overrides: Mapping[str, MixedPrecisionPolicy]) -> Iterator[None]:
-    """Attach ``overrides`` to every policy built inside the block."""
-
-    def init(self, *args, **kwargs) -> None:
-        _ORIGINAL_POLICY_INIT(self, *args, **kwargs)
-        object.__setattr__(self, "overrides", dict(overrides))
-
-    previous, MixedPrecisionPolicy.__init__ = MixedPrecisionPolicy.__init__, init
-    try:
-        yield
-    finally:
-        MixedPrecisionPolicy.__init__ = previous
-
-
-@wraps(_ORIGINAL_INIT_DTYPE_ATTRS)
-def _patched_init_dtype_attrs(self, mp_policy: MixedPrecisionPolicy) -> None:
-    overrides = getattr(mp_policy, "overrides", None)
-    if not overrides:
-        return _ORIGINAL_INIT_DTYPE_ATTRS(self, mp_policy)
-
-    fqn = self._param_fqn
-    if "_checkpoint_wrapped_module" in fqn:
-        # Activation checkpointing module is prefixed with
-        # ``_checkpoint_wrapped_module``
-        fqn = ".".join(part for part in fqn.split(".") if part != "_checkpoint_wrapped_module")
-    policy = overrides.get(fqn) or mp_policy
-    self.mp_policy = policy  # extension hooks read the parameter's own policy
-    _ORIGINAL_INIT_DTYPE_ATTRS(self, policy)
-    # Use the group's (default) reduce dtype so all parameters in the group
-    # share a single reduce-scatter dtype regardless of per-parameter override.
-    self.reduce_dtype = mp_policy.reduce_dtype
-
-
-@wraps(_ORIGINAL_FOREACH_REDUCE)
-@torch.no_grad()
-def _patched_foreach_reduce(fsdp_params, unsharded_grads, *args, **kwargs):
-    # Backward computes in each parameter's own dtype, so the gradients are mixed
-    # (FP32 for the overridden families, BF16 for the rest) while native
-    # ``foreach_reduce`` asserts a single dtype: unify them first.
-    reduce_dtype = fsdp_params[0].reduce_dtype
-    if reduce_dtype is not None and len({grad.dtype for grad in unsharded_grads}) > 1:
-        unsharded_grads[:] = [grad if grad.dtype == reduce_dtype else grad.to(reduce_dtype) for grad in unsharded_grads]
-    if _RS_ALLOC_ON_COMPUTE_STREAM:
-        bound = _FOREACH_REDUCE_SIGNATURE.bind(fsdp_params, unsharded_grads, *args, **kwargs)
+def _make_compute_stream_foreach_reduce(next_foreach_reduce: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(next_foreach_reduce)
+    @torch.no_grad()
+    def _patched_foreach_reduce(*args: Any, **kwargs: Any) -> Any:
+        if not _ALLOC_ON_COMPUTE_STREAM:
+            return next_foreach_reduce(*args, **kwargs)
+        bound = _foreach_reduce_owner.FOREACH_REDUCE_SIGNATURE.bind(*args, **kwargs)
         values = bound.arguments
-        group = values["reduce_scatter_group"]
-        if (
-            (group is None or group.size() == 1)
-            and values["all_reduce_group"] is None
-            and values["gradient_divide_factor"] == 1.0
-        ):
-            # No collective needs SUM scaling; avoid the native divide-by-one temporary.
-            values["gradient_divide_factor"] = None
-        uses_all_reduce_stream = (
-            bool(values["all_reduce_grads"])
-            if values["all_reduce_group"] is not None
-            else values["all_reduce_hook"] is not None
-        )
+        device = values["device"]
+        if device.type == "cpu" or (values["all_reduce_group"] is not None and not values["all_reduce_grads"]):
+            # HSDP partial-accumulation outputs stay internal to reduce_scatter_stream
+            # rather than backing sharded_param.grad; keep them on the RS stream.
+            return next_foreach_reduce(*args, **kwargs)
+        uses_all_reduce_stream = values["all_reduce_group"] is not None or values["all_reduce_hook"] is not None
         extra_streams = (values["all_reduce_stream"],) if uses_all_reduce_stream else ()
         values["reduce_scatter_comm"] = _ComputeStreamAllocator(
             values["reduce_scatter_comm"],
-            torch.get_device_module(values["device"]),
+            torch.get_device_module(device),
             extra_streams,
         )
-        return _ORIGINAL_FOREACH_REDUCE(*bound.args, **bound.kwargs)
-    return _ORIGINAL_FOREACH_REDUCE(fsdp_params, unsharded_grads, *args, **kwargs)
+        return next_foreach_reduce(*bound.args, **bound.kwargs)
+
+    return _patched_foreach_reduce
 
 
 def _check_all_gather_inputs(fsdp_param: FSDPParam, all_gather_inputs) -> None:
@@ -248,15 +202,18 @@ def _patched_all_gather_inputs(self: FSDPParam):
 
 
 def apply() -> None:
-    FSDPParam.init_dtype_attrs = _patched_init_dtype_attrs
-    # ``_fsdp_param_group`` binds ``foreach_reduce`` by value at import time,
-    # so both references must be patched.
-    _fsdp_collectives.foreach_reduce = _patched_foreach_reduce
-    _fsdp_param_group.foreach_reduce = _patched_foreach_reduce
-    torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup.__init__ = (
-        _patched_param_group_init if _AG_ALLOC_ON_COMPUTE_STREAM else _ORIGINAL_PARAM_GROUP_INIT
+    if _ALLOC_ON_COMPUTE_STREAM and not os.environ.get("MULTI_STREAM_MEMORY_REUSE"):
+        # Read lazily by torch_npu's ProcessGroupHCCL on the first collective;
+        # defaulting here lets a single switch activate stream reuse cleanly.
+        os.environ["MULTI_STREAM_MEMORY_REUSE"] = _DEFAULT_MULTI_STREAM_MEMORY_REUSE
+    _foreach_reduce_owner.set_layer(
+        "compute_stream",
+        _make_compute_stream_foreach_reduce if _ALLOC_ON_COMPUTE_STREAM else None,
     )
-    FSDPParam.all_gather_inputs = property(_patched_all_gather_inputs)
+    torch.distributed.fsdp._fully_shard._fsdp_param_group.FSDPParamGroup.__init__ = (
+        _patched_param_group_init if _ALLOC_ON_COMPUTE_STREAM else _ORIGINAL_PARAM_GROUP_INIT
+    )
+    torch.distributed.fsdp._fully_shard._fsdp_param.FSDPParam.all_gather_inputs = property(_patched_all_gather_inputs)
 
 
 apply()

@@ -44,21 +44,36 @@ __all__ = [
 ]
 
 
-def build_torchtitan_config(model_flavor: str):
+def build_torchtitan_config(model_flavor: str, *, seq_len: int = 4096):
     """Build the registered TorchTitan config for one DSV4 flavor."""
 
-    from torchtitan_npu.models.deepseek_v4 import config_registry
+    if model_flavor == "deepseek_v4_flash":
+        # Conversion/alignment needs the full 256-expert flavor.  The verified
+        # reduced debug recipe has a different expert dimension, so construct
+        # this model through the shared model builder and wrap it in the test
+        # recipe's common trainer config.
+        from torchtitan.config.parallelism import ParallelismConfig
+
+        from torchtitan_npu.models.deepseek_v4 import build_model_config
+        from torchtitan_npu_recipes.models.deepseek_v4 import _trainer_config
+
+        parallelism = ParallelismConfig(expert_parallel_degree=1, fsdp_reshard_after_forward="always")
+        model = build_model_config(model_flavor, parallelism=parallelism, seq_len=seq_len, num_mtp_layers=0)
+        return _trainer_config(model, parallelism=parallelism, num_mtp_layers=0)
 
     factory_name = _MODEL_CONFIG_FACTORIES.get(model_flavor)
     if factory_name is None:
         raise ValueError(
             f"unknown DSV4 model flavor {model_flavor!r}; expected one of {sorted(_MODEL_CONFIG_FACTORIES)}"
         )
+
+    from torchtitan_npu_recipes.tests.models import deepseek_v4 as config_registry
+
     # The alignment reference config disables multi-token prediction. The HF
     # view built by ``hf_model`` also sets ``num_nextn_predict_layers=0``;
     # keeping both sides on the same main decoder avoids constructing an
     # unused extra MoE layer and keeps the checkpoint/output contracts equal.
-    return getattr(config_registry, factory_name)(num_mtp_layers=0)
+    return getattr(config_registry, factory_name)(num_mtp_layers=0, seq_len=seq_len)
 
 
 def truncate_model_config(model_config, n_layers: int) -> None:
@@ -90,15 +105,15 @@ def configure_reduced_moe(
         raise ValueError(f"n_hash_layers must be in [0, {len(model_config.layers)}], got {n_hash_layers}")
 
     for layer_id, layer in enumerate(model_config.layers):
-        moe = layer.moe
-        if moe is None:
-            continue
+        moe = layer.feed_forward
         moe.num_experts = num_experts
         moe.router.num_experts = num_experts
         moe.router.gate.out_features = num_experts
         moe.router.top_k = top_k
-        moe.router.hash = layer_id < n_hash_layers
-        moe.routed_experts.inner_experts.num_experts = num_experts
+        moe.router.layer_id = layer_id
+        moe.router.n_hash_layers = n_hash_layers
+        moe.routed_experts.w13.group_size = num_experts
+        moe.routed_experts.w2.group_size = num_experts
         moe.routed_experts.token_dispatcher.num_experts = num_experts
         moe.routed_experts.token_dispatcher.top_k = top_k
 

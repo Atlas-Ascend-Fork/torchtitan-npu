@@ -6,6 +6,7 @@
 """CPU tests for the submit-pr PR body template validator."""
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -94,3 +95,53 @@ def test_rejects_body_inside_code_fence(tmp_path):
     body = "```markdown\n" + VALID_BODY + "```\n"
     errors, _ = validate_pr_body.validate(TEMPLATE, _write_body(tmp_path, body))
     assert any("missing or out-of-order heading" in error for error in errors)
+
+
+def test_accepts_checkbox_only_section(tmp_path):
+    body = VALID_BODY.replace("执行了测试。", "- [x] 运行 pytest\n- [x] 运行 lint")
+    errors, _ = validate_pr_body.validate(TEMPLATE, _write_body(tmp_path, body))
+    assert errors == []
+
+
+def test_accepts_content_under_subheading(tmp_path):
+    body = VALID_BODY.replace("执行了测试。", "### 单元测试\n运行 pytest。")
+    errors, _ = validate_pr_body.validate(TEMPLATE, _write_body(tmp_path, body))
+    assert errors == []
+
+
+def test_ignores_template_prompt_inside_code_fence(tmp_path):
+    body = VALID_BODY.replace("执行了测试。", "执行了测试。\n\n```\n简要描述测试方案。\n```")
+    errors, _ = validate_pr_body.validate(TEMPLATE, _write_body(tmp_path, body))
+    assert errors == []
+
+
+def test_template_prompts_are_recognized():
+    template = TEMPLATE.read_text(encoding="utf-8")
+    prompt_lines = [
+        line.strip()
+        for _, line in validate_pr_body.unfenced_lines(template)
+        if line.strip() and not line.strip().startswith("#") and not validate_pr_body.CHECKBOX_RE.match(line)
+    ]
+    assert prompt_lines
+    for line in prompt_lines:
+        assert any(prompt in line for prompt in validate_pr_body.PROMPTS), line
+
+
+def test_reports_out_of_order_heading_once(tmp_path):
+    body = VALID_BODY.replace("## 描述\n说明改动。\n\n", "", 1)
+    body = body.replace("## 如何测试", "## 描述\n说明改动。\n\n## 如何测试", 1)
+    errors, _ = validate_pr_body.validate(TEMPLATE, _write_body(tmp_path, body))
+    heading_errors = [error for error in errors if "heading" in error]
+    assert heading_errors == ["out-of-order heading: ## 类型"]
+
+
+def test_main_exit_codes(tmp_path, monkeypatch):
+    valid = _write_body(tmp_path, VALID_BODY)
+    invalid = tmp_path / "invalid.md"
+    invalid.write_text("## 描述\n说明改动。\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["validate_pr_body.py", "--template", str(TEMPLATE), "--body", str(valid)])
+    assert validate_pr_body.main() == 0
+
+    monkeypatch.setattr(sys, "argv", ["validate_pr_body.py", "--template", str(TEMPLATE), "--body", str(invalid)])
+    assert validate_pr_body.main() == 1

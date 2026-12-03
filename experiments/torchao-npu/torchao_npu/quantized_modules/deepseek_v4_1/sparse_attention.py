@@ -11,7 +11,7 @@ the backward so both passes see identical operands.  Its gradient passes straigh
 through to the original input, i.e. the Q/DQ is an identity STE.
 
 The kernels' AI_CPU metadata is *not* a copy step: this core reads what the attention
-override precomputed on the metadata, so the quantized and the unquantized core launch the very
+override precomputed on the entry, so the quantized and the unquantized core launch the very
 same ``metadata`` tensors.
 
 The main KV is *not* quantized here.  It arrives already fake-quantized: the
@@ -32,7 +32,6 @@ import torch
 
 from torchao_npu.ops.kv_cache_fake_quant import fake_quantize_mx_bf16
 from torchao_npu.quantized_modules.deepseek_v4_1.attention_metadata import smla_kernel_options
-from torchtitan_npu.override.deepseek_v4.sparse_attn.ascendc import score_and_scale
 
 # The SWA branch's quantization: FP8 with the group size the FP4 main-KV cache does not
 # use, because the two streams carry different precision budgets.
@@ -41,7 +40,7 @@ _SWA_QUANT_MODE = "mxfp8_bf16"
 
 
 def _kernel_options(attention_metadata, ratio, window_size):
-    """The kernel options, read off the metadata's frames.
+    """The kernel options, read off the entry's frames.
 
     The metadata this backend precomputes and the launches that consume it read them from one
     builder -- ``smla_kernel_options`` -- so the two cannot disagree option-for-option.
@@ -63,9 +62,8 @@ class _SparseMLA(torch.autograd.Function):
     the same operand the forward used.  The quantized tensor's gradient is the gradient
     the originals would have received, which is the identity STE.
 
-    ``topk_scores`` carries the indexer's own scores at the selection and is the edge
-    backward publishes SMLAG's compressed-attention marginal on, which the LightningIndexer
-    SLIKG backward consumes after the loss has scored and scaled it.
+    Backward uses the selected student logits and SMLAG's marginal to record the
+    auxiliary KL and pass the scaled teacher to LightningIndexer.
     """
 
     @staticmethod
@@ -82,6 +80,9 @@ class _SparseMLA(torch.autograd.Function):
         window_size,
         topk_scores,
         aux_loss,
+        scale_fused_teacher,
+        aux_loss_denominator,
+        padding_mask_T,
     ):
         options = _kernel_options(attention_metadata, ratio, window_size)
         # The metadata this backend built for these frames, not a per-layer AI_CPU launch: the
@@ -89,7 +90,7 @@ class _SparseMLA(torch.autograd.Function):
         if not hasattr(attention_metadata, "aicpu_metadata"):
             raise ValueError(
                 "the quantized sparse attention needs the AI_CPU metadata its own config builds: "
-                "the metadata handed to this forward carries none. Enable the quantized attention "
+                "the entry handed to this forward carries none. Enable the quantized attention "
                 "(and the quantized selector with it) instead of the unquantized override."
             )
         smla_metadata = attention_metadata.aicpu_metadata.sparse_attn.fwd
@@ -116,11 +117,12 @@ class _SparseMLA(torch.autograd.Function):
             output,
             lse,
             topk_scores,
+            aux_loss_denominator,
+            padding_mask_T,
         )
-        ctx.softmax_scale, ctx.ratio, ctx.window_size = softmax_scale, ratio, window_size
-        # The loss is attached exactly when the forward carried a teacher edge (see the caller),
-        # so the backward needs no second flag for it.
         ctx.aux_loss = aux_loss
+        ctx.scale_fused_teacher = scale_fused_teacher
+        ctx.softmax_scale, ctx.ratio, ctx.window_size = softmax_scale, ratio, window_size
         # The metadata is a dataclass, so ``save_for_backward`` cannot take it; it is a
         # context attribute instead.  That is not extra retention: it holds the same
         # boundary tensors the graph already keeps for the backward, and the node -- and
@@ -135,9 +137,9 @@ class _SparseMLA(torch.autograd.Function):
         del grad_lse  # the LSE is a teacher signal, never a loss input
         # Nothing but the operand tensors is saved, and ``swa_k`` here is the quantized
         # one -- the backward has to differentiate the same graph the forward built.
-        q, swa_k, cmp_k, topk_indices, sinks, output, lse, topk_scores = ctx.saved_tensors
+        q, swa_k, cmp_k, topk_indices, sinks, output, lse, scores, denominator, padding_mask_T = ctx.saved_tensors
         options = _kernel_options(ctx.attention_metadata, ctx.ratio, ctx.window_size)
-        # The gradient side rides the same metadata, so the backward launches nothing either.
+        # The gradient side rides the same entry, so the backward launches nothing either.
         smla_grad_metadata = ctx.attention_metadata.aicpu_metadata.sparse_attn.bwd
         dq, dswa_k, dcmp_k, dsinks, _, cmp_softmax_l1_norm = torch.ops.cann_ops_transformer.sparse_flash_mla_grad(
             q,
@@ -155,28 +157,16 @@ class _SparseMLA(torch.autograd.Function):
             softmax_scale=ctx.softmax_scale,
             **options,
         )
-        if ctx.aux_loss is None:
-            return (
-                dq,
-                dswa_k,
-                dcmp_k if cmp_k is not None else None,
-                None,
-                dsinks,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+        teacher = None
+        if ctx.aux_loss is not None:
+            teacher = ctx.scale_fused_teacher(
+                ctx.aux_loss,
+                cmp_softmax_l1_norm,
+                scores,
+                topk_indices,
+                denominator=denominator,
+                padding_mask_T=padding_mask_T,
             )
-        # A slot the selection left unused holds whatever the tiling had there, not a
-        # probability; the objective masks it, scores itself and then scales what the
-        # indexer's kernel differentiates.
-        p_TK = cmp_softmax_l1_norm.masked_fill(topk_indices < 0, 0.0)
-        teacher_TK = score_and_scale(ctx.aux_loss, p_TK, topk_scores, cmp_softmax_l1_norm)
-        # One gradient per forward input, in order: (q, swa_k, cmp_k, topk_indices,
-        # sinks, attention_metadata, softmax_scale, ratio, window_size, topk_scores,
-        # aux_loss).
         return (
             dq,
             dswa_k,
@@ -187,23 +177,30 @@ class _SparseMLA(torch.autograd.Function):
             None,
             None,
             None,
-            teacher_TK,
+            teacher,
+            None,
+            None,
+            None,
             None,
         )
 
 
 class QuantV41SparseAttention(torch.nn.Module):
-    """Sparse computation installed at the host's ``_compute_attention`` seam.
+    """Sparse attention installed by the host's module-swap handler.
 
     The host supplies window_size, softmax_scale and compress_ratio when the
     module-swap handler binds this forward method to it.
     """
 
-    def __init__(self, *, window_size: int, softmax_scale: float, compress_ratio: int):
+    def __init__(
+        self, *, window_size: int, softmax_scale: float, compress_ratio: int, aux_loss=None, scale_fused_teacher=None
+    ):
         super().__init__()
         self.window_size = window_size
         self.softmax_scale = softmax_scale
         self.compress_ratio = compress_ratio
+        self.aux_loss = aux_loss
+        self.scale_fused_teacher = scale_fused_teacher
 
     def forward(
         self,
@@ -215,38 +212,38 @@ class QuantV41SparseAttention(torch.nn.Module):
         cmp_k=None,
         topk_indices=None,
         topk_scores=None,
+        aux_loss_denominator=None,
+        padding_mask_T=None,
     ):
-        """One fixed query chunk: the quantized SMLA over its own visible prefix."""
         if (cmp_k is None) != (topk_indices is None):
             raise ValueError("cmp_k and topk_indices must be provided together")
-        # Training over a selection distils the indexer: the carrier holds the student's scores at
-        # those slots, and the teacher arrives on its gradient.
-        aux_loss = getattr(self, "aux_loss", None)
-        carrier = None
-        if self.training and cmp_k is not None:
-            if topk_scores is None or aux_loss is None:
-                raise ValueError(
-                    "the quantized fused attention trains its indexer through the indexer loss: "
-                    "state topk_scores and aux_loss on this layer to emit the teacher"
-                )
-            carrier = topk_scores.reshape(-1, 1, topk_scores.shape[-1])
+        aux_loss = self.aux_loss if self.training and cmp_k is not None else None
+        teacher_scores = None
+        if aux_loss is not None:
+            if aux_loss_denominator is None:
+                raise RuntimeError("Indexer loss requires aux_loss_denominator.")
+            if topk_scores is None:
+                raise ValueError("QuantV41SparseAttention requires topk_scores for its indexer loss")
+            if self.scale_fused_teacher is None:
+                raise RuntimeError("Quantized sparse attention requires the host's fused teacher adapter.")
+            teacher_scores = topk_scores.reshape(-1, 1, topk_scores.shape[-1])
+        q_tnd = q.reshape(-1, *q.shape[-2:])
+        cmp_sd = None if cmp_k is None else cmp_k.reshape(-1, cmp_k.shape[-1])
 
-        # The selection arrives document-local from the fused indexer, which chose it with the same
-        # kernel: one coordinate system, ``-1`` for an unused slot, order left as emitted.  Only the
-        # layout is translated: ``[B, L, 1, K]`` here, ``[T, N2, K]`` at a TND kernel.
-        # The port returns the attention output alone: the teacher's LSE never leaves SMLAG, which
-        # publishes the marginal on the carrier's gradient instead.
-        output, _lse = _SparseMLA.apply(
-            q.squeeze(0),
-            swa_k.squeeze(0).unsqueeze(1),
-            None if cmp_k is None else cmp_k.squeeze(0).unsqueeze(1),
+        output, _ = _SparseMLA.apply(
+            q_tnd,
+            swa_k.reshape(-1, 1, swa_k.shape[-1]),
+            None if cmp_sd is None else cmp_sd.unsqueeze(1),
             None if topk_indices is None else topk_indices.reshape(-1, 1, topk_indices.shape[-1]),
             attn_sink.float(),
             attention_metadata,
             self.softmax_scale,
             self.compress_ratio,
             self.window_size,
-            carrier,
+            teacher_scores,
             aux_loss,
+            self.scale_fused_teacher if aux_loss is not None else None,
+            aux_loss_denominator,
+            padding_mask_T,
         )
         return output.reshape_as(q)
