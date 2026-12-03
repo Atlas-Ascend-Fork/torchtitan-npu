@@ -239,7 +239,6 @@ def test_rs_wrapper_preserves_scaling_and_native_streams(
         reduce_scatter_group=None if size is None else SimpleNamespace(size=lambda: size),
         reduce_scatter_stream=s.reduce,
         reduce_scatter_comm=s.comm,
-        orig_dtype=torch.bfloat16,
         reduce_dtype=torch.float32,
         device=torch.device("cpu"),
         gradient_divide_factor=factor,
@@ -250,6 +249,8 @@ def test_rs_wrapper_preserves_scaling_and_native_streams(
         all_reduce_hook=hook,
         force_sum_reduction_for_comms=False,
     )
+    if "orig_dtype" in fsdp_patch._FOREACH_REDUCE_SIGNATURE.parameters:
+        arguments["orig_dtype"] = torch.bfloat16
 
     def native(*args, **kwargs):
         received = fsdp_patch._FOREACH_REDUCE_SIGNATURE.bind(*args, **kwargs).arguments

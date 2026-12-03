@@ -19,7 +19,7 @@ import torch
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
+from torch.utils.checkpoint import DefaultDeviceType, checkpoint, create_selective_checkpoint_contexts
 
 
 @pytest.fixture(scope="module")
@@ -510,9 +510,11 @@ def test_mxfp8_deepep_combine_keeps_score_multiply_outside_transport(
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["high-precision", "mxfp8-payload"])
-def test_default_selective_ac_reuses_dispatch_tensor_list_outputs(deepep, cpu_dispatch_kernels, quantized):
+def test_default_selective_ac_reuses_dispatch_tensor_list_outputs(deepep, cpu_dispatch_kernels, quantized, monkeypatch):
     from torchtitan.distributed.activation_checkpoint import SelectiveAC
 
+    # CPU-only checkpoint inputs otherwise inherit the default accelerator for recomputation.
+    monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
     save_ops = SelectiveAC.Config().build().get_save_ops()
     assert torch.ops.deepep.dispatch.default in save_ops
     buffer = deepep.ElasticBufferHandle(value=None)
