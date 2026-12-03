@@ -3,14 +3,21 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch._dynamo.config
 import torch._inductor.config
 from torch.distributed.tensor import DTensor
+from torchtitan.config.parallelism import ParallelismConfig
 
-from torchtitan_npu.models.deepseek_v4.parallelize import _chunk_dsv4_moe_forward
-from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import graph_trainer_deepseek_v4_debugmodel
+from torchtitan_npu.models.deepseek_v4.parallelize import (
+    _chunk_dsv4_moe_forward,
+    parallelize_graph_trainer_deepseek_v4,
+)
+from torchtitan_npu_recipes.graph_trainer.deepseek_v4 import _to_graph_config, graph_trainer_deepseek_v4_debugmodel
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
 
 def test_graph_trainer_parallelize_initializes_singleton_model_parallel_axes(tmp_path, monkeypatch, single_rank_spmd):
@@ -69,3 +76,42 @@ def test_graph_trainer_moe_chunks_share_the_aux_loss_denominator(hash_routing):
     assert all(value is denominator for value in seen)
     expected = [[0.0], [1.0], [2.0], [2.0]] if hash_routing else [[0.0], [0.0], [0.0], [-1.0]]
     torch.testing.assert_close(result, torch.tensor(expected))
+
+
+def test_graph_recipe_rejects_cp_without_document_transform():
+    config = deepseek_v4_debugmodel()
+    config.parallelism.context_parallel_degree = 2
+
+    with pytest.raises(ValueError, match="requires configure_context_parallel"):
+        _to_graph_config(config)
+
+
+@pytest.mark.parametrize(
+    "document_model,tp,pp_enabled,message",
+    [
+        (False, 1, False, "requires a document CP graph model"),
+        (True, 2, False, "requires TP=PP=1"),
+        (True, 1, True, "requires TP=PP=1"),
+    ],
+    ids=["untransformed-model", "tensor-parallel", "pipeline-parallel"],
+)
+def test_graph_parallelize_rejects_unsupported_cp_before_sharding(document_model, tp, pp_enabled, message, tmp_path):
+    cp_degree = 2 if document_model else 1
+    config = _to_graph_config(
+        deepseek_v4_debugmodel(
+            parallelism=ParallelismConfig(context_parallel_degree=cp_degree, data_parallel_shard_degree=1)
+        )
+    )
+    with torch.device("meta"):
+        model = config.model.build()
+
+    with pytest.raises(ValueError, match=message):
+        parallelize_graph_trainer_deepseek_v4(
+            model,
+            parallelism_context=SimpleNamespace(cp=2, tp=tp, pp_enabled=pp_enabled),
+            training=config.training,
+            parallelism=config.parallelism,
+            compile_config=config.compile,
+            activation_remat=config.activation_remat,
+            dump_folder=str(tmp_path),
+        )

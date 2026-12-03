@@ -25,7 +25,7 @@ from pathlib import Path
 
 # torchtitan-npu override: the runner consumes the case definition at runtime.
 from tests.integration_tests import OverrideDefinitions  # noqa: TC001
-from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list
+from tests.integration_tests.deepseek_cp import build_deepseek_cp_test_list, build_deepseek_graph_cp_test_list
 from tests.integration_tests.deepseek_v4 import (
     build_deepseek_v4_checkpoint_resume_test_list,
     build_deepseek_v4_quantized_test_list,
@@ -69,6 +69,7 @@ def build_models_test_list() -> list[OverrideDefinitions]:
         + build_deepseek_v4_1_golden_test_list()
         + build_deepseek_v4_1_reference_multimodal_test_list()
         + build_qwen3_5_test_list()
+        + build_deepseek_graph_cp_test_list()
     )
 
 

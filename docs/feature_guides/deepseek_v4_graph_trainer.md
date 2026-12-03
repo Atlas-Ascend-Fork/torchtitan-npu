@@ -35,7 +35,9 @@ NPU recipe 通过 `disable_passes=["cudagraph_pass"]` 禁用 CUDA Graph capture�
 
 ### 配置入口
 
-图训练 recipe 复用对应的 Flash 配置，经 `to_graph_trainer_config` 转换后返回 `GraphTrainerEx.Config`，模型配置使用 `GraphTrainerDeepSeekV4Model.Config`。三个示例均选择 `mutation-functionalization+npu_auto_overlap`。A5 八卡示例默认使用 `dsv4-mhc-moe-save` 选重策略，其余两个使用 `full`。
+图训练 recipe 复用对应的 Flash 配置，经 `to_graph_trainer_config` 转换后返回 `GraphTrainerEx.Config`。CP=1 时，模型配置使用 `GraphTrainerDeepSeekV4Model.Config`。三个示例均选择 `mutation-functionalization+npu_auto_overlap`。A5 八卡示例默认使用 `dsv4-mhc-moe-save` 选重策略，其余两个使用 `full`。
+
+CP>1 时，模型先经 `configure_context_parallel` 转换，再由 `_to_graph_config` 选择 `GraphTrainerV4DocumentCPModel.Config`。该分支默认 `enable_passes=False`、`memory_policy="none"`，关闭 EP overlap 和 CUDA Graph capture。文档边界、窗口索引和交换 split 作为动态运行时输入，训练图可跨文档布局复用；静态输入结构变化仍会重新构图。
 
 ### 模型变体
 
@@ -65,8 +67,10 @@ GraphTrainer 的 trace 约束与 eager 有本质差异：`minimal_fx_tracer` 在
 | --- | --- |
 | 图捕获 | SPMD 联合 FX 图 |
 | 并行组合 | 使用 SimpleFSDP 和 EP，TP 受 microbatch token 对齐约束 |
-| Context Parallel | 不支持（DSV4 稀疏注意力编译路径未适配 CP） |
+| V4 GraphTrainer CP | BF16 逐文档 CP，要求 TP=PP=1；整网验证范围为连续切分布局 |
 | EP overlap | 在 MoE forward 中切分序列，见 [EP overlap 适配](graph_trainer_ep_overlap.md) |
+
+CP1/CP2 的 A3 整网精度对比使用 GA1，并显式开启全量 passes、`memory_policy="full"` 和 EP overlap，与 CP recipe 的默认配置不同。GA2 已完成关闭 passes、EP1 的小模型 NPU 100 步对比：loss、grad_norm 标量数值通过，部分完整梯度仍超差；未验证 A3 整网默认 passes 与 EP overlap 下的 GA2。
 
 ## 相关文档
 

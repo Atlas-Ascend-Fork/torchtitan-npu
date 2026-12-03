@@ -1,14 +1,22 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# GraphTrainingEngine's overridden method signature follows TorchTitan v0.4.0:
+# https://github.com/pytorch/torchtitan/blob/45e33cd413b64cb37a7840cfd3c9765d3c639ae1/torchtitan/experiments/graph_trainer/trainer.py
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 """NPU extensions for TorchTitan's graph trainer."""
 
+import logging
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import torch
+from torch.utils import _pytree as pytree
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.graph_pp.pipeline import make_spmd_graph_runtime
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer, GraphTrainingEngine
 
 from torchtitan_npu.config import manager as config_manager
@@ -20,6 +28,11 @@ from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import graph_tr
 from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx, TrainingEngineEx
 from . import auto_overlap
+
+logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _apply_auto_overlap_runtime_context_patch(config) -> None:
@@ -35,6 +48,69 @@ def _apply_auto_overlap_runtime_context_patch(config) -> None:
 
 class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
     """Keep GraphTrainingEngine ownership when adding NPU trainer features."""
+
+    def _initialize_forward_backward(self) -> None:
+        super()._initialize_forward_backward()
+        if (
+            self.parallelism_context.cp > 1
+            and not self.parallelism_context.pp_enabled
+            and getattr(self.model_config, "_requires_cp_layout_specialization", False)
+            and self.pp_schedule.num_microbatches > 1
+        ):
+            # Keep document CP's per-microbatch execution and shared global
+            # loss denominator. GraphRuntime accumulates their parameter grads.
+            self.pp_schedule = make_spmd_graph_runtime(
+                self.model_parts[0],
+                gradient_accumulation_steps=1,
+                parallelism_context=self.parallelism_context,
+                device=self.device,
+                loss_fn=cast("Callable[..., torch.Tensor]", self.loss_fn),
+                trainer_config=cast("GraphTrainer.Config", self.config),
+            )
+
+    def _pp_forward_backward_microbatch_group(
+        self,
+        *,
+        inputs: list[tuple[torch.Tensor, ...]] | None,
+        labels: list[torch.Tensor] | None,
+        model_kwargs: list[dict[str, Any]],
+        loss_kwargs: list[dict[str, Any]],
+        finalize_gradients: bool = True,
+    ) -> tuple[torch.Tensor, list[dict[str, torch.Tensor]]]:
+        if (
+            self.parallelism_context.cp > 1
+            and not self.parallelism_context.pp_enabled
+            and getattr(self.model_config, "_requires_cp_layout_specialization", False)
+        ):
+            leaves, spec = pytree.tree_flatten((inputs, labels, model_kwargs, loss_kwargs, finalize_gradients))
+
+            def tensor_signature(value):
+                dynamic_dims = getattr(value, "_dynamo_unbacked_indices", ())
+                shape = tuple(None if dim in dynamic_dims else size for dim, size in enumerate(value.shape))
+                return type(value), shape, value.stride(), value.dtype, value.device
+
+            signature = (
+                spec,
+                tuple(
+                    tensor_signature(value) if isinstance(value, torch.Tensor) else (type(value), value)
+                    for value in leaves
+                ),
+            )
+            if signature != getattr(self, "_cp_graph_input_signature", None):
+                # Unmarked dimensions and Python values remain specialized.
+                # Dynamic CP metadata can reuse the graph across document layouts.
+                if hasattr(self, "_cp_graph_input_signature"):
+                    logger.debug("Rebuilding DeepSeek-V4 document CP graph: static input signature changed.")
+                for stage in self.pp_schedule.schedule._stages:
+                    stage.graphs = None
+                self._cp_graph_input_signature = signature
+        return super()._pp_forward_backward_microbatch_group(
+            inputs=inputs,
+            labels=labels,
+            model_kwargs=model_kwargs,
+            loss_kwargs=loss_kwargs,
+            finalize_gradients=finalize_gradients,
+        )
 
 
 class GraphTrainerEx(TrainerEx, GraphTrainer):

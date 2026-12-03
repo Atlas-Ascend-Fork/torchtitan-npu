@@ -35,14 +35,34 @@ def _to_graph_config(base: TrainerEx.Config) -> TrainerEx.Config:
         functionalize_recompute_mutations as _functionalize_mutations,
     )
 
+    cp_enabled = base.parallelism.context_parallel_degree > 1
+    model_config_cls = GraphTrainerDeepSeekV4Model.Config
+    if cp_enabled:
+        from torchtitan_npu.override.deepseek_v4.context_parallel import (
+            GraphTrainerV4DocumentCPModel,
+            _V4DocumentCPModel,
+        )
+
+        if not isinstance(base.model, _V4DocumentCPModel.Config):
+            raise ValueError("DeepSeek-V4 GraphTrainer CP requires configure_context_parallel before graph conversion.")
+        model_config_cls = GraphTrainerV4DocumentCPModel.Config
     base.compile = None
-    graph = to_graph_trainer_config(base, GraphTrainerDeepSeekV4Model.Config)
-    graph.compile = GraphTrainerCompileConfig(
-        memory_policy="full",
-        pass_pipeline=f"{_functionalize_mutations.PASS_PIPELINE_NAME}+npu_auto_overlap",
-        disable_passes=["cudagraph_pass"],
-        ep_overlap=EpOverlapConfig(enabled=True, chunk_dim="seq", module_fqn="layers.*.feed_forward"),
-    )
+    graph = to_graph_trainer_config(base, model_config_cls)
+    if cp_enabled:
+        graph.compile = GraphTrainerCompileConfig(
+            enable_passes=False,
+            memory_policy="none",
+            pass_pipeline="default",
+            disable_passes=["cudagraph_pass"],
+            ep_overlap=EpOverlapConfig(enabled=False),
+        )
+    else:
+        graph.compile = GraphTrainerCompileConfig(
+            memory_policy="full",
+            pass_pipeline=f"{_functionalize_mutations.PASS_PIPELINE_NAME}+npu_auto_overlap",
+            disable_passes=["cudagraph_pass"],
+            ep_overlap=EpOverlapConfig(enabled=True, chunk_dim="seq", module_fqn="layers.*.feed_forward"),
+        )
     return derive(graph, GraphTrainerEx.Config, extension=base.extension)
 
 

@@ -39,3 +39,12 @@ python -m tests.integration_tests.run_tests ./test_reports/deepseek-cp \
 ```
 
 精度验证需要固定初始权重、输入和全局有效 token 计数。比较方法见 [数值对齐指南](../developer_guides/numerical_alignment.md)。
+
+## GraphTrainer 双卡集成用例
+
+GraphTrainer 的 `dsv4_graph_cp2_chunk` 用例使用双卡 CP2/GA1 连续切分，执行三步。关闭优化 passes、重计算策略和 EP overlap，`check_loss=False` 仅检查训练完成。
+
+```bash
+python -m tests.integration_tests.run_tests ./test_reports/dsv4-graph-cp2 \
+  --test_suite deepseek_cp --test_name dsv4_graph_cp2_chunk --ngpu 2 --no-parallel
+```
