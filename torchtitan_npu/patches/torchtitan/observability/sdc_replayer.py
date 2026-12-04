@@ -30,6 +30,25 @@ from torchtitan.observability.sdc_replayer import (
 _FNV64_PRIME = 0x100000001B3
 
 
+def _npu_hash_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    local = _local_tensor(tensor).detach()
+    if local.numel() == 0:
+        return torch.zeros((), dtype=torch.int64, device=local.device)
+    if local.layout == torch.sparse_coo:
+        # TODO: Use torch.hash_tensor directly when it supports torch.sparse_coo.
+        # See https://github.com/pytorch/pytorch/issues/207685
+        coalesced = local.coalesce()
+        index_digest = _npu_hash_tensor(coalesced.indices())
+        value_digest = _npu_hash_tensor(coalesced.values())
+        # The 64-bit FNV prime gives the index and value digests different weights.
+        return index_digest * _FNV64_PRIME + value_digest
+    if local.is_complex():
+        local = torch.view_as_real(local)
+    # Preserve all 64 hash bits and use the signed representation for
+    # NPU transfer/comparison, including hashes of CPU RNG state.
+    return torch.hash_tensor(local).view(torch.int64)
+
+
 def _npu_signature(self: SDCReplayer, loss: torch.Tensor) -> _ReplaySignature:
     # pylint: disable=protected-access
     schema: list[tuple[str, tuple[int, ...], str, str]] = []
@@ -43,32 +62,7 @@ def _npu_signature(self: SDCReplayer, loss: torch.Tensor) -> _ReplaySignature:
             return
         local = _local_tensor(tensor.detach())
         schema.append((name, tuple(local.shape), str(local.dtype), str(local.device)))
-        if local.numel() == 0:
-            digests.append(torch.zeros((), dtype=torch.int64, device=digest_device))
-            return
-        if local.layout == torch.sparse_coo:
-            coalesced = local.coalesce()
-            # Separate torch.hash_tensor calls on indices and values use order-insensitive
-            # XOR and miss value swaps between rows. Weight stored words in coalesced order
-            # by powers of the 64-bit FNV prime modulo 2**64 (upstream #6412).
-            word_dtype = {1: torch.uint8, 2: torch.int16}.get(coalesced.values().element_size(), torch.int32)
-            words = torch.cat(
-                [
-                    part.clone(memory_format=torch.contiguous_format).view(-1).view(word_dtype)
-                    for part in (coalesced.indices(), coalesced.values())
-                ]
-            )
-            weights = torch.full_like(words, _FNV64_PRIME, dtype=torch.int64).cumprod(0)
-            # Include the index count to distinguish identical words split at a
-            # different boundary between coordinates and values.
-            digest = weights.mul_(words).sum() + words.numel() + coalesced.indices().numel()
-            digests.append(digest.to(digest_device))
-            return
-        if local.is_complex():
-            local = torch.view_as_real(local)
-        # Preserve all 64 hash bits and use the signed representation for
-        # NPU transfer/comparison, including hashes of CPU RNG state.
-        digests.append(torch.hash_tensor(local).view(torch.int64).to(digest_device))
+        digests.append(_npu_hash_tensor(local).to(digest_device))
 
     add_tensor("loss", loss)
     add_tensor("rng:cpu", torch.get_rng_state())

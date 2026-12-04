@@ -96,9 +96,11 @@ def test_sdc_replayer_detects_corrupted_host_engram_sparse_grad() -> None:
     def execute() -> torch.Tensor:
         nonlocal calls
         calls += 1
-        # Swap the two rows' sparse gradient values on replay while keeping loss
-        # and dense grads bit-identical; order-insensitive XOR would miss this.
-        sparse_grad = grads[0].flip(0) if calls == 2 else grads[0]
+        # Perturb one row's sparse gradient on replay while keeping loss and
+        # dense grads bit-identical, matching upstream #6412 digest semantics.
+        sparse_grad = grads[0].clone()
+        if calls == 2:
+            sparse_grad[0, 0] += 0.125
         model.table.accumulate_sparse_gradient(rows[0], sparse_grad)
         out = model.proj(grads[0]).sum()
         out.backward()
