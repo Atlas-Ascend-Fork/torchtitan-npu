@@ -59,6 +59,7 @@
 | `torchtitan_npu/tools/` | 随 package 分发的 checkpoint 转换与导出工具 |
 | `tests/unit_tests/` | CPU 单测和静态契约测试 |
 | `scripts/` | 训练、合规检查及其他仓库级脚本 |
+| `.agents/plugins/` | 成组维护的技能插件源目录，经 `.agents/skills/<技能名>` 符号链接注册；见[插件目录说明](plugins/AGENTS.md) |
 
 不要把模型无关的功能放在模型特定文件中。
 
