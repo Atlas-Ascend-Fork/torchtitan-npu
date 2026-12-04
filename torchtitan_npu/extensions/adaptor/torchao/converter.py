@@ -60,6 +60,7 @@ from .filters import (  # noqa: F401
 )
 from .param_swaps import block_fp8_param_swap, mxfp8_param_swap
 from .recipes import (
+    NpuAllToAllQuantizeConverter,
     NpuQuantizeConverter,
     _npu_quantized_module_cache,  # noqa: F401  (re-exported for tests)
     _recipe_converters,
@@ -185,6 +186,9 @@ def apply_quantization_converter(
         model_config=model_config,
         override_config=override_config,
     )
+    if quantization_config.all_to_all_quant_format == "mxfp8":
+        # Communication uses the quantizers installed by the expert compute recipe.
+        converter_configs = [*converter_configs, NpuAllToAllQuantizeConverter.Config()]
     validate_converter_compatibility(list(converter_configs))
 
     built_converters: list[object] = []

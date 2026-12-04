@@ -19,6 +19,7 @@ from torchtitan.observability.profiler import Profiler as _BaseProfiler
 QuantizationRecipe = Literal["all_mxfp8", "all_hif8", "mix", "all_block_fp8"]
 LIQuantization = Literal["mxfp4", "mxfp8", "fp8", "hif8"]
 KVNormQuantization = Literal["mxfp8"]
+AllToAllQuantFormat = Literal["mxfp8"]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -136,12 +137,16 @@ class QuantizationExtensionConfig:
     save_block_ops_level: int = 0
     """Add attention/mHC/MoE-routing NPU ops to the selective-AC MUST_SAVE
     list (1-3, cumulative; recipe-independent). Off (0) by default."""
+    all_to_all_quant_format: AllToAllQuantFormat | None = None
+    """Optional DeepEP activation wire format; ``None`` preserves BF16 communication."""
 
     def validate(self) -> None:
         if self.fsdp_prequantize_dtype not in ("fp8", "mxfp4"):
             raise ValueError("fsdp_prequantize_dtype must be fp8 or mxfp4")
         if self.li_quantization not in (None, "mxfp4", "mxfp8", "fp8", "hif8"):
             raise ValueError("li_quantization must be None or one of: mxfp4, mxfp8, fp8, hif8")
+        if self.all_to_all_quant_format not in (None, "mxfp8"):
+            raise ValueError("all_to_all_quant_format must be None or 'mxfp8'")
         if self.enable_fsdp_prequantize and self.fsdp_prequantize_fqns is not None and not self.fsdp_prequantize_fqns:
             raise ValueError(
                 "fsdp_prequantize_fqns is explicitly empty while enable_fsdp_prequantize is enabled; "

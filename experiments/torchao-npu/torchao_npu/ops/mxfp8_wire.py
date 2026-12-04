@@ -5,20 +5,15 @@
 
 """MXFP8 activation wire primitives shared by the all-to-all payload paths.
 
-The quantization custom ops and the wire-tensor constructor live here so the
-Standard all-to-all and DeepEP payload adapters compose the same primitives:
-``mxfp8_deepep_payload`` builds the ``(qdata, scale)`` pair and wires it back
-into an ``MXTensor``, and the enclosing autograd function in
-``torchtitan_npu.extensions.adaptor.torchao`` defines the VJP. Every custom op is
-NPU-only and exposes a fake kernel, so a compiled graph keeps the wire layout
-symbolic and an empty sender never reaches the NPU kernel.
+The quantization custom ops use tensor and scalar arguments. Payload adapters
+handle the wire layout and reconstruction of the received tensor. Every custom
+op is NPU-only and exposes a fake kernel, so a compiled graph keeps the wire
+layout symbolic and an empty sender never reaches the NPU kernel.
 """
 
 __all__ = [
-    "MXFP8QuantParams",
     "_mxfp8_dequantize_or_empty",
     "_mxfp8_quantize_or_empty",
-    "_mxfp8_wire_tensor",
 ]
 
 from collections.abc import Sequence
@@ -27,10 +22,6 @@ import torch
 
 from torchao_npu.quantization.quant_configs import MXQuantizeConfig
 from torchao_npu.quantization.quant_primitives.mx import mx_dequantize, mx_quantize
-from torchao_npu.quantized_tensors.mx_tensor import MXTensor
-
-# Primitive-only graph signature of the E4M3 activation quantizer.
-MXFP8QuantParams = tuple[int, str, int, float]
 
 
 def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
@@ -172,23 +163,3 @@ def _mxfp8_dequantize_or_empty_fake(
 ) -> torch.Tensor:
     del scale, block_size
     return torch.empty_like(qdata, dtype=output_dtype)
-
-
-def _mxfp8_wire_tensor(
-    qdata: torch.Tensor,
-    scale: torch.Tensor,
-    dtype: torch.dtype,
-    quant_params: MXFP8QuantParams,
-    requires_grad: bool,
-) -> MXTensor:
-    # Keep the Python config inside this constructor: the surrounding compiled
-    # autograd path passes only primitive quantization metadata.
-    block_size, round_mode, scale_alg, dst_type_max = quant_params
-    config = MXQuantizeConfig(
-        block_size=block_size,
-        elem_dtype=torch.float8_e4m3fn,
-        round_mode=round_mode,
-        scale_alg=scale_alg,
-        dst_type_max=dst_type_max,
-    )
-    return MXTensor(qdata, scale, dtype, -1, config, requires_grad=requires_grad)

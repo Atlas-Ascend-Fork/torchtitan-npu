@@ -446,7 +446,7 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
             recv_scores,
             num_global_tokens_per_local_expert_e,
             handle,
-        ) = torch.ops.deepep.dispatch(
+        ) = self.dispatch_activation_exchange(
             x_TD,
             topk_expert_ids_TK,
             topk_scores_TK,
@@ -462,6 +462,25 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
                 handle=handle,
                 routed_scores_R=recv_scores if self.absorb_router_scores else None,
             ),
+        )
+
+    def dispatch_activation_exchange(
+        self,
+        x_td: torch.Tensor,
+        topk_expert_ids_tk: torch.Tensor,
+        topk_scores_tk: torch.Tensor,
+        num_experts: int,
+        num_local_experts: int,
+        buffer: "ElasticBufferHandle",
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, "DispatchHandle"]:
+        """Exchange activations and routing metadata on the DeepEP group."""
+        return torch.ops.deepep.dispatch(
+            x_td,
+            topk_expert_ids_tk,
+            topk_scores_tk,
+            num_experts,
+            num_local_experts,
+            buffer,
         )
 
     # pyrefly: ignore [bad-override]
@@ -480,15 +499,20 @@ class AscDeepEPTokenDispatcher(DeepEPTokenDispatcher):
         weighted_states = routed_output_RD
         if not self.absorb_router_scores:
             weighted_states = routed_output_RD * metadata.recv_scores.to(routed_output_RD.dtype).reshape(-1, 1)
-        combined_TD = torch.ops.deepep.combine(
-            weighted_states,
+        return self.combine_activation_exchange(weighted_states, metadata, x_TD.shape[0], self._deepep_buffer_handle)
+
+    def combine_activation_exchange(
+        self, routed_output_rd: torch.Tensor, metadata: DispatchState, num_tokens: int, buffer: "ElasticBufferHandle"
+    ) -> torch.Tensor:
+        """Combine routed activations after any router score weighting."""
+        return torch.ops.deepep.combine(
+            routed_output_rd,
             metadata.handle,
-            x_TD.shape[0],
+            num_tokens,
             # Preserve the dispatch row-count source for compiled backward.
             metadata.recv_scores,
-            self._deepep_buffer_handle,
+            buffer,
         )
-        return combined_TD
 
 
 @override(
@@ -509,5 +533,7 @@ def asc(
 def asc_deepep(
     cfg: DeepEPTokenDispatcher.Config,
 ) -> AscDeepEPTokenDispatcher.Config:
-    """Select the CANN implementation for a DeepEP config."""
+    """Select the CANN implementation without replacing an already adapted config."""
+    if isinstance(cfg, AscDeepEPTokenDispatcher.Config):
+        return cfg
     return derive(cfg, AscDeepEPTokenDispatcher.Config)

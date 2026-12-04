@@ -231,6 +231,8 @@ class TrainerEx(Trainer):
             config = copy(config)
             config.activation_remat = policy
             self.activation_offload = policy.manager
+        if config.extension.quantization.all_to_all_quant_format is not None and config._supports_graph_compile:
+            raise NotImplementedError("MXFP8 all-to-all requires eager training; GraphTrainer is unsupported")
         quantization_config = config.extension.quantization
         if quantization_config.enable_quantized_training:
             from torchtitan_npu.extensions.adaptor.torchao.converter import apply_quantization_converter

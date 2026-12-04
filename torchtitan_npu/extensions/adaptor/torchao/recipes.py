@@ -19,9 +19,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, cast
 
+import torch
 import tyro
 from torchao.core.config import AOBaseConfig  # noqa: TC002
 from torchao.quantization.quant_api import quantize_
+from torchao_npu.configs import ParamSwapConfig
+from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
 from torchtitan.config import derive
 from torchtitan.config.transform.quantization import QuantizationConverter
 
@@ -32,7 +35,6 @@ from .param_swaps import _is_prequantizing_block_mx, _param_swap_without_prequan
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from torchao_npu.configs import ParamSwapConfig
     from torchtitan.models.base.module import Module
 
     from torchtitan_npu.config.configs import KVNormQuantizationConfig, LIQuantization
@@ -303,6 +305,110 @@ class NpuQuantizeConverter(QuantizationConverter):
             if filtered or idempotent_skipped
             else "",
         )
+        return model_config
+
+
+class NpuAllToAllQuantizeConverter(QuantizationConverter):
+    """Replace only the EP dispatcher; routed experts keep their own quantizer.
+
+    The wire format is the experts' activation quantizer, so this converter runs
+    after the recipe has quantized ``w13``/``w2``. Only the DeepEP backend is
+    ported on this branch; a Standard all-to-all dispatcher fails fast instead of
+    silently falling back to a high-precision exchange.
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(QuantizationConverter.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+
+    @staticmethod
+    def _resolve_dispatcher_factory(routed_config, fqn):
+        from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher, DeepEPTokenDispatcher
+
+        dispatcher_config = routed_config.token_dispatcher
+        if isinstance(dispatcher_config, DeepEPTokenDispatcher.Config):
+            from .token_dispatcher import resolve_mxfp8_deepep_dispatcher_factory
+
+            return DeepEPTokenDispatcher.Config, resolve_mxfp8_deepep_dispatcher_factory(routed_config)
+        if isinstance(dispatcher_config, AllToAllTokenDispatcher.Config):
+            raise ValueError(f"MXFP8 communication for Standard AllToAll is not supported at {fqn}.token_dispatcher")
+        raise ValueError(
+            f"MXFP8 communication does not support {type(dispatcher_config).__qualname__} at {fqn}.token_dispatcher"
+        )
+
+    @staticmethod
+    def _expert_activation_config(param_swap: ParamSwapConfig | None, path: str) -> MXQuantizeConfig:
+        if not isinstance(param_swap, ParamSwapConfig) or not isinstance(
+            param_swap.weight_config, BlockMXQuantizeConfig
+        ):
+            raise ValueError(f"{path}: MXFP8 all-to-all requires Block MX grouped expert compute")
+        config = param_swap.activation_config
+        if not isinstance(config, MXQuantizeConfig) or config.elem_dtype is not torch.float8_e4m3fn:
+            raise ValueError(f"{path}: MXFP8 all-to-all requires an E4M3 MX activation config on the experts")
+        return config
+
+    def convert(self, model_config):
+        from torchtitan.models.common.moe import RoutedExperts
+
+        routed_configs = list(model_config.traverse(RoutedExperts.Config))
+        if not routed_configs:
+            raise ValueError("all_to_all_quant_format='mxfp8' requires RoutedExperts nodes")
+
+        first_fqn, first_routed_config, _, _ = routed_configs[0]
+        dispatcher_family, dispatcher_factory = self._resolve_dispatcher_factory(
+            first_routed_config, f"model.{first_fqn}" if first_fqn else "model"
+        )
+        replacements = []
+        for fqn, routed_config, _, _ in routed_configs:
+            expert_path = f"model.{fqn}" if fqn else "model"
+            dispatcher_config = routed_config.token_dispatcher
+            if not isinstance(dispatcher_config, dispatcher_family):
+                raise ValueError(
+                    "MXFP8 communication requires one dispatcher family per model; "
+                    f"{expert_path}.token_dispatcher is {type(dispatcher_config).__qualname__}, "
+                    f"expected {dispatcher_family.__qualname__}"
+                )
+            try:
+                quantized_dispatcher = dispatcher_factory(type(dispatcher_config)._owner)
+            except ValueError as error:
+                raise ValueError(f"{expert_path}.token_dispatcher: {error}") from error
+
+            w13_swap = getattr(routed_config.w13, "_torchao_npu_config", None)
+            w2_swap = getattr(routed_config.w2, "_torchao_npu_config", None)
+            activation_config = self._expert_activation_config(w13_swap, f"{expert_path}.w13")
+            if w2_swap is not w13_swap:
+                w2_activation_config = self._expert_activation_config(w2_swap, f"{expert_path}.w2")
+                # Dataclass equality excludes rounding and the scale algorithm.
+                if w2_activation_config is not activation_config and (
+                    w2_activation_config != activation_config
+                    or w2_activation_config.round_mode != activation_config.round_mode
+                    or w2_activation_config.scale_alg != activation_config.scale_alg
+                ):
+                    raise ValueError(f"{expert_path}.w2 must use the same MXFP8 activation quantizer as w13")
+
+            if (
+                type(dispatcher_config) is quantized_dispatcher.Config
+                and getattr(dispatcher_config, "_activation_quant_config", None) is activation_config
+            ):
+                continue
+            replacement = derive(
+                dispatcher_config, quantized_dispatcher.Config, _activation_quant_config=activation_config
+            )
+            replacements.append((expert_path, routed_config, dispatcher_config, replacement))
+
+        replacement_logger = GroupedConverterLogger(self)
+        for expert_path, routed_config, dispatcher_config, replacement in replacements:
+            routed_config.token_dispatcher = replacement
+            replacement_logger.record(
+                f"{type(dispatcher_config).__qualname__} -> {type(replacement).__qualname__}",
+                f"{expert_path}.token_dispatcher",
+            )
+
+        replacement_logger.flush()
+        logger.info("Installed torchao-npu MXFP8 communication on %d dispatcher node(s)", len(replacements))
         return model_config
 
 

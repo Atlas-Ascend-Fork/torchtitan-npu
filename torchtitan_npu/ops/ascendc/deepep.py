@@ -120,6 +120,93 @@ def _dispatch_fake(
     )
 
 
+@torch.library.custom_op("deepep::dispatch_quantized", mutates_args=(), device_types="npu")
+def _dispatch_quantized_op_impl(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    num_local_experts: int,
+    buffer: ElasticBufferHandle,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, DispatchHandle]:
+    """Transport a pre-quantized payload; the caller owns its autograd."""
+    recv_payload, _, recv_scores, handle = buffer.value.dispatch(
+        (qdata.contiguous(), scale.contiguous()),
+        topk_idx=topk_idx.contiguous(),
+        topk_weights=topk_weights.contiguous(),
+        num_experts=num_experts,
+        # Non-cached dispatch needs the exact receive count before allocating outputs.
+        do_cpu_sync=True,
+    )
+    if not isinstance(recv_payload, tuple) or len(recv_payload) != 2:
+        raise RuntimeError("ElasticBuffer must support tuple (qdata, scale) dispatch; rebuild the CANN ops and wheel")
+    recv_qdata, recv_scale = recv_payload
+    return (
+        recv_qdata,
+        recv_scale,
+        cast("torch.Tensor", recv_scores),
+        handle.num_recv_tokens_per_expert,
+        DispatchHandle(value=handle),
+    )
+
+
+@_dispatch_quantized_op_impl.register_fake
+def _dispatch_quantized_fake(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weights: torch.Tensor,
+    num_experts: int,
+    num_local_experts: int,
+    buffer: ElasticBufferHandle,
+):
+    # Payload tensors and scores all follow the same data-dependent route.
+    num_recv = torch.library.get_ctx().new_dynamic_size()
+    return (
+        qdata.new_empty((num_recv, qdata.shape[1])),
+        scale.new_empty((num_recv, scale.shape[1])),
+        qdata.new_empty((num_recv,), dtype=torch.float32),
+        qdata.new_empty((num_local_experts,), dtype=torch.int64),
+        DispatchHandle(),
+    )
+
+
+@torch.library.custom_op("deepep::dispatch_quantized_cached", mutates_args=(), device_types="npu")
+def _dispatch_quantized_cached_op_impl(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    handle: DispatchHandle,
+    num_permuted_tokens: int,
+    buffer: ElasticBufferHandle,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reuse routing inside combine's first-order VJP; no payload autograd."""
+    recv_payload, _, _, _ = buffer.value.dispatch(
+        (qdata.contiguous(), scale.contiguous()),
+        handle=handle.value,
+        # Both payloads follow the original route, with no new count synchronization.
+        do_cpu_sync=False,
+    )
+    if not isinstance(recv_payload, tuple) or len(recv_payload) != 2:
+        raise RuntimeError("ElasticBuffer cached dispatch must return (qdata, scale)")
+    return recv_payload
+
+
+@_dispatch_quantized_cached_op_impl.register_fake
+def _dispatch_quantized_cached_fake(
+    qdata: torch.Tensor,
+    scale: torch.Tensor,
+    handle: DispatchHandle,
+    num_permuted_tokens: int,
+    buffer: ElasticBufferHandle,
+):
+    # Use the saved dispatch score tensor's row count, as the BF16 path does.
+    return (
+        qdata.new_empty((num_permuted_tokens, qdata.shape[1])),
+        scale.new_empty((num_permuted_tokens, scale.shape[1])),
+    )
+
+
 @torch.library.custom_op("deepep::combine", mutates_args=(), device_types="npu")
 def _combine_op_impl(
     x: torch.Tensor,

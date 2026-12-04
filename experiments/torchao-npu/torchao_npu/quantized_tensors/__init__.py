@@ -40,19 +40,19 @@ def resolve_view_shape(elem_num: int, new_shape: tuple[int, ...]) -> torch.Size:
         dim.
 
     Raises:
-        ValueError: If ``new_shape`` holds more than one ``-1``, holds a non-positive dim
-            other than ``-1``, does not multiply to ``elem_num``, or its inferred dim is not
-            an exact divisor of ``elem_num``.
+        ValueError: If ``new_shape`` holds more than one ``-1``, holds a negative dim other
+            than ``-1``, does not multiply to ``elem_num``, or its inferred dim is not an
+            exact divisor of ``elem_num``.
     """
     infer_count = 0
     known = 1
     for dim in new_shape:
         if dim == -1:
             infer_count += 1
-        elif dim > 0:
+        elif dim >= 0:
             known *= dim
         else:
-            raise ValueError(f"Shape {new_shape} is invalid, only -1 and positive dims are allowed.")
+            raise ValueError(f"Shape {new_shape} is invalid, only -1 and non-negative dims are allowed.")
 
     if infer_count == 0:
         if known != elem_num:
@@ -60,6 +60,8 @@ def resolve_view_shape(elem_num: int, new_shape: tuple[int, ...]) -> torch.Size:
         return torch.Size(new_shape)
 
     elif infer_count == 1:
+        if known == 0:
+            raise ValueError(f"Shape {new_shape} is invalid for input of size {elem_num}: the -1 dim is ambiguous.")
         if elem_num % known != 0:
             raise ValueError(f"Shape {new_shape} is invalid for input of size {elem_num}: the -1 dim is not divisible.")
         return torch.Size([elem_num // known if dim == -1 else dim for dim in new_shape])

@@ -224,9 +224,35 @@ attention 等 dense 权重仍使用 FP8。专家在 `[E, N, K]` 布局下沿 K �
 该功能基于 FSDP2，当前不支持 FSDP1 低精度通信。`EFSDP=1` 时不发生 all-gather；开启该开关后，post-all-gather 仍会按
 `fsdp-prequantize-dtype` 量化反分片权重，使单卡与多卡路径保存相同的权重格式。
 
+## MoE 专家激活 MXFP8 通信
+
+Python 字段 `config.extension.quantization.all_to_all_quant_format` 控制 EP token 通信的量化格式，默认 `None`，关闭通信量化。通信后端由模型 recipe 选择。当前 `mxfp8` 适用于 CANN DeepEP，Standard AllToAll 暂未接入。
+
+### DeepEP 启用方式
+
+例如，基于已选择 DeepEP 和 `all_block_fp8` 的 DeepSeek-V4 A5 recipe，只设置通信开关。
+
+```python
+from torchtitan_npu_recipes.models.deepseek_v4 import deepseek_v4_flash_cpt_4k_a5
+
+
+def deepseek_v4_flash_cpt_4k_a5_mxfp8():
+    config = deepseek_v4_flash_cpt_4k_a5()
+    config.extension.quantization.all_to_all_quant_format = "mxfp8"
+    return config
+```
+
+启用条件
+
+- 模型的 routed experts 统一使用 DeepEP。converter 自动选择 MXFP8 CANN DeepEP，已有的 `asc_deepep` override 可保留。其他 dispatcher 或混用 dispatcher 家族时，转换报错。
+- 设置 `enable_quantized_training=True`，`recipe` 为 `all_block_fp8` 或 `mix`（两者都预量化 routed experts）。专家的 `w13` 和 `w2` 须使用相同的 E4M3 激活量化配置，块大小为 32。
+- 使用 eager 训练和 `expert_parallel_degree > 1`。`num_max_tokens_per_rank` 须覆盖每个 EP rank 的输入 token 数。CANN wheel 须支持普通和 cached 两种 `(qdata, scale)` dispatch。
+
+dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 `Installed torchao-npu MXFP8 communication on N dispatcher node(s)` 的 `N > 0` 表示已完成 dispatcher 配置替换。
+
 ## 配置与生效检查
 
-以下字段均位于 `--extension.quantization` 下，表中省略公共前缀：
+以下字段均位于 `--extension.quantization` 下，表中省略公共前缀。EP 通信量化的 Python 字段见 [MoE 专家激活 MXFP8 通信](#moe-专家激活-mxfp8-通信)。
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -239,6 +265,7 @@ attention 等 dense 权重仍使用 FP8。专家在 `[E, N, K]` 布局下沿 K �
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。`all_block_fp8` 下 attention 等 dense 权重仍使用 FP8 通信，启用范围由白名单决定 |
 | `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 的 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
+| `all-to-all-quant-format` | `None` | EP token 通信量化格式；`mxfp8` 仅支持 CANN DeepEP，需 `enable-quantized-training` 与 Block MX 专家配置 |
 | `kv-norm-quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |
 | `kv-norm-quantization.fqns` | 空列表 | V4 的量化插入位置，脚本使用 `.attention.kv_norm,.attention.compressor.norm,.attention.compressor_128.norm` |
 | `kv-norm-quantization.block-size` | `32` | V4 KV Cache MXFP8 的 block size；A5 脚本使用 `64` |

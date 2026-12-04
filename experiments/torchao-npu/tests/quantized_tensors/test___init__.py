@@ -168,6 +168,9 @@ def test_resolve_pack_axis_requires_fp4(shape):
         (256, (-1,), (256,)),
         (256, (-1, 64), (4, 64)),
         (256, (4, -1, 4), (4, 16, 4)),
+        (0, (0, 5120), (0, 5120)),
+        (0, (0,), (0,)),
+        (0, (-1,), (0,)),
     ],
 )
 def test_resolve_view_shape_accounts_for_the_elements(elem_num, new_shape, expected):
@@ -183,9 +186,11 @@ def test_resolve_view_shape_accounts_for_the_elements(elem_num, new_shape, expec
     "elem_num, new_shape, message",
     [
         (256, (-1, -1), "Only one dimension can be inferred"),
-        (256, (4, 0), "only -1 and positive dims are allowed"),
+        (256, (4, 0), "invalid for input of size 256"),
         (256, (7, 37), "invalid for input of size 256"),
         (256, (3, -1), "the -1 dim is not divisible"),
+        (0, (0, -1), "the -1 dim is ambiguous"),
+        (256, (-2, 4), "only -1 and non-negative dims are allowed"),
     ],
 )
 def test_resolve_view_shape_rejects_every_other_shape(elem_num, new_shape, message):
