@@ -135,6 +135,12 @@
     </li>
         </ul>
     </li>
+    <li class="toctree-l2"><a class="reference internal" href="#moe-mxfp8">MoE 专家激活 MXFP8 通信</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#deepep">DeepEP 启用方式</a>
+    </li>
+        </ul>
+    </li>
     <li class="toctree-l2"><a class="reference internal" href="#_5">配置与生效检查</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_6">实现与验证入口</a>
@@ -435,8 +441,27 @@ attention 等 dense 权重仍使用 FP8。专家在 <code>[E, N, K]</code> 布�
 未显式设置 <code>fsdp-prequantize-fqns</code> 时使用 recipe 默认白名单；若只指定 <code>.feed_forward.routed_experts.w13,.feed_forward.routed_experts.w2</code>，则只启用专家预量化通信，attention 的 FP8 预量化通信也会关闭。白名单不影响原有计算量化。</p>
 <p>该功能基于 FSDP2，当前不支持 FSDP1 低精度通信。<code>EFSDP=1</code> 时不发生 all-gather；开启该开关后，post-all-gather 仍会按
 <code>fsdp-prequantize-dtype</code> 量化反分片权重，使单卡与多卡路径保存相同的权重格式。</p>
+<h2 id="moe-mxfp8">MoE 专家激活 MXFP8 通信</h2>
+<p>Python 字段 <code>config.extension.quantization.all_to_all_quant_format</code> 控制 EP token 通信的量化格式，默认 <code>None</code>，关闭通信量化。通信后端由模型 recipe 选择。当前 <code>mxfp8</code> 适用于 CANN DeepEP，Standard AllToAll 暂未接入。</p>
+<h3 id="deepep">DeepEP 启用方式</h3>
+<p>例如，基于已选择 DeepEP 和 <code>all_block_fp8</code> 的 DeepSeek-V4 A5 recipe，只设置通信开关。</p>
+<pre><code class="language-python">from torchtitan_npu_recipes.models.deepseek_v4 import deepseek_v4_flash_cpt_4k_a5
+
+
+def deepseek_v4_flash_cpt_4k_a5_mxfp8():
+    config = deepseek_v4_flash_cpt_4k_a5()
+    config.extension.quantization.all_to_all_quant_format = &quot;mxfp8&quot;
+    return config
+</code></pre>
+<p>启用条件</p>
+<ul>
+<li>模型的 routed experts 统一使用 DeepEP。converter 自动选择 MXFP8 CANN DeepEP，已有的 <code>asc_deepep</code> override 可保留。其他 dispatcher 或混用 dispatcher 家族时，转换报错。</li>
+<li>设置 <code>enable_quantized_training=True</code>，<code>recipe</code> 为 <code>all_block_fp8</code> 或 <code>mix</code>（两者都预量化 routed experts）。专家的 <code>w13</code> 和 <code>w2</code> 须使用相同的 E4M3 激活量化配置，块大小为 32。</li>
+<li>使用 eager 训练和 <code>expert_parallel_degree &gt; 1</code>。<code>num_max_tokens_per_rank</code> 须覆盖每个 EP rank 的输入 token 数。CANN wheel 须支持普通和 cached 两种 <code>(qdata, scale)</code> dispatch。</li>
+</ul>
+<p>dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 <code>Installed torchao-npu MXFP8 communication on N dispatcher node(s)</code> 的 <code>N &gt; 0</code> 表示已完成 dispatcher 配置替换。</p>
 <h2 id="_5">配置与生效检查</h2>
-<p>以下字段均位于 <code>--extension.quantization</code> 下，表中省略公共前缀：</p>
+<p>以下字段均位于 <code>--extension.quantization</code> 下，表中省略公共前缀。EP 通信量化的 Python 字段见 <a href="#moe-专家激活-mxfp8-通信">MoE 专家激活 MXFP8 通信</a>。</p>
 <table>
 <thead>
 <tr>
@@ -490,6 +515,11 @@ attention 等 dense 权重仍使用 FP8。专家在 <code>[E, N, K]</code> 布�
 <td><code>fsdp-prequantize-fqns</code></td>
 <td><code>None</code></td>
 <td>预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 <code>.attention.wq_b,.attention.wo_a</code>）；<code>None</code> 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 的 Block FP8 投影），显式空表与开关同开报 <code>ValueError</code>，命中但对齐失败的权重启动即报错</td>
+</tr>
+<tr>
+<td><code>all-to-all-quant-format</code></td>
+<td><code>None</code></td>
+<td>EP token 通信量化格式；<code>mxfp8</code> 仅支持 CANN DeepEP，需 <code>enable-quantized-training</code> 与 Block MX 专家配置</td>
 </tr>
 <tr>
 <td><code>kv-norm-quantization.format</code></td>
