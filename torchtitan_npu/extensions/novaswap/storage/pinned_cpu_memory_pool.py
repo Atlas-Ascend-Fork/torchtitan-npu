@@ -83,13 +83,14 @@ class PinnedCpuStorage:
     @classmethod
     def free(cls, tensor: torch.Tensor, *, owner: str | None = None) -> None:
         with cls._lock:
-            recorded_owner = cls._owners.pop(id(tensor), None)
+            recorded_owner = cls._owners.get(id(tensor))
             if recorded_owner is not None and owner != recorded_owner:
                 raise AssertionError("pinned CPU allocation released by a different tensor owner")
             if cls._pool_enabled_unlocked():
                 cls._get_pool_unlocked().free(tensor)
             else:
                 tensor.untyped_storage().resize_(0)
+            cls._owners.pop(id(tensor), None)
 
     @classmethod
     def shutdown(cls) -> None:
