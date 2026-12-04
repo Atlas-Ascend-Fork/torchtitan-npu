@@ -15,7 +15,6 @@ _CPP17_TRITON_RELEASES = frozenset({"3.2.1", "3.2.2", "3.2.2.post2", "3.6.0", "3
 _SMOKE_ROOT = Path(__file__).resolve().parent
 _DEFERRED_SMOKE_TESTS = frozenset(
     {
-        "anticipatory_routing/test_anticipatory_routing_smoke.py::test_loss_spike_rollback_and_route_replay",
         "sdc/test_sdc_smoke.py::test_compiled_controls_are_typed_without_installing_the_eager_wrapper",
         "sdc/test_sdc_smoke.py::test_invalid_compiled_sdc_business_config_is_rejected",
         "sdc/test_sdc_smoke.py::test_compiled_gradient_checks_real_bf16_gradients",

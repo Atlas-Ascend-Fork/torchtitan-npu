@@ -90,13 +90,26 @@ def _worker(folder):
     local_rank = int(os.environ["LOCAL_RANK"])
 
     from torchtitan.components.checkpointer import DATALOADER, LR_SCHEDULER, MODEL, OPTIMIZER, TRAIN_STATE
+    from torchtitan.components.data.types import TrainingMicrobatch
+    from torchtitan.components.optim import Optim
+    from torchtitan.models.common.activation import Sigmoid
+    from torchtitan.models.common.linear.hi_mid_lo_linear import HiMidLoLinear
     from torchtitan.models.common.moe import TokenChoiceTopKRouter
 
     from torchtitan_npu.extensions.experiment.anticipatory_routing.cache import RoutingMode
     from torchtitan_npu.extensions.experiment.anticipatory_routing.config import AnticipatoryRoutingConfig
     from torchtitan_npu.extensions.experiment.anticipatory_routing.detector import LossSpikeDetector
     from torchtitan_npu.extensions.experiment.anticipatory_routing.schedule import AnticipatorySchedule, Phase
-    from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+    from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx, TrainingEngineEx
+
+    class Microbatch(TrainingMicrobatch):
+        def __init__(self, inputs, labels):
+            self.inputs, self.labels = inputs, labels
+            self.loss_token_counts = torch.tensor(1)
+            self.routing_token_counts = torch.tensor([1])
+
+        def as_input_dict(self):
+            return {"input": self.inputs, "labels": self.labels}
 
     class Loader:
         def __init__(self):
@@ -112,7 +125,7 @@ def _worker(folder):
                 if rank == 0 and index in (10, 11) and index not in self.injected:
                     target = 1
                     self.injected.add(index)
-                yield {"input": inputs, "num_valid_tokens": 1}, torch.tensor([[target]])
+                yield Microbatch(inputs, torch.tensor([[target]]))
 
         def state_dict(self):
             return {"position": self.position}
@@ -126,13 +139,15 @@ def _worker(folder):
             super().__init__()
             self.routers = torch.nn.ModuleList()
             for _ in range(2):
-                router = TokenChoiceTopKRouter.__new__(TokenChoiceTopKRouter)
-                torch.nn.Module.__init__(router)
+                router = TokenChoiceTopKRouter.Config(
+                    num_experts=2,
+                    top_k=1,
+                    gate=HiMidLoLinear.Config(in_features=2, out_features=2),
+                    score_func=Sigmoid.Config(),
+                    route_norm=False,
+                    route_scale=1.0,
+                ).build()
                 router.gate = torch.nn.Identity()
-                router.score_func = "sigmoid"
-                router.num_experts, router.top_k = 2, 1
-                router.num_expert_groups = None
-                router.route_norm, router.route_scale = False, 1.0
                 self.routers.append(router)
             self.experts = torch.nn.Parameter(torch.tensor([[4.0, -4.0], [3.0, -3.0]]))
             self.register_buffer("counter", torch.zeros(()))
@@ -141,19 +156,19 @@ def _worker(folder):
             self.trained = []
 
         def preprocess_inputs(self, batch, **kwargs):
-            return batch["input"], batch["labels"], {}
+            return batch["input"], batch["labels"], {}, {}
 
         def forward(self, x):
             self.counter.add_(1)
             index = int(x[0, 0, 0].item()) - 1
             output = 0
             for layer, router in enumerate(self.routers):
-                cache = router._anticipatory_cache
+                cache = schedule.cache
                 choice = (index + layer + rank) % 2
                 if cache.mode is RoutingMode.REPLAY:
                     choice = 1 - choice  # Force live top-k to disagree with captured IDs.
                 logits = torch.tensor([[[5.0, 0.0] if choice == 0 else [0.0, 5.0]]], device=x.device)
-                scores, ids, _ = router(logits)
+                scores, ids, _ = router(logits.reshape(-1, 2))
                 key = (index, layer)
                 if cache.mode is RoutingMode.CAPTURE:
                     self.recorded[key] = (x.detach().cpu().clone(), ids.detach().cpu().clone())
@@ -166,59 +181,79 @@ def _worker(folder):
                 output = output + (self.experts[ids] * scores.unsqueeze(-1)).sum(-2)
             if torch.is_grad_enabled():
                 self.trained.append((index, cache.mode))
-            return output / 2
+            return (output / 2).unsqueeze(0)
 
     class Scheduler(torch.optim.lr_scheduler.StepLR):
         def get_metrics(self):
             return {"lr": self.get_last_lr()[0]}
 
     trainer = object.__new__(TrainerEx)
-    trainer.device = torch.device(f"npu:{local_rank}")
-    trainer.step = trainer.ntokens_seen = 0
-    model = Model().to(trainer.device)
-    trainer.model_parts = [model]
+    runtime = trainer.engine = object.__new__(TrainingEngineEx)
+    runtime.device = torch.device(f"npu:{local_rank}")
+    runtime.num_completed_steps = runtime.ntokens_seen = 0
+    model = Model().to(runtime.device)
+    runtime.model_parts = [model]
     trainer.dataloader = Loader()
-    trainer.gradient_accumulation_steps = 2
+    trainer.gradient_accumulation_steps = runtime.num_accumulation_steps = 2
     trainer.num_pp_microbatches = 1
-    trainer.config = SimpleNamespace(
+    trainer.config = runtime.config = SimpleNamespace(
         anticipatory=AnticipatoryRoutingConfig(
             enable=True,
             delay_steps=2,
             active_steps=2,
             detector=LossSpikeDetector.Config(warmup_steps=4),
         ),
-        training=SimpleNamespace(steps=10, disable_cuda_graphs=True, max_norm=100.0),
-        checkpoint=SimpleNamespace(interval=2, keep_latest_k=0),
+        training=SimpleNamespace(
+            steps=10,
+            disable_cuda_graphs=True,
+            max_context_length=1,
+            num_tokens_per_microbatch_per_dp_rank=1,
+            preprocess_microbatch_groups_lazily=False,
+        ),
+        checkpointer=SimpleNamespace(interval=2, keep_latest_k=0),
         parallelism=SimpleNamespace(),
+        debug=SimpleNamespace(spmd_typechecking=False),
+        optim=Optim.Config(max_norm=100.0),
     )
-    trainer.parallel_dims = SimpleNamespace(
+    runtime.parallelism_context = SimpleNamespace(
         pp_enabled=False,
         dp_enabled=False,
         ep_enabled=False,
         dp_cp_enabled=False,
+        dp_replicate_enabled=False,
+        cp=1,
         get_optional_mesh=lambda name: None,
+        activate_spmd=lambda **kwargs: nullcontext(),
     )
     trainer.metrics_processor = SimpleNamespace(
+        step_last_log=-1,
         ntokens_since_last_log=0,
         data_loading_times=[],
         should_log=lambda step: False,
     )
-    trainer.train_context = nullcontext
-    trainer.sdc_replayer = None
-    trainer._sdc = SimpleNamespace(finalize_sdc_step=lambda: None)
-    trainer.optimizers = torch.optim.SGD(model.parameters(), lr=1e-4, momentum=0.9)
-    trainer.lr_schedulers = Scheduler(trainer.optimizers, step_size=1, gamma=0.99)
-
-    def process(inputs, labels):
-        trainer.ntokens_seen += labels.numel()
-        return inputs["input"], labels, {}
-
-    trainer.post_dataloading_process = process
-    trainer.loss_fn = lambda pred, labels, count, **kwargs: (
-        F.cross_entropy(pred.flatten(0, 1), labels.flatten(), reduction="sum") / count,
-        None,
+    runtime.sdc_replayer = runtime._sdc = None
+    runtime.garbage_collector = SimpleNamespace(run=lambda step: None)
+    runtime._cuda_graph_per_microbatch_group_enabled = False
+    runtime.max_num_documents = None
+    runtime.preprocess_inputs_kwargs = {}
+    runtime._run_forward_backward = lambda groups, tokens: runtime._forward_backward_body(
+        groups, tokens, defer_fsdp_gradient_reduction=False
     )
-    trainer.fwd_bwd_fn = trainer._forward_backward_body
+    optim = runtime.optim = object.__new__(Optim)
+    optim.config = trainer.config.optim
+    optim.parallelism_context = runtime.parallelism_context
+    optim.parameters = list(model.parameters())
+    optim.pp_has_last_stage = True
+    optim.optimizers = torch.optim.SGD(optim.parameters, lr=1e-4, momentum=0.9)
+    optim.lr_schedulers = Scheduler(optim.optimizers, step_size=1, gamma=0.99)
+    optim.ema = None
+    optim._is_first_step_call = True
+    optim.gradient_clipper = optim.config.gradient_clipper.build()
+    optim._run_update = optim._update
+    runtime.loss_fn = lambda pred, labels, *, global_loss_token_counts: (
+        F.cross_entropy(pred.flatten(0, 1), labels.flatten(), reduction="sum") / global_loss_token_counts,
+        {},
+    )
 
     class DiskCheckpoint:
         """DCP adapter with upstream flat model keys and resumable training state."""
@@ -239,10 +274,10 @@ def _worker(folder):
             state = dict(model.state_dict())
             state.update(
                 {
-                    OPTIMIZER: trainer.optimizers.state_dict(),
-                    LR_SCHEDULER: trainer.lr_schedulers.state_dict(),
+                    OPTIMIZER: runtime.optim.optimizers.state_dict(),
+                    LR_SCHEDULER: runtime.optim.lr_schedulers.state_dict(),
                     DATALOADER: trainer.dataloader.state_dict(),
-                    TRAIN_STATE: trainer.state_dict(),
+                    TRAIN_STATE: {"step": runtime.num_completed_steps, "ntokens_seen": runtime.ntokens_seen},
                 }
             )
             return state
@@ -256,43 +291,44 @@ def _worker(folder):
             state = deepcopy(self.payload())
             dcp.load(state, checkpoint_id=str(Path(folder) / f"step-{step}"))
             model.load_state_dict({key: state[key] for key in model.state_dict()})
-            trainer.optimizers.load_state_dict(state[OPTIMIZER])
-            trainer.lr_schedulers.load_state_dict(state[LR_SCHEDULER])
+            runtime.optim.optimizers.load_state_dict(state[OPTIMIZER])
+            runtime.optim.lr_schedulers.load_state_dict(state[LR_SCHEDULER])
             trainer.dataloader.load_state_dict(state[DATALOADER])
-            trainer.load_state_dict(state[TRAIN_STATE])
+            runtime.num_completed_steps = state[TRAIN_STATE]["step"]
+            runtime.ntokens_seen = state[TRAIN_STATE]["ntokens_seen"]
             torch.testing.assert_close(self.payload(), state, rtol=0, atol=0)
             self.loaded.append(step)
             return True
 
-    trainer.checkpointer = DiskCheckpoint()
+    runtime.checkpointer = DiskCheckpoint()
     trainer.anticipatory_schedule = AnticipatorySchedule(trainer)
+    runtime.anticipatory_schedule = trainer.anticipatory_schedule
     engine, schedule = trainer.anticipatory_schedule.engine, trainer.anticipatory_schedule
-    stream = trainer.batch_generator(trainer.dataloader)
+    stream = trainer.microbatch_generator(trainer.dataloader)
     transitions, blocked = [], []
     for _ in range(14):  # Bounded even if rollback regresses into a loop.
-        if trainer.step >= 10:
+        if runtime.num_completed_steps >= 10:
             break
-        trainer.step += 1
         trainer.train_step(stream)
-        transitions.append((trainer.step, schedule.phase, len(schedule._queue)))
-        if trainer.step == 4 and trainer.checkpointer.loaded:
+        transitions.append((runtime.num_completed_steps, schedule.phase, len(schedule._queue)))
+        if runtime.num_completed_steps == 4 and runtime.checkpointer.loaded:
             assert model.counter.item() == 8  # WARMUP buffer changes were restored.
-            assert trainer.ntokens_seen == 8
-            assert trainer.lr_schedulers.last_epoch == 4
+            assert runtime.ntokens_seen == 8
+            assert runtime.optim.lr_schedulers.last_epoch == 4
             assert trainer.dataloader.position == 12
             for entry in schedule._queue:
-                assert all(labels.device.type == "cpu" for _, labels in entry.microbatches)
+                assert all(batch.labels.device.type == "cpu" for batch in entry.microbatches)
                 assert all(ids.device.type == "npu" for slot in entry.slots for ids in slot.values())
         if engine.suppress_checkpoint_saves:
-            assert not trainer.checkpointer.save(trainer.step)
-            blocked.append(trainer.step)
-        elif trainer.step % 2 == 0:
-            assert trainer.checkpointer.save(trainer.step, last_step=trainer.step == 10)
+            assert not runtime.checkpointer.save(runtime.num_completed_steps)
+            blocked.append(runtime.num_completed_steps)
+        elif runtime.num_completed_steps % 2 == 0:
+            assert runtime.checkpointer.save(runtime.num_completed_steps, last_step=runtime.num_completed_steps == 10)
 
     torch.npu.synchronize()
-    assert trainer.step == 10
-    assert trainer.checkpointer.loaded == [4]
-    assert trainer.checkpointer.saved == [2, 4, 8, 10]
+    assert runtime.num_completed_steps == 10
+    assert runtime.checkpointer.loaded == [4]
+    assert runtime.checkpointer.saved == [2, 4, 8, 10]
     assert blocked == [4, 5, 6, 7]
     assert transitions[5:10] == [
         (4, Phase.ACTIVE, 2),
@@ -305,8 +341,8 @@ def _worker(folder):
     assert [mode for _, mode in model.trained[12:]] == [RoutingMode.REPLAY] * 8 + [RoutingMode.OFF] * 4
     assert model.replayed == [(i, layer) for i in range(8, 16) for layer in range(2)]
     assert len(model.recorded) == len(model.replayed)
-    assert model.counter.item() == trainer.ntokens_seen == 20
-    assert trainer.lr_schedulers.last_epoch == 10
+    assert model.counter.item() == runtime.ntokens_seen == 20
+    assert runtime.optim.lr_schedulers.last_epoch == 10
     assert schedule._num_rollbacks == 1 and not schedule._queue
     assert schedule.cache.mode is RoutingMode.OFF
     assert not engine.failed and not engine.suppress_checkpoint_saves

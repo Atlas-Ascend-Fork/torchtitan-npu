@@ -24,7 +24,7 @@ from torchtitan_npu.extensions.experiment.anticipatory_routing.cache import Rout
 from torchtitan_npu.extensions.experiment.anticipatory_routing.config import AnticipatoryRoutingConfig
 from torchtitan_npu.extensions.experiment.anticipatory_routing.router import build_routing_cache
 from torchtitan_npu.extensions.experiment.anticipatory_routing.schedule import AnticipatorySchedule, Phase
-from torchtitan_npu.extensions.torchtitan.trainer import TrainingEngineEx, TrainerEx
+from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx, TrainingEngineEx
 
 
 class Scheduler(torch.optim.lr_scheduler.StepLR):
@@ -36,7 +36,8 @@ class Microbatch(TrainingMicrobatch):
     def __init__(self, inputs, labels, num_valid_tokens=1):
         self.inputs = inputs
         self.labels = labels
-        self.num_valid_tokens = num_valid_tokens
+        self.loss_token_counts = torch.tensor(num_valid_tokens)
+        self.routing_token_counts = torch.tensor([num_valid_tokens])
 
     def as_input_dict(self):
         return {**self.inputs, "labels": self.labels}
@@ -89,7 +90,7 @@ class Model(nn.Module):
         self.register_buffer("counter", torch.tensor(0.0))
 
     def preprocess_inputs(self, batch, **kwargs):
-        return batch["input"], batch["labels"], {}
+        return batch["input"], batch["labels"], {}, {}
 
     def forward(self, x):
         self.counter.add_(1)
@@ -102,7 +103,7 @@ def test_forward_only_preserves_batch_and_forwards_model_metadata():
 
     class ForwardModel(nn.Module):
         def preprocess_inputs(self, batch, **kwargs):
-            return batch.pop("input"), batch.pop("labels"), batch
+            return batch.pop("input"), batch.pop("labels"), batch, {}
 
         def forward(self, inputs, *, positions):
             self.seen = (inputs, positions)
@@ -112,7 +113,7 @@ def test_forward_only_preserves_batch_and_forwards_model_metadata():
     engine.runtime = make_runtime(model)
     inputs, positions, labels = torch.tensor([1]), torch.tensor([2]), torch.tensor([3])
     batch = Microbatch({"input": inputs, "positions": positions, "num_valid_tokens": 1}, labels)
-    engine.forward_only_microbatch(batch)
+    engine.forward_only_microbatch(batch, global_routing_token_counts=torch.tensor([1]))
     torch.testing.assert_close(model.seen, (inputs, positions))
     assert batch.inputs["num_valid_tokens"] == 1
     assert set(batch.inputs) == {"input", "positions", "num_valid_tokens"}
@@ -132,6 +133,7 @@ def make_trainer(monkeypatch, *, delay=2, active=3, size=40, steps=10, device="c
         training=SimpleNamespace(
             steps=steps,
             disable_cuda_graphs=True,
+            preprocess_microbatch_groups_lazily=False,
             max_context_length=1,
             num_tokens_per_microbatch_per_dp_rank=1,
         ),
@@ -153,11 +155,16 @@ def make_trainer(monkeypatch, *, delay=2, active=3, size=40, steps=10, device="c
         activate_spmd=lambda **kwargs: nullcontext(),
     )
     trainer.metrics_processor = SimpleNamespace(
-        ntokens_since_last_log=0, data_loading_times=[], should_log=lambda step: False
+        ntokens_since_last_log=0,
+        data_loading_times=[],
+        should_log=lambda step: False,
+        step_last_log=-1,
+        reset=lambda: None,
     )
     runtime.sdc_replayer = None
     runtime._sdc = None
-    runtime.gc_handler = SimpleNamespace(run=lambda step: None)
+    runtime._cuda_graph_per_microbatch_group_enabled = False
+    runtime.garbage_collector = SimpleNamespace(run=lambda step: None)
     runtime.max_num_documents = None
     runtime.preprocess_inputs_kwargs = {}
     runtime._run_forward_backward = lambda groups, tokens: runtime._forward_backward_body(
@@ -172,6 +179,9 @@ def make_trainer(monkeypatch, *, delay=2, active=3, size=40, steps=10, device="c
     optim.optimizers = torch.optim.SGD(optim.parameters, lr=0.001, momentum=0.9, foreach=False, fused=False)
     optim.lr_schedulers = Scheduler(optim.optimizers, step_size=1, gamma=0.9)
     optim.ema = None
+    # CPU fixture bypasses the accelerator cache warmup but retains real updates.
+    optim._is_first_step_call = False
+    optim.gradient_clipper = optim.config.gradient_clipper.build()
     optim._run_update = optim._update
     saves = []
 
@@ -188,9 +198,9 @@ def make_trainer(monkeypatch, *, delay=2, active=3, size=40, steps=10, device="c
     cache = trainer.anticipatory_schedule.cache
     trained = []
 
-    def loss_fn(prediction, labels, *, global_valid_tokens):
+    def loss_fn(prediction, labels, *, global_loss_token_counts):
         trained.append((runtime.num_completed_steps + 1, int(labels.item()), cache.mode))
-        return prediction.square().sum() / global_valid_tokens, {}
+        return prediction.square().sum() / global_loss_token_counts, {}
 
     runtime.loss_fn = loss_fn
     return trainer, trained
@@ -481,7 +491,7 @@ def test_recording_failure_resets_routing_before_next_forward(monkeypatch, stage
     model = trainer.engine.model_parts[0]
     batch = Microbatch({"input": torch.ones(1, 1, 2)}, torch.zeros(1))
     if stage != "initialization":
-        engine.initialize_routing(cache, batch)
+        engine.initialize_routing(cache, batch, global_routing_token_counts=torch.tensor([1]))
     before = deepcopy(model.state_dict())
     failure = RuntimeError("injected recording failure")
 
@@ -496,7 +506,7 @@ def test_recording_failure_resets_routing_before_next_forward(monkeypatch, stage
     try:
         with pytest.raises(RuntimeError) as caught:
             if stage == "initialization":
-                engine.initialize_routing(cache, batch)
+                engine.initialize_routing(cache, batch, global_routing_token_counts=torch.tensor([1]))
             else:
                 schedule._prefetch_and_capture(schedule.data)
     finally:
@@ -663,7 +673,7 @@ def test_compiled_routes_share_graphs_across_layers_modes_and_microbatches(
             self.layers = nn.ModuleList([checkpoint_wrapper(Block()) if full_ac else Block() for _ in range(40)])
 
         def preprocess_inputs(self, batch, **kwargs):
-            return batch["input"], batch["labels"], {}
+            return batch["input"], batch["labels"], {}, {}
 
         def forward(self, x):
             for layer in self.layers:
@@ -695,7 +705,9 @@ def test_compiled_routes_share_graphs_across_layers_modes_and_microbatches(
     def update(module, routing, inputs, slots=None, index=0):
         module.zero_grad(set_to_none=True)
         inputs = inputs.detach().clone().requires_grad_()
-        make_engine(module).initialize_routing(routing, Microbatch({"input": inputs}, torch.zeros(1)))
+        make_engine(module).initialize_routing(
+            routing, Microbatch({"input": inputs}, torch.zeros(1)), global_routing_token_counts=torch.tensor([1])
+        )
         try:
             routing.begin_training(slots)
             routing.select(index)
@@ -723,7 +735,9 @@ def test_compiled_routes_share_graphs_across_layers_modes_and_microbatches(
         slot = {}
         try:
             cache.begin_capture(slot)
-            engine.forward_only_microbatch(Microbatch({"input": inputs}, torch.zeros(1)))
+            engine.forward_only_microbatch(
+                Microbatch({"input": inputs}, torch.zeros(1)), global_routing_token_counts=torch.tensor([1])
+            )
             cache.save_captured_routes()
         finally:
             cache.reset()
@@ -732,7 +746,9 @@ def test_compiled_routes_share_graphs_across_layers_modes_and_microbatches(
         expected = {}
         try:
             reference_cache.begin_capture(expected)
-            make_engine(reference).forward_only_microbatch(Microbatch({"input": inputs}, torch.zeros(1)))
+            make_engine(reference).forward_only_microbatch(
+                Microbatch({"input": inputs}, torch.zeros(1)), global_routing_token_counts=torch.tensor([1])
+            )
             reference_cache.save_captured_routes()
         finally:
             reference_cache.reset()
@@ -748,7 +764,9 @@ def test_compiled_routes_share_graphs_across_layers_modes_and_microbatches(
         first = torch.tensor([[[2.0, -2.0]]], device=device)
         second = first.flip(-1)
         before = deepcopy(model.state_dict())
-        make_engine(model).initialize_routing(cache, Microbatch({"input": first}, torch.zeros(1)))
+        make_engine(model).initialize_routing(
+            cache, Microbatch({"input": first}, torch.zeros(1)), global_routing_token_counts=torch.tensor([1])
+        )
         torch.testing.assert_close(model.state_dict(), before, rtol=0, atol=0)
         assert not graphs  # Shape initialization is isolated, eager and runs only once.
         compare_update(first)
@@ -844,11 +862,11 @@ def test_capture_compile_failure_preserves_upstream_entry_and_state():
     rng = torch.get_rng_state().clone()
     slot = {}
     try:
-        engine.initialize_routing(cache, batch)
+        engine.initialize_routing(cache, batch, global_routing_token_counts=torch.tensor([1]))
         with pytest.raises(RuntimeError, match="capture compiler failed"):
             try:
                 cache.begin_capture(slot)
-                engine.forward_only_microbatch(batch)
+                engine.forward_only_microbatch(batch, global_routing_token_counts=torch.tensor([1]))
                 cache.save_captured_routes()
             finally:
                 cache.reset()
@@ -885,11 +903,11 @@ def test_compiled_capture_preserves_hooks_and_rng():
     rng = torch.get_rng_state().clone()
     before = deepcopy(model.state_dict())
     try:
-        engine.initialize_routing(cache, batch)
+        engine.initialize_routing(cache, batch, global_routing_token_counts=torch.tensor([1]))
         slot = {}
         try:
             cache.begin_capture(slot)
-            engine.forward_only_microbatch(batch)
+            engine.forward_only_microbatch(batch, global_routing_token_counts=torch.tensor([1]))
             cache.save_captured_routes()
         finally:
             cache.reset()
@@ -993,13 +1011,13 @@ def test_compiled_capture_keeps_disabled_hooks_outside_graph(monkeypatch, full_a
     batch = Microbatch({"input": torch.tensor([[[2.0, -2.0]]])}, torch.zeros(1))
     before = deepcopy(model.state_dict())
     try:
-        engine.initialize_routing(cache, batch)
+        engine.initialize_routing(cache, batch, global_routing_token_counts=torch.tensor([1]))
         events.clear()
         for _ in range(2):
             slot = {}
             try:
                 cache.begin_capture(slot)
-                engine.forward_only_microbatch(batch)
+                engine.forward_only_microbatch(batch, global_routing_token_counts=torch.tensor([1]))
                 cache.save_captured_routes()
             finally:
                 cache.reset()
@@ -1016,3 +1034,59 @@ def test_compiled_capture_keeps_disabled_hooks_outside_graph(monkeypatch, full_a
         assert all(parameter.grad is not None for parameter in model.parameters())
     finally:
         torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dp_enabled", [False, True], ids=["local", "dp-reduced"])
+def test_step_routing_counts_reach_recording_and_replay(monkeypatch, dp_enabled):
+    from torchtitan_npu.extensions.experiment.anticipatory_routing import engine as engine_module
+
+    trainer, _ = make_trainer(monkeypatch)
+    schedule = trainer.anticipatory_schedule
+    runtime = trainer.engine
+    batches = [
+        Microbatch({"input": torch.tensor([[[1.0, 0.0]]])}, torch.tensor([[0]]), 2),
+        Microbatch({"input": torch.tensor([[[2.0, 0.0]]])}, torch.tensor([[1]]), 3),
+    ]
+    batches[0].routing_token_counts = torch.tensor([2, 1])
+    batches[1].routing_token_counts = torch.tensor([3, 2])
+    original_counts = [batch.routing_token_counts.clone() for batch in batches]
+    expected = torch.tensor([12, 7] if dp_enabled else [5, 3])
+    reductions = []
+    mesh = object()
+    runtime.parallelism_context.dp_enabled = dp_enabled
+    runtime.parallelism_context.get_mesh = lambda name: mesh if name == "dp" else None
+
+    def sum_counts(value, actual_mesh):
+        # Isolate the distributed transport, checking local counts at its boundary.
+        assert actual_mesh is mesh
+        reductions.append(value.clone())
+        if value.numel() == 2:
+            torch.testing.assert_close(value, torch.tensor([5, 3]))
+            return value + torch.tensor([7, 4])
+        torch.testing.assert_close(value, torch.tensor([5, 5, 3]))
+        return value + torch.tensor([7, 7, 4])
+
+    monkeypatch.setattr(engine_module.dist_utils, "dist_sum_tensor", sum_counts)
+    model = runtime.model_parts[0]
+    original_preprocess = model.preprocess_inputs
+    received = []
+
+    def preprocess(batch, **kwargs):
+        received.append(kwargs["global_routing_token_counts"].clone())
+        return original_preprocess(batch, **kwargs)
+
+    monkeypatch.setattr(model, "preprocess_inputs", preprocess)
+    monkeypatch.setattr(Loader, "__iter__", lambda self: iter(batches))
+    assert schedule._prefetch_and_capture(schedule.data)
+    capture_calls = len(received)
+    assert capture_calls == 3  # Initialization and two recorded microbatches.
+    run_step(trainer)
+    assert len(received) == capture_calls + 2
+    for counts in received:
+        torch.testing.assert_close(counts, expected)
+    for batch, original in zip(batches, original_counts, strict=True):
+        torch.testing.assert_close(batch.routing_token_counts, original)
+    assert len(reductions) == (2 if dp_enabled else 0)
+    # Both losses use the step denominator, not each microbatch's count.
+    assert schedule.engine.last_global_loss == pytest.approx(5 / (12 if dp_enabled else 5))
+    assert not schedule._queue and schedule.phase is Phase.NORMAL
