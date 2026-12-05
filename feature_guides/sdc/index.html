@@ -179,7 +179,7 @@ Eager 模式通过 torch-npu 原生环境变量启用，Compile 模式通过 <co
 <p>本文说明通过 <code>config.sdc</code> 或 torch-npu 原生开关启用的 NPU SDC。
 上游重放一致性检查使用 <code>config.sdc_replayer</code>，通用用法与约束见<a href="https://github.com/pytorch/torchtitan/blob/dc3985ad4912f67f71d5a125f2fdf40144ec8354/torchtitan/observability/silent_data_corruption.md">上游说明</a>。
 该入口与本文的 <code>config.sdc</code> 检测开关及 torch-npu 原生 SDC 开关互斥。
-本仓通过临时 patch 将重放摘要按位视为 <code>int64</code> 兼容 NPU 比较，并对稀疏 buffer/梯度按 coalesced 顺序计算有序摘要（上游跟踪 <code>pytorch/torchtitan#6412</code>），不改其余重放流程；DeepSeek-V4.1 的 <code>HostEngramTable._pending_sparse_grad</code> 注册为 non-persistent buffer 后可自动参与重放恢复与摘要校验。</p>
+本仓通过临时 patch 将重放摘要按位视为 <code>int64</code> 兼容 NPU 比较，并对稀疏 buffer/梯度先 <code>coalesce()</code> 再合并哈希 <code>indices</code> 与 <code>values</code>（上游已合入 <code>pytorch/torchtitan#6412</code>，待升级依赖后删除），不改其余重放流程；DeepSeek-V4.1 的 <code>HostEngramTable._pending_sparse_grad</code> 注册为 non-persistent buffer 后可自动参与重放恢复与摘要校验。</p>
 <h2 id="_1">启动入口</h2>
 <p>首先两种模式都需要通过 <code>torchrun -m torchtitan_npu.train</code> 启动训练。
 该入口会在上游配置加载前安装 NPU 配置转换，使标准配置构造 <code>TrainerEx</code>
