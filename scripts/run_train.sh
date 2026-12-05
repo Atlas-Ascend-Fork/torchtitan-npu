@@ -38,6 +38,10 @@ time=$(date +%Y%m%d%H%M)
 logfile=${LOG_PREFIX:-${CONFIG}}_${time}.log
 mkdir -p logs
 
+# turbo:auto enables the in-repo affinity extension with automatic topology detection.
+# Set CPU_AFFINITY_CONF=1 to restore native torch_npu affinity behavior.
+export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,turbo:auto}"
+
 if [[ -n "${COMM_MODE}" ]]; then
     echo "Running with comm_mode=${COMM_MODE}"
     NGPU="${NGPU}" LOCAL_RANK=0 python3 -m "${TRAIN_FILE}" \
@@ -46,7 +50,6 @@ if [[ -n "${COMM_MODE}" ]]; then
 else
     PYTORCH_NPU_ALLOC_CONF="expandable_segments:True" \
     CUDA_DEVICE_MAX_CONNECTIONS=1 \
-    CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1}" \
     TASK_QUEUE_ENABLE=2 \
     HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-3600}" \
     STREAMS_PER_DEVICE=32 \

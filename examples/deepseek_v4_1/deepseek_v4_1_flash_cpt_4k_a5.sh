@@ -25,8 +25,6 @@ export ACL_DEVICE_SYNC_TIMEOUT="${ACL_DEVICE_SYNC_TIMEOUT:-2147480}"
 export HCCL_EVENT_TIMEOUT="${HCCL_EVENT_TIMEOUT:-2147480}"
 # Disable the HCCL watchdog for long checkpoint loading on the A5 setup.
 export HCCL_ASYNC_ERROR_HANDLING="${HCCL_ASYNC_ERROR_HANDLING:-0}"
-# Override this for the host topology reported by `npu-smi info -t topo`.
-export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu0:288-311,npu1:312-335,npu2:336-359,npu3:360-383,npu4:96-119,npu5:120-143,npu6:144-167,npu7:168-191}"
 
 # A5-only fused ops; USE_GOLDEN=1 keeps the pure reference list.
 # USE_TILELANG=1 swaps the mHC pre/post entries to the TileLang overrides

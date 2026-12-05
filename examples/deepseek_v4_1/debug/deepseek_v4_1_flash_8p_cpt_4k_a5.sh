@@ -22,10 +22,6 @@ else
     export CONFIG="${CONFIG:-deepseek_v4_1_flash_40layers_24experts_multimodal_deepep}"
 fi
 
-# Use the command line `npu-smi info -t topo` to query the CPU affinity of the
-# NPU cards for configuration.
-export CPU_AFFINITY_CONF="${CPU_AFFINITY_CONF:-1,npu0:288-311,npu1:312-335,npu2:336-359,npu3:360-383,npu4:96-119,npu5:120-143,npu6:144-167,npu7:168-191}"
-
 # A5-only fused ops; USE_GOLDEN=1 keeps the pure reference list.
 # USE_TILELANG=1 swaps the mHC pre/post entries to the TileLang overrides
 # (swiglu/sparse-attn keep the asc fused path; the PR730/731 tilelang swiglu

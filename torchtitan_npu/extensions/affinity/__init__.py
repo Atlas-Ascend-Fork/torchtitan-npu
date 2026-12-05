@@ -216,6 +216,19 @@ def _assist_region(info: TopologyInfo, npu_id: int | None, rank: int, world: int
     domain = domains.get(key)
     if domain and len(domains) == world:
         return domain
+    if domains and len(domains) != world:
+        logger.warning(
+            "[affinity] NPU-local domains=%d do not match local world=%d; "
+            "using rank-range fallback. Set ASCEND_RT_VISIBLE_DEVICES "
+            "to the visible devices for non-full-card runs.",
+            len(domains),
+            world,
+        )
+    elif domain is None:
+        logger.warning(
+            "[affinity] no NPU-local domain for device=%s; using rank-range fallback",
+            key,
+        )
     cores = sorted(info.usable)
     block = len(cores) // world
     if block < 1:
