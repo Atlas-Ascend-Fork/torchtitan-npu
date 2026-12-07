@@ -17,7 +17,7 @@
 | `baseline.metrics_file` | 可选完整指标 JSON 路径，相对路径从 run dir 解析，支持 `{run_dir}`；新运行须位于本次唯一 run 输出目录内。 |
 | `baseline.tensorboard_dir` | 可选 TensorBoard 路径，相对本次 run dir 解析，或使用 `{run_dir}`；新运行须位于该输出目录内，另提供有效配置与测量元数据。 |
 | `measurement` | `warmup_steps=10`、`measure_steps=10`；基线 `repeats=3`，中间候选 `trial_repeats=1`，最终 `final_repeats=3`。默认 `metric=log_tps_mean`、`log_tps_rank=0`；稳态得分为第 11–20 步打屏 tps 均值（resume 按 checkpoint step 偏移）。`mode=steady` 或 `end_to_end`；后者使用完整生命周期吞吐。`min_gain=0.02`、`max_cv=0.03`，初筛与最终阈值见测量约定。`min_repeats/max_repeats`、`paired/drift_control` 仅保存规划信息，不自动调度。 |
-| `profile` | 独立诊断命令 `argv`、配置变化 `config`、可选 `env`；启用原生 profiler 窗口和选定 rank，运行一次，不参与性能验收。 |
+| `profile` | 独立诊断命令 `argv`、配置变化 `config`、可选 `env`；启用原生 profiler 窗口和选定 rank，每次调用启动一次新的诊断，不参与性能验收。返回值中的 `profile_run` 是本次启动的运行 ID；只有这次运行采集到可用产物时 `complete` 才为 `true`，验收条件与 `collect` 相同。 |
 | `precision` | `mode` 取 `exact` 或 `tolerance`，两种模式都要求 `deterministic=true`。判定规则见[测量与精度](measurement-precision.md#精度验证)：`exact` 模式下所有候选与参考逐位一致；`tolerance` 模式下，声明 `numerical_change=true` 的候选按仓内精度对齐指南的数值近似阈值比较，其余候选仍要求逐位一致。 |
 | `precision.steps` | 可选精度对比 step ID 数组；默认等于测量窗口，按 checkpoint 后绝对 step 匹配。 |
 | `allowed_changes` | 可改变的有效配置键；环境变更写成 `env.NAME`。不能用此列表放行训练语义变化。model/loss/optimizer/scheduler/debug、global batch/sequence/steps、数据/tokenizer、初始 checkpoint 和 profiler 等保留配置仍禁止性能候选修改。锁定按配置键或整个分组匹配（如 `model_spec`、`loss`、`tokenizer`、`optimizer`、`lr_scheduler`、`debug`、`profiler`）；规则命中不到任何实际配置键时运行报错，不会静默放行。 |
@@ -40,7 +40,7 @@ SSH 容器可指定 `target.python` 和 `target.setup_argv`；后者是环境初
 
 `phase=staging_source` 期间目录可能尚不完整；仅在部署成功返回后继续导入检查和训练，不以目录存在作为 stage 完成依据。
 
-NPU 占用检查按 `npu-smi` 的 board/chip 与物理 ID 映射执行，双芯片板卡分别判断。`target.max_idle_memory_mb` 默认 1024；驱动空闲占用较高时依据同环境下已确认无训练进程的空闲快照配置阈值，并记录设备与宿主 PID 核实结果。显存低于阈值不能代替 PID 核查。
+NPU 占用检查按 `npu-smi` 的 board/chip 与物理 ID 映射执行，双芯片板卡分别判断。`target.max_idle_memory_mb` 默认 1024；驱动空闲占用较高时依据同环境下已确认无训练进程的空闲快照配置阈值，并记录设备与宿主 PID 核实结果。显存低于阈值不能代替 PID 核查。检查只读取进程表和命令行，不终止任何进程；目标设备被自动占位进程占用时返回 blocked，由调度器回收后再运行。
 
 期望配置至少覆盖 profiler 关闭、deterministic 和 warn_only、MoE force balance、steps、实际 batch、optimizer、数据、量化和编译等关键条件。`resolve` 展示期望配置并标注 `verified_at_runtime=false`，不启动训练或配置命令；`config_command` 在实际实验启动前执行，真实生效检查在 wrapper/指标加载阶段完成，不能把静态 resolve 写成运行配置已核实。
 
@@ -48,7 +48,7 @@ NPU 占用检查按 `npu-smi` 的 board/chip 与物理 ID 映射执行，双芯�
 
 ## 接入现有训练入口
 
-使用 `scripts/run_train.sh` 时设置 `TRAIN_FILE=tuner.training_entry`，把插件的 `scripts/` 加到 `PYTHONPATH`。CLI 为每次运行设置 `TUNER_RUN_DIR` 与 `TUNER_CONTRACT`，wrapper 在当前 NPU 进程内临时接入 ConfigManager/trainer/metrics hooks，不修改上游文件。配置应有 `metrics.log_freq=1`，训练至少覆盖 checkpoint 后预热与测量窗口。wrapper 强制将 dump、checkpoint 输出、TensorBoard 和 profile 放入独立 run dir，防止自动恢复上一重复结果；`checkpoint.initial_load_path` 保持锁定输入。wrapper 产出逐 rank 有效配置（在 trainer 构建完成、配置 override 生效之后采集）和未截断指标，CLI 在所有 rank 成功结束后聚合。
+使用 `scripts/run_train.sh` 时设置 `TRAIN_FILE=tuner.training_entry`，把插件的 `scripts/` 加到 `PYTHONPATH`。CLI 为每次运行设置 `TUNER_RUN_DIR` 与 `TUNER_CONTRACT`，wrapper 在当前 NPU 进程内临时接入 ConfigManager/trainer/metrics hooks，不修改上游文件。配置应有 `metrics.log_freq=1`，训练至少覆盖 checkpoint 后预热与测量窗口。wrapper 强制将 dump、checkpoint 输出、TensorBoard 和 profile 放入独立 run dir，防止自动恢复上一重复结果；`checkpoint.initial_load_path` 保持锁定输入。wrapper 产出逐 rank 有效配置和未截断指标，CLI 在所有 rank 成功结束后聚合。有效配置取解析阶段的配置，用于核对期望配置；trainer 构建后的运行时配置另存为 `runtime_config-rank*.json`，两者不同的键记录在 `runtime_changed_keys`，供复核框架派生和 override 的实际效果。
 
 当任务 env 显式设置 `TRAIN_FILE=tuner.training_entry` 时，CLI 默认将 `PET_LOG_DIR` 设为当前 run 输出目录下的 `torchrun`，最终值记录在 `execution_env`。显式指定的合法子目录保留；相对路径从当前 run 输出目录解析，展开后越界或执行主机上的符号链接越界均拒绝。其他 `TRAIN_FILE` 不自动设置或改写该变量。
 
@@ -99,9 +99,9 @@ TensorBoard 默认标签为 `loss_metrics/global_avg_loss`、`grad_norm`、`time
 - 必填 `id`、`hypothesis`、`evidence`（非空字符串列表）。
 - `measurement_stage`：默认 `screen`，运行 trial_repeats 次；最终集成设置 `final`、新 ID、`reference=baseline`，运行 final_repeats 次。必须提供完整组合配置/命令与源码，dependencies 不自动应用补丁。
 - `config`：相对 reference 的期望配置变化，键必须列入 allowed_changes；不会自动将键翻译成 launcher argv。需要同时给出能使变化生效的完整 `argv` 或 `env`。
-- `argv/env`：可选启动命令及环境。`argv` 必须保留基线的启动命令和全部参数，只能改变 `allowed_changes` 中已声明且未被锁定的配置项，改后的值须与候选 `config` 中的期望值一致，其余改动一律拒绝。env 变化需允许 `env.NAME`，最终 actual config 仍受校验。
+- `argv/env`：可选启动命令及环境。`argv` 与候选所继承的那次运行比较，没有 `reference` 时与基线比较：启动命令、子命令（如 `activation-checkpoint:selective`）和已有参数必须保留，只能改变 `allowed_changes` 中已声明且未被锁定的配置项，改后的值须与候选 `config` 中的期望值一致，其余改动一律拒绝；从父候选继承的参数不需要重新声明。命令行按 tyro 的写法解析：布尔取反写作 `--section.no-key`，多值参数的值依次跟在选项后面。env 变化需允许 `env.NAME`，最终 actual config 仍受校验。
 - `workload`：可选，只允许与 session 完全相同；`numerical_change=true` 需要 tolerance 精度设置。
-- `dependencies/conflicts`：候选 ID 列表；`reference`：可选已初筛或最终通过的运行组 ID，用于从当前组合构建下一项；final 固定为 baseline。
+- `dependencies/conflicts`：候选 ID 列表；`reference`：可选已初筛或最终通过的运行组 ID，用于从当前组合构建下一项；final 固定为 baseline。带 `reference` 的候选做两次精度检查：相对父候选只按本候选自己的 `numerical_change` 判定，相对原始 baseline 则按整条引用链中是否出现过数值变化判定。
 
 [候选示例](../examples/candidate.example.json) 展示声明与实际 argv 同时改变 dataloader 的方式。复杂代码候选的变更由 Agent 在可回退 worktree 内实施并记录源码指纹；CLI 不生成 patch。[最终集成示例](../examples/final-candidate.example.json) 展示 final 字段与完整配置；实际使用前替换全部任务值和依赖。
 
@@ -146,6 +146,8 @@ python .agents/plugins/model-training-tuner/scripts/tune.py extend-budget --sess
 `status` 可在协调器运行期间查询，不占 session 锁，也不启动或停止任务。返回各 rank 已观察 step、最近完整公共 step 的最大耗时、有效 token 和全局标量一致性，以及有限日志尾部。尚未观察全部 rank 或文件正在写入时不宣称完整 step；查询失败记录 inspection_error，不改变任务状态。`--record` 追加到 session 的 `progress.jsonl`，Agent 的假设、选择和结论另行记录。
 
 `resume` 校验存活进程及 session 状态，不重复启动已有任务；新实验由明确 `trial` 操作启动。`stop` 仅终止 PID/启动时间等身份仍匹配的本 session 进程组；不能使用名称匹配或 killall 清理服务器。`stop` 写入 `cancelled` 标记，`resume` 核对到没有活跃的本任务进程后才清除；若任务仍存活则保持停止状态。明确执行 `resume` 后可用 `trial` 继续同一不可变候选，已完成的重复不会重新启动。`compare` 不清除取消标记。
+
+身份文件缺失时，`resume` 按本次运行的输出目录查找本地 worker：仍在运行则保持未完成，确认不存在才解除占用，无法读取进程表时保持未知。`stop` 同样可以终止这类没有身份记录的本地 worker。
 
 基线补跑前先执行 `resume` 核实退出。`baseline --resume` 只接受与已有 session 完全相同的 task，补齐未完成的重复，不替换原始基线或失败记录。存在未核实的 worker 时仍拒绝启动。
 
