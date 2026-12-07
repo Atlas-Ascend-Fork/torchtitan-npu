@@ -140,8 +140,6 @@ def _apply_compile_v4_1(model, *, compile_config: CompileConfig) -> None:
             backend=compile_config.backend,
             fullgraph=fullgraph,
             dynamic=False,
-            # Heterogeneous blocks share CheckpointWrapper.forward and its Dynamo cache.
-            isolate_recompiles=compile_config.backend == "inductor" and force_balanced_moe,
         )
 
     logger.info(
