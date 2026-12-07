@@ -6,12 +6,16 @@
 import pytest
 import torch
 import torch_npu
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils.checkpoint import checkpoint
 from torchao.float8.float8_utils import compute_error
+from torchao_npu.ops.mx_ops import to_mx_then_grouped_mm
 from torchao_npu.quantization.quant_configs import (
     BlockMXQuantizeConfig,
     MXQuantizeConfig,
 )
 from torchao_npu.quantized_tensors import BlockMXTensor, DualAxisMXTensor, MXTensor
+from torchao_npu.quantized_tensors.grouped_mx_tensor import GroupedMXTensor
 
 # =========================================================================
 # Tests for mxfp4_fake_quantize (autograd.Function wrapper)
@@ -281,6 +285,36 @@ def test_to_mx_then_grouped_mm_backward(device, elem_dtype, sqnr_threshold):
     db_sqnr = compute_error(b.grad, b_ref.grad).item()
     assert da_sqnr > sqnr_threshold, f"dA SQNR {da_sqnr:.1f} dB below {sqnr_threshold} dB for {elem_dtype}"
     assert db_sqnr > sqnr_threshold, f"dB SQNR {db_sqnr:.1f} dB below {sqnr_threshold} dB for {elem_dtype}"
+
+
+def test_grouped_checkpoint_releases_weight_grad_quantization(monkeypatch):
+    activations = torch.ones(128, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.ones(2, 64, 128, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    group_list = _make_group_list(128, 2, "npu")
+    quantize = GroupedMXTensor.from_hp
+    tracked_calls = []
+
+    def track_storage(activation, offs, quant_config):
+        quantized = quantize(activation, offs, quant_config)
+        tracked_calls.append(
+            tuple(StorageWeakRef(tensor.untyped_storage()) for tensor in (quantized.qdata, quantized.scale))
+        )
+        return quantized
+
+    monkeypatch.setattr(GroupedMXTensor, "from_hp", staticmethod(track_storage))
+
+    def grouped_mm(act, expert_weight):
+        return to_mx_then_grouped_mm(act, expert_weight, group_list, MXQuantizeConfig(), MXQuantizeConfig())
+
+    out = checkpoint(grouped_mm, activations, weights, use_reentrant=False)
+
+    assert tracked_calls
+    assert all(storage.expired() for refs in tracked_calls for storage in refs)
+    torch.testing.assert_close(out, torch.full_like(out, 64), rtol=0, atol=0)
+
+    out.sum().backward()
+    torch.testing.assert_close(activations.grad, torch.full_like(activations, 128), rtol=0, atol=0)
+    torch.testing.assert_close(weights.grad, torch.full_like(weights, 64), rtol=0, atol=0)
 
 
 # =========================================================================

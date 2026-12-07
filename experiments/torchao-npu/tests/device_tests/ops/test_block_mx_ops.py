@@ -6,6 +6,8 @@
 import pytest
 import torch
 import torch_npu
+from torch.multiprocessing.reductions import StorageWeakRef
+from torch.utils.checkpoint import checkpoint
 from torchao.float8.float8_utils import compute_error
 from torchao_npu.ops.block_mx_ops import (
     to_block_mx_then_bmm,
@@ -22,6 +24,7 @@ from torchao_npu.quantization.quant_configs import (
 )
 from torchao_npu.quantization.quant_primitives.block_mx import block_mx_quantize
 from torchao_npu.quantized_tensors import DualAxisMXTensor, MXTensor
+from torchao_npu.quantized_tensors.grouped_mx_tensor import GroupedMXTensor
 
 # (shape, config_a, config_b, sqnr_threshold) cases shared by the forward and
 # gradient SQNR tests below.
@@ -347,6 +350,38 @@ def test_grouped_sqnr_gradients(shape, group_sizes, config_a, config_b, sqnr_thr
 
     sqnr_db = compute_error(weight_ref.grad.float(), weight_fp8.grad.float()).item()
     assert sqnr_db > sqnr_threshold, f"db SQNR too low: {sqnr_db:.2f} db"
+
+
+def test_grouped_checkpoint_releases_weight_grad_quantization(monkeypatch):
+    activations = torch.ones(128, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    weights = torch.ones(2, 128, 64, device="npu", dtype=torch.bfloat16, requires_grad=True)
+    group_list = _group_list_from_sizes([64, 64])
+    quantize = GroupedMXTensor.from_hp
+    tracked_calls = []
+
+    def track_storage(activation, offs, quant_config):
+        quantized = quantize(activation, offs, quant_config)
+        tracked_calls.append(
+            tuple(StorageWeakRef(tensor.untyped_storage()) for tensor in (quantized.qdata, quantized.scale))
+        )
+        return quantized
+
+    monkeypatch.setattr(GroupedMXTensor, "from_hp", staticmethod(track_storage))
+
+    def grouped_mm(act, expert_weight):
+        return to_block_mx_then_grouped_mm(
+            act, expert_weight.transpose(-1, -2), group_list, MXQuantizeConfig(), BlockMXQuantizeConfig()
+        )
+
+    out = checkpoint(grouped_mm, activations, weights, use_reentrant=False)
+
+    assert tracked_calls
+    assert all(storage.expired() for refs in tracked_calls for storage in refs)
+    torch.testing.assert_close(out, torch.full_like(out, 64), rtol=0, atol=0)
+
+    out.sum().backward()
+    torch.testing.assert_close(activations.grad, torch.full_like(activations, 128), rtol=0, atol=0)
+    torch.testing.assert_close(weights.grad, torch.full_like(weights, 64), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
