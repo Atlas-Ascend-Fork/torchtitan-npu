@@ -153,7 +153,6 @@ class Attention(v4_attention.DeepSeekV4Attention):
             )
 
         num_tokens = x.size(0)
-        rd = self.rope_head_dim
 
         qr = self.wq_a(x)
         # q_norm reads the wq_a projection output with bare ops.
@@ -166,17 +165,14 @@ class Attention(v4_attention.DeepSeekV4Attention):
         # The rescale reads the wq_b projection output with bare ops.
         remat.recompute_needs_tensor(q)
         q = self.q_b_norm(q)
-        q_nope, q_rope = torch.split(q, [self.head_dim - rd, rd], dim=-1)
 
         kv = self.wkv(x)
         # kv_norm reads the wkv projection output with bare ops.
         remat.recompute_needs_tensor(kv)
         kv = self.kv_norm(kv)
-        kv_nope, kv_rope = torch.split(kv, [self.head_dim - rd, rd], dim=-1)
 
-        q_rope, kv_rope = self.rope(q_rope, kv_rope.unsqueeze(1), positions)
-        q = torch.cat([q_nope, q_rope], dim=-1)
-        kv = torch.cat([kv_nope, kv_rope.squeeze(1)], dim=-1)
+        q, kv = self.rope(q, kv.unsqueeze(1), positions)
+        kv = kv.squeeze(1)
 
         cmp_k = topk_indices = topk_scores = None
         if self.compress_ratio > 1 and hasattr(self, "indexer"):
@@ -220,9 +216,7 @@ class Attention(v4_attention.DeepSeekV4Attention):
                 attention_metadata=attention_metadata,
             )
 
-        o_nope, o_rope = torch.split(o, [self.head_dim - rd, rd], dim=-1)
-        o_rope = self.rope(o_rope, positions=positions, inverse=True)
-        o = torch.cat([o_nope, o_rope], dim=-1)
+        o = self.rope(o, positions=positions, inverse=True)
 
         with spmd.local():
             n_local_heads = o.shape[1]

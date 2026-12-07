@@ -6,6 +6,7 @@
 """V4 inner-indexer selection and SMLA contracts."""
 
 import copy
+import dataclasses
 import inspect
 from itertools import pairwise
 from types import SimpleNamespace
@@ -244,8 +245,13 @@ def test_attention_forward_and_gradients_match_upstream_with_dense_kernel(monkey
     config = _model_config()
     config.layers[1].attention.inner_attention.aux_loss = None
     original = copy.deepcopy(config.layers[layer_index].attention)
+    original.rope = dataclasses.replace(original.rope, split=0)
     if original.indexer is not None:
-        original.indexer = derive(original.indexer, reference_compressor.Indexer.Config)
+        original.indexer = derive(
+            original.indexer,
+            reference_compressor.Indexer.Config,
+            rope=dataclasses.replace(original.indexer.rope, split=0),
+        )
         original.inner_attention = derive(
             original.inner_attention, reference_attention.CompressedSparseAttention.Config
         )
@@ -272,6 +278,88 @@ def test_attention_forward_and_gradients_match_upstream_with_dense_kernel(monkey
         torch.tensor([0, segment_length, 2 * segment_length], dtype=torch.int32),
     )
     assert metadata.documents.max_k == segment_length
+    values = torch.randn(positions.numel(), 16, generator=generator) * 0.3
+    reference_input = values.clone().requires_grad_()
+    selected_input = values.clone().requires_grad_()
+    denominator = torch.tensor(positions.numel() - 2, dtype=torch.float32)
+
+    expected = reference(
+        reference_input, native_metadata, positions, aux_loss_denominator=denominator, padding_mask=padding
+    )
+    actual = selected(selected_input, metadata, positions, aux_loss_denominator=denominator, padding_mask=padding)
+    upstream = torch.randn(expected.shape, generator=generator)
+    (expected * upstream).sum().backward()
+    (actual * upstream).sum().backward()
+
+    torch.testing.assert_close(actual, expected, rtol=3e-5, atol=3e-6)
+    torch.testing.assert_close(selected_input.grad, reference_input.grad, rtol=2e-4, atol=2e-5)
+    expected_parameters = dict(reference.named_parameters())
+    for name, parameter in selected.named_parameters():
+        expected_grad = expected_parameters[name].grad
+        if expected_grad is None:
+            assert parameter.grad is None, name
+        else:
+            torch.testing.assert_close(parameter.grad, expected_grad, rtol=2e-4, atol=2e-5, msg=name)
+
+
+@pytest.mark.parametrize("layer_index", [0, 1, 2], ids=["swa", "csa", "hca"])
+def test_partial_rope_attention_matches_split_zero_workaround_reference(monkeypatch, layer_index):
+    from tests.unit_tests.rope_test_utils import register_cpu_kernels
+    from torchtitan_npu.override.common.rope import AscPartialComplexRoPE, WorkaroundComplexRoPE
+
+    register_cpu_kernels()
+    config = _model_config()
+    config.layers[1].attention.inner_attention.aux_loss = None
+    original = copy.deepcopy(config.layers[layer_index].attention)
+    original.rope = derive(original.rope, WorkaroundComplexRoPE.Config, split=0)
+    if original.indexer is not None:
+        original.indexer = derive(
+            original.indexer,
+            reference_compressor.Indexer.Config,
+            rope=derive(original.indexer.rope, WorkaroundComplexRoPE.Config, split=0),
+        )
+        original.inner_attention = derive(
+            original.inner_attention, reference_attention.CompressedSparseAttention.Config
+        )
+
+    apply_overrides(
+        OverrideConfig(
+            imports=[
+                "torchtitan_npu.override.deepseek_v4.common.rope_partial",
+                (
+                    "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+                    {
+                        "num_heads": 2,
+                        "head_dim": 8,
+                        "index_num_heads": 2,
+                        "index_head_dim": 8,
+                    },
+                ),
+            ]
+        ),
+        config,
+    )
+    selected_config = config.layers[layer_index].attention
+    monkeypatch.setattr(ascendc.AscSparseMLAMixin, "forward", _dense_kernel_oracle)
+    generator = torch.Generator().manual_seed(71)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(19)
+        reference = derive(original, reference_attention.DeepSeekV4Attention.Config).build()
+        reference.init_states()
+        selected = selected_config.build()
+        selected.init_states()
+        selected.load_state_dict(reference.state_dict())
+
+    assert type(selected.rope) is AscPartialComplexRoPE
+    if getattr(selected, "indexer", None) is not None:
+        assert type(selected.indexer.rope) is AscPartialComplexRoPE
+
+    segment_length = 128 if layer_index == 2 else 16
+    positions = torch.arange(segment_length).repeat(2)
+    padding = torch.zeros(positions.numel(), dtype=torch.bool)
+    padding[-2:] = True
+    metadata = selected_config.inner_attention.build_attention_metadata(positions, padding_mask=padding)
+    native_metadata = original.inner_attention.build_attention_metadata(positions, padding_mask=padding)
     values = torch.randn(positions.numel(), 16, generator=generator) * 0.3
     reference_input = values.clone().requires_grad_()
     selected_input = values.clone().requires_grad_()

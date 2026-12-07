@@ -356,8 +356,8 @@ class KVNormFakeQuantConverter(QuantizationConverter):
                 raise ValueError(
                     f"KV norm at {fqn!r} has an invalid nope span: head_dim={head_dim}, nope_head_dim={nope_head_dim}"
                 )
-            # Native attention and compression slice out the rotary span before
-            # invoking RoPE, so their RoPE config has no unrotated prefix.
+            # Compression and upstream reference attention slice out the rotary
+            # span before invoking RoPE, so their RoPE config keeps split == 0.
             pre_sliced_rope = split == 0 and isinstance(parent, (DeepSeekV4Attention.Config, Compressor.Config))
             if split != nope_head_dim and not pre_sliced_rope:
                 raise ValueError(

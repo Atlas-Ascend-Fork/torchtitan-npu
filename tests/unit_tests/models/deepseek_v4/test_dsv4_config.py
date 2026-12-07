@@ -73,14 +73,14 @@ def test_every_layer_uses_the_native_core_contract_the_overrides_target():
 def test_flash_rope_configs_rotate_the_native_sliced_tail():
     from torchtitan_npu.models.deepseek_v4 import build_model_config
 
-    model_config = build_model_config("deepseek_v4_flash", num_mtp_layers=0, parallelism=ParallelismConfig())
+    model_config = build_model_config("deepseek_v4_flash", num_mtp_layers=1, parallelism=ParallelismConfig())
     rd = 64
 
+    saw_csa = False
     for layer in model_config.layers:
         attn = layer.attention
-        # Native modules slice the rotary tail before invoking RoPE.
         assert attn.rope.dim == rd
-        assert getattr(attn.rope, "split", 0) == 0
+        assert getattr(attn.rope, "split", 0) == attn.head_dim - rd
         if attn.compress_ratio > 1:
             compressor = attn.compressor if attn.compress_ratio == 4 else attn.compressor_128
             assert compressor.rope.dim == rd
@@ -88,9 +88,14 @@ def test_flash_rope_configs_rotate_the_native_sliced_tail():
         if attn.compress_ratio == 4:
             indexer = attn.indexer
             assert indexer.rope.dim == rd
-            assert getattr(indexer.rope, "split", 0) == 0
-            return
-    raise AssertionError("flash spec must contain compress_ratio == 4 layers")
+            assert getattr(indexer.rope, "split", 0) == indexer.index_head_dim - rd
+            assert getattr(indexer.compressor.rope, "split", 0) == 0
+            saw_csa = True
+    assert saw_csa, "flash spec must contain compress_ratio == 4 layers"
+    assert model_config.mtp_layers
+    for mtp_layer in model_config.mtp_layers:
+        assert mtp_layer.attention.rope.dim == rd
+        assert getattr(mtp_layer.attention.rope, "split", 0) == mtp_layer.attention.head_dim - rd
 
 
 def test_dataloader_pads_documents_to_the_compression_alignment():

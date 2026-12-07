@@ -106,6 +106,10 @@ def _build_dsv4_layers(*, enable_sp: bool, enable_ep: bool, **kwargs):
         layer.attention = derive(
             layer.attention,
             Attention.Config,
+            rope=dataclasses.replace(
+                layer.attention.rope,
+                split=layer.attention.head_dim - layer.attention.rope_head_dim,  # pyrefly: ignore [unexpected-keyword]
+            ),
             q_b_norm=UnitScaleRMSNorm.Config(
                 normalized_shape=layer.attention.head_dim,
                 eps=layer.attention.norm_eps,
@@ -118,10 +122,15 @@ def _build_dsv4_layers(*, enable_sp: bool, enable_ep: bool, **kwargs):
             attention.compressor_128 = derive(attention.compressor_128, Compressor.Config)
         if attention.indexer is not None:
             core = attention.inner_attention
+            indexer = attention.indexer
             attention.indexer = derive(
-                attention.indexer,
+                indexer,
                 Indexer.Config,
-                compressor=derive(attention.indexer.compressor, Compressor.Config),
+                rope=dataclasses.replace(
+                    indexer.rope,
+                    split=indexer.index_head_dim - indexer.rope_head_dim,  # pyrefly: ignore [unexpected-keyword]
+                ),
+                compressor=derive(indexer.compressor, Compressor.Config),
                 inner_indexer=InnerIndexer.Config(index_topk=core.index_topk),
             )
             assert core.aux_loss is not None
@@ -160,6 +169,11 @@ def _build_mtp_layers(
         norm_eps=norm_eps,
         hc_eps=hc_eps,
     )
+    for layer in layers:
+        layer.attention.rope = dataclasses.replace(
+            layer.attention.rope,
+            split=layer.attention.head_dim - layer.attention.rope_head_dim,  # pyrefly: ignore [unexpected-keyword]
+        )
     return layers
 
 

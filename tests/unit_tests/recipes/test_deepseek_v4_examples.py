@@ -93,9 +93,50 @@ def test_eager_fp8_recipe_pins_quantization_and_prequantize_whitelist():
         ".attention.compressor.norm",
         ".attention.compressor_128.norm",
     ]
+    from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
+
     assert quantization.kv_norm_quantization.block_size == 64
     assert config.parallelism.expert_parallel_degree == 8
     assert config.parallelism.data_parallel_shard_degree == 8
+    for layer in config.model.layers:
+        dispatcher = layer.feed_forward.routed_experts.token_dispatcher
+        assert isinstance(dispatcher, DeepEPTokenDispatcher.Config)
+        assert dispatcher.num_max_tokens_per_rank == 8192
+        assert dispatcher.hidden_dim == 4096
+        assert dispatcher.absorb_router_scores
+    assert config.override.imports == [
+        "torchtitan_npu.override.deepseek_v4.common.rms_norm",
+        "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
+        "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+        "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
+        "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
+        "torchtitan_npu.override.deepseek_v4.common.rope_partial",
+        "torchtitan_npu.override.deepseek_v4.compressor.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+        "torchtitan_npu.override.common.token_dispatcher.asc_deepep",
+    ]
+
+
+def test_eager_fp8_recipe_ep1_keeps_base_dispatcher_without_deepep_override():
+    """Passing expert_parallel_degree=1 preserves the non-DeepEP dispatcher and asc override."""
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.common.moe.token_dispatcher import AllToAllTokenDispatcher
+
+    from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
+    from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_flash_43layers_16experts_eager_fp8
+
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        parallelism=ParallelismConfig(expert_parallel_degree=1),
+    )
+
+    assert config.parallelism.expert_parallel_degree == 1
+    for layer in config.model.layers:
+        dispatcher = layer.feed_forward.routed_experts.token_dispatcher
+        assert type(dispatcher) is AllToAllTokenDispatcher.Config
+        assert not isinstance(dispatcher, DeepEPTokenDispatcher.Config)
+    assert "torchtitan_npu.override.common.token_dispatcher.asc" in config.override.imports
+    assert "torchtitan_npu.override.common.token_dispatcher.asc_deepep" not in config.override.imports
 
 
 def test_eager_fp8_qat_recipe_only_adds_mxfp4_qat():

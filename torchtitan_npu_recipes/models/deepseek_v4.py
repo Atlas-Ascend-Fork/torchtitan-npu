@@ -504,7 +504,7 @@ def deepseek_v4_flash_cpt_4k_a5() -> TrainerEx.Config:
         "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
         "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
         "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
-        "torchtitan_npu.override.deepseek_v4.common.rope",
+        "torchtitan_npu.override.deepseek_v4.common.rope_partial",
         "torchtitan_npu.override.deepseek_v4.compressor.asc",
         "torchtitan_npu.override.common.swiglu_group.asc",
         "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",

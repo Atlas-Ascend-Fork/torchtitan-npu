@@ -6,10 +6,16 @@
 Use these entries with ``compressor.asc``. That override composes its own norm
 and RoPE children; claiming those children separately conflicts with their
 parent under TorchTitan's override rules.
+
+``rope`` and ``rope_partial`` claim the exact same RoPE target nodes
+(``*.attention.rope`` and ``*.attention.indexer.rope``) and are mutually
+exclusive; enable only one of them in ``override.imports``.
 """
 
 from torchtitan.config import override
 from torchtitan.models.common import ComplexRoPE, RMSNorm
+
+from torchtitan_npu.patches.torchtitan.models.common.rope import SplitComplexRoPEConfig
 
 
 @override(
@@ -22,6 +28,7 @@ from torchtitan.models.common import ComplexRoPE, RMSNorm
         "*.q_norm",
         "*.q_b_norm",
         "*.kv_norm",
+        "*.kv_norm.norm",
         "*.enorm",
         "*.hnorm",
         "*.mtp_norm",
@@ -38,9 +45,21 @@ def rms_norm(cfg: RMSNorm.Config):
     target=ComplexRoPE.Config,
     exact=True,
     fqns=["*.attention.rope", "*.attention.indexer.rope"],
-    description="Fused V4 RoPE outside compressor subtrees",
+    description="Fused V4 RoPE outside compressor subtrees (mutually exclusive with common.rope_partial)",
 )
 def rope(cfg: ComplexRoPE.Config):
     from torchtitan_npu.override.common.rope import asc_complex
 
     return asc_complex(cfg)
+
+
+@override(
+    target=SplitComplexRoPEConfig,
+    exact=True,
+    fqns=["*.attention.rope", "*.attention.indexer.rope"],
+    description="Fused V4 partial RoPE outside compressor subtrees (mutually exclusive with common.rope)",
+)
+def rope_partial(cfg: SplitComplexRoPEConfig):
+    from torchtitan_npu.override.common.rope import asc_partial
+
+    return asc_partial(cfg)

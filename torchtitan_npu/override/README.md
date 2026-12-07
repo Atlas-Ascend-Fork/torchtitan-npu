@@ -321,8 +321,9 @@ extension `CheckpointManager`（`torchtitan_npu/extensions/torchtitan/components
 
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
-| `common.rms_norm` | `RMSNorm.Config`（`fqns` 限定 compressor 子树之外的 norm 节点） | `AscRMSNorm.Config` | 对 DeepSeek-V4 各 norm 节点统一启用 `common.rms_norm.asc` 的融合实现 |
-| `common.rope` | `ComplexRoPE.Config`（精确匹配，`fqns` 限定 attention / indexer rope） | `AscComplexRoPE.Config` | 对 DeepSeek-V4 的 rope 节点统一启用 `common.rope.asc_complex` |
+| `common.rms_norm` | `RMSNorm.Config`（`fqns` 限定 compressor 子树之外的 norm 节点，含 `*.kv_norm.norm`） | `AscRMSNorm.Config` | 对 DeepSeek-V4 各 norm 节点（含 `KVNormFakeQuantConverter` 包装节点）统一启用 `common.rms_norm.asc` 的融合实现 |
+| `common.rope` | `ComplexRoPE.Config`（精确匹配，`fqns` 限定 attention / indexer rope） | `AscComplexRoPE.Config` | 对 DeepSeek-V4 的 rope 节点统一启用 `common.rope.asc_complex`；与 `common.rope_partial` 互斥，只能启用其一（两者目标节点与 `fqns` 相同） |
+| `common.rope_partial` | `SplitComplexRoPEConfig`（精确匹配，`fqns` 限定 attention / indexer rope） | `AscPartialComplexRoPE.Config` | 对 DeepSeek-V4 的全宽 attention / indexer rope 节点启用 `common.rope.asc_partial`；避免与 `compressor.asc` 冲突；与 `common.rope` 互斥，只能启用其一（两者目标节点与 `fqns` 相同） |
 | `chat_dataloader.sft` | `GrainDataLoader.Config`（`fqns=["dataloader"]`，精确匹配） | `GrainDataLoader.Config` | 使用结构化 DeepSeek-V4 chat 数据做 SFT（`thinking_mode` / `drop_thinking` / `add_default_bos_token` / `reasoning_effort` 可配）；要求 CPT 文本数据 recipe 打底 |
 | `sparse_attn.asc` | `DSV4InnerAttention.Config` | `AscCompressedSparseInnerAttention.Config` | SWA、CSA 和 HCA 的 SMLA 前向与 SMLAG 反向。CSA 使用外层传入的 TopK |
 | `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | CANN LI 选分与 SLIKG 反向，通过 `topk_scores.grad` 接收 teacher |

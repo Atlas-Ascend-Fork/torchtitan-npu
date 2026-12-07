@@ -50,9 +50,8 @@ class Indexer(v4_compressor.Indexer):
 
     def forward(self, x, qr, *, positions, cu_seqlens=None, attention_metadata=None):
         q = self.wq_b(qr).view(x.size(0), self.num_index_heads, self.head_dim)
-        q_nope, q_rope = q.split([self.head_dim - self.rope_head_dim, self.rope_head_dim], dim=-1)
-        remat.recompute_needs_tensor(q_nope, q_rope)
-        idx_q = self._rotate_activation(torch.cat((q_nope, self.rope(q_rope, positions=positions)), dim=-1))
+        remat.recompute_needs_tensor(q)
+        idx_q = self._rotate_activation(self.rope(q, positions=positions))
         idx_k = self._rotate_activation(
             self.compressor(x, positions=positions, cu_seqlens=cu_seqlens, attention_metadata=attention_metadata)
         )

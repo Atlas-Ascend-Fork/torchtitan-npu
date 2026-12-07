@@ -10,6 +10,7 @@ from typing import Literal
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import ModelConfigConverter
 from torchtitan.distributed.activation_remat import FullActivationRematConfig
+from torchtitan.models.common.moe import RoutedExperts
 
 from torchtitan_npu.config import OptimizerConfig
 from torchtitan_npu.config.configs import KVNormQuantizationConfig
@@ -150,15 +151,37 @@ def deepseek_v4_flash_43layers_16experts_eager_fp8(
         data_files=data_files,
         per_doc_alignment=128 if per_doc_alignment is None else per_doc_alignment,
     )
-    # Fused overrides for this variant without swap_optimizer.
+    assert config.model is not None
+    assert config.parallelism is not None
+    use_deepep = config.parallelism.expert_parallel_degree > 1
+    if use_deepep:
+        from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
+
+        for _, experts, _, _ in config.model.traverse(RoutedExperts.Config):
+            dispatcher = experts.token_dispatcher
+            experts.token_dispatcher = DeepEPTokenDispatcher.Config(
+                num_experts=dispatcher.num_experts,
+                top_k=dispatcher.top_k,
+                hidden_dim=experts.w13.in_features,
+                num_max_tokens_per_rank=2 * seq_len,
+                absorb_router_scores=True,
+            )
+    # Fused A5 overrides matching the production A5 recipe without swap_optimizer.
     config.override.imports = [
-        "torchtitan_npu.override.common.rms_norm.asc",
+        "torchtitan_npu.override.deepseek_v4.common.rms_norm",
         "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
         "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
         "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
         "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
-        "torchtitan_npu.override.common.rope.asc_complex",
-        "torchtitan_npu.override.common.token_dispatcher.asc",
+        "torchtitan_npu.override.deepseek_v4.common.rope_partial",
+        "torchtitan_npu.override.deepseek_v4.compressor.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+        *(
+            ["torchtitan_npu.override.common.token_dispatcher.asc_deepep"]
+            if use_deepep
+            else ["torchtitan_npu.override.common.token_dispatcher.asc"]
+        ),
     ]
     config.training.num_tokens_per_microbatch_per_dp_rank = 2 * seq_len
     quantization = config.extension.quantization
