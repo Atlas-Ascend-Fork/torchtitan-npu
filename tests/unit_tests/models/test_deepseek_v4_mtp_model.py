@@ -8,6 +8,9 @@ from copy import deepcopy
 
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
 
 from tests.unit_tests.models.mtp_test_utils import (
@@ -441,3 +444,62 @@ def test_preprocess_inputs_builds_the_mtp_batch_on_the_global_row(monkeypatch):
     assert torch.equal(local_batch.input_valid_mask, batch.input_valid_mask[:, held])
     assert not bool(local_batch.input_valid_mask[:, -1].all())
     assert extra_kwargs["attention_metadata"][("debug", 1)] is local_entry
+
+
+def test_deepseek_v4_mtp_forward_does_not_leave_orphaned_layer0_prefetch(tmp_path):
+    """MTP embedding reuse must not fire ``tok_embeddings -> layers[0]`` prefetch."""
+    config = _build_model_config(num_mtp_layers=1)
+    reference = build_cpu_model(config)
+    model = build_cpu_model(config)
+    model.load_state_dict(reference.state_dict(), strict=True)
+
+    tokens = (torch.arange(SEQ_LEN) % VOCAB_SIZE).view(BATCH_SIZE, -1)
+    labels = (tokens + 1) % VOCAB_SIZE
+    positions = PACKED_POSITIONS.clone()
+
+    prev_denom = AuxLoss._step_denominator
+    AuxLoss.set_step_denominator(torch.tensor(float(BATCH_SIZE * SEQ_LEN)))
+    owns_pg = not dist.is_initialized()
+    if owns_pg:
+        store = (tmp_path / "store").as_uri()
+        dist.init_process_group("gloo", init_method=store, rank=0, world_size=1)
+    hook_handle = None
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        fully_shard(model.tok_embeddings, mesh=mesh, reshard_after_forward=True)
+        fully_shard([model.norm, model.lm_head], mesh=mesh, reshard_after_forward=True)
+        for layer in model.layers.values():
+            fully_shard(layer, mesh=mesh, reshard_after_forward=True)
+        for mtp_layer in model.mtp_layers:
+            fully_shard(mtp_layer, mesh=mesh, reshard_after_forward=True)
+        fully_shard(model, mesh=mesh)
+        # Mirror ``apply_fsdp_to_decoder`` under ``ep_degree > 1``.
+        layer0 = model.layers["0"]
+        model.tok_embeddings.set_modules_to_forward_prefetch([layer0])
+
+        layer0_groups = layer0._get_fsdp_state()._fsdp_param_groups
+        prefetch_pending_per_embed_call: list[bool] = []
+        hook_handle = model.tok_embeddings.register_forward_hook(
+            lambda _mod, _inp, _out: prefetch_pending_per_embed_call.append(
+                any(group._all_gather_result is not None for group in layer0_groups)
+            )
+        )
+
+        tokens, _, extra_kwargs = preprocess(model, tokens, labels, positions)
+        with torch.no_grad():
+            expected = reference(tokens, **extra_kwargs)
+            actual = model(tokens, **extra_kwargs)
+
+        # First call (main decoder) prefetches layer 0; second call (MTP reuse) must not.
+        assert prefetch_pending_per_embed_call == [True, False]
+        assert all(group._all_gather_result is None for group in layer0_groups)
+        assert model.tok_embeddings._get_fsdp_state()._states_to_forward_prefetch == [layer0._get_fsdp_state()]
+        for got, want in zip(actual, expected, strict=True):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        model.reset_iter_state()
+    finally:
+        if hook_handle is not None:
+            hook_handle.remove()
+        AuxLoss._step_denominator = prev_denom
+        if owns_pg:
+            dist.destroy_process_group()

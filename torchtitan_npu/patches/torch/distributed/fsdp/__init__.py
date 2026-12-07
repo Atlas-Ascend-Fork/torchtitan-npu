@@ -35,6 +35,11 @@ output allocation and retains native communication streams.
 Both options are disabled by default and read once at import time. Backend
 requirements and supported paths are documented in
 ``docs/feature_guides/fsdp_compute_stream_allocation.md``.
+
+:func:`suppress_fsdp_forward_prefetch` temporarily clears explicit forward
+prefetch targets on a shared FSDP module (such as ``tok_embeddings`` reused by
+MTP after the main transformer stack has finished) so re-entering that module
+does not leave an unconsumed all-gather handle on the first transformer block.
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
-from torch.distributed.fsdp import MixedPrecisionPolicy
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy
 from torch.distributed.fsdp._fully_shard import _fsdp_collectives, _fsdp_param_group
 from torch.distributed.fsdp._fully_shard._fsdp_param import (
     FSDPParam,
@@ -115,6 +120,32 @@ def policy_overrides(overrides: Mapping[str, MixedPrecisionPolicy]) -> Iterator[
         yield
     finally:
         MixedPrecisionPolicy.__init__ = previous
+
+
+@contextmanager
+def suppress_fsdp_forward_prefetch(module: torch.nn.Module) -> Iterator[None]:
+    """Temporarily disable explicit FSDP2 forward prefetch on ``module``.
+
+    MTP reuses ``tok_embeddings`` after the main transformer stack has already
+    run. Under ``ep_degree > 1``, ``apply_fsdp_to_decoder`` binds
+    ``tok_embeddings`` to forward-prefetch ``layers[0]``; letting that prefetch
+    fire again during MTP leaves an unconsumed ``_all_gather_result`` on
+    ``layers[0]`` (wasting an all-gather in training and causing a subsequent
+    forward after a forward-only weight swap to reuse stale layer-0 weights).
+    """
+    if not isinstance(module, FSDPModule):
+        yield
+        return
+    fsdp_state = module._get_fsdp_state()
+    saved_prefetch = fsdp_state._states_to_forward_prefetch
+    if not saved_prefetch:
+        yield
+        return
+    fsdp_state._states_to_forward_prefetch = []
+    try:
+        yield
+    finally:
+        fsdp_state._states_to_forward_prefetch = saved_prefetch
 
 
 @wraps(_ORIGINAL_INIT_DTYPE_ATTRS)
