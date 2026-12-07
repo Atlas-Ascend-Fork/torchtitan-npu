@@ -67,6 +67,11 @@ UNIFIED_NPU_QUANTIZED_MODULES = (
     DeepSeekV4InnerIndexer.Config,
 )
 
+# The MTP block (``mtp_layers.N``) owns two dense projections, ``e_proj`` and
+# ``h_proj``, that the suffixes below miss; its attention / shared experts are
+# already covered by those suffixes, so only these two are MTP-specific.
+_MTP_PROJECTIONS = (".e_proj", ".h_proj")
+
 _DENSE = (
     ".attention.wq_a",
     ".attention.wq_b",
@@ -77,6 +82,7 @@ _DENSE = (
     ".moe.shared_experts.w1",
     ".moe.shared_experts.w2",
     ".moe.shared_experts.w3",
+    *_MTP_PROJECTIONS,
 )
 _ROUTED = (".moe.routed_experts.inner_experts",)
 
