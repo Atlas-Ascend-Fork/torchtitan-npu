@@ -13,19 +13,20 @@
 - `finalize_sdc_step()`：训练步骤成功完成后调用。
 
 ```python
+from types import SimpleNamespace
+
 import torch
 import torch.nn as nn
-from torchtitan.trainer import Trainer
 
+from torchtitan_npu.config.configs import CompileConfig, ModelCompileConfig
 from torchtitan_npu.extensions.components.sdc import SDC
 
 # 1. 配置 compiled SDC 的训练约束。
 # trainer_config 用于校验当前训练配置满足 compiled SDC 的约束。
-trainer_config = Trainer.Config()
-trainer_config.compile.enable = True
-trainer_config.compile.components = ["model"]
-trainer_config.compile.backend = "inductor"
-trainer_config.parallelism.pipeline_parallel_degree = 1
+trainer_config = SimpleNamespace(
+    compile=CompileConfig(model=ModelCompileConfig(backend="inductor")),
+    parallelism=SimpleNamespace(pipeline_parallel_degree=1),
+)
 
 sdc_config = SDC.Config(
     gradient_enabled=True,

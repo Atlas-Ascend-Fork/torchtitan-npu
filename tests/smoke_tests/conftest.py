@@ -13,16 +13,7 @@ from packaging.version import InvalidVersion, Version
 
 _CPP17_TRITON_RELEASES = frozenset({"3.2.1", "3.2.2", "3.2.2.post2", "3.6.0", "3.6.0.post2"})
 _SMOKE_ROOT = Path(__file__).resolve().parent
-_DEFERRED_SMOKE_TESTS = frozenset(
-    {
-        "sdc/test_sdc_smoke.py::test_compiled_controls_are_typed_without_installing_the_eager_wrapper",
-        "sdc/test_sdc_smoke.py::test_invalid_compiled_sdc_business_config_is_rejected",
-        "sdc/test_sdc_smoke.py::test_compiled_gradient_checks_real_bf16_gradients",
-        "sdc/test_sdc_smoke.py::test_compiled_hccl_covers_forward_and_backward_collectives",
-        "sdc/test_sdc_smoke.py::test_three_gradient_strikes_activate_checksum_without_recompiling",
-        "sdc/test_sdc_smoke.py::test_fp32_checksum_preserves_compiled_results_and_detects_output_faults",
-    }
-)
+_DEFERRED_SMOKE_TESTS: frozenset[str] = frozenset()
 
 
 def _triton_launcher_skip_reason():

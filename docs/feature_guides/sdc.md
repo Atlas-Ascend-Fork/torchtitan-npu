@@ -48,9 +48,7 @@ torchrun --nproc_per_node=8 -m torchtitan_npu.train \
   --sdc.gradient-enabled \
   --sdc.with-checksum \
   --sdc.hccl-mode 2 \
-  --compile.enable \
-  --compile.components model \
-  --compile.backend inductor
+  --compile.model.backend inductor
 ```
 
 typed SDC 参数说明如下：
@@ -86,8 +84,7 @@ pass/custom op 调用 `torch_npu.matmul_checksum`，把 native checksum 调用�
 
 compiled SDC 要求：
 
-- `compile.enable=true`，且 `compile.components` 包含 `model`。
-- `compile.backend=inductor`。
+- `compile.model` 已配置，且 `compile.model.backend=inductor`。
 - `parallelism.pipeline_parallel_degree=1`，不支持流水线并行。
 - HCCL 检测在模型构建完成后一次性启用，覆盖此后的 forward、backward 和训练步骤间
   collective，不覆盖 Trainer 构造期间的初始化通信。启用 HCCL SDC 可能带来额外性能损耗。

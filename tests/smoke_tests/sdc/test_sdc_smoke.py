@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 _THIS_FILE = Path(__file__).resolve()
 _NO_NPU_EXIT_CODE = 77
+_FP32_BRANCH_PREFIX = "FP32 native checksum branch:"
 _CONTROL_ENVIRONMENT = (
     "NPU_ASD_CONFIG",
     "NPU_ASD_ENABLE",
@@ -97,8 +98,16 @@ def _run_worker(scenario: str) -> None:
         f"isolated SDC worker failed for {scenario!r}\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
     )
     if scenario == "fp32-checksum-results":
-        branches = [line for line in completed.stdout.splitlines() if line.startswith("FP32 native checksum branch:")]
-        assert len(branches) == 1, "The FP32 worker must report its actual native checksum branch"
+        # Distributed/runtime logs may prepend rank prefixes or partial lines before the marker.
+        branches = []
+        for line in completed.stdout.splitlines():
+            _, marker, suffix = line.partition(_FP32_BRANCH_PREFIX)
+            if marker:
+                branches.append(f"{marker}{suffix}".strip())
+        assert len(branches) == 1, (
+            "The FP32 worker must report its actual native checksum branch\n"
+            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+        )
         print(branches[0])
 
 
@@ -161,14 +170,11 @@ def _set_scenario_environment(scenario: str) -> None:
 
 
 def _config(*, compiled: bool = True) -> SimpleNamespace:
+    from torchtitan_npu.config.configs import CompileConfig, ModelCompileConfig
+
     return SimpleNamespace(
-        compile=SimpleNamespace(
-            enable=compiled,
-            components=("model",) if compiled else (),
-            backend="inductor",
-        ),
+        compile=CompileConfig(model=ModelCompileConfig(backend="inductor") if compiled else None),
         parallelism=SimpleNamespace(pipeline_parallel_degree=1),
-        model_spec=SimpleNamespace(model=SimpleNamespace(enable_weight_tying=False)),
     )
 
 
@@ -262,7 +268,7 @@ def _check_invalid_config() -> None:
             gradient_accumulation_steps=1,
         )
     except (RuntimeError, ValueError) as error:
-        assert "compile.enable" in str(error)
+        assert "compile.model" in str(error)
         return
     raise AssertionError("SDC accepted a configuration without a compiled model")
 
@@ -425,7 +431,7 @@ def _check_fp32_checksum_results(torch: Any, torch_npu: Any) -> None:
     checksum_module = sys.modules[original_checksum.__module__]
     abft_available = _get_private_runtime_interface(checksum_module, "_abft_available_cache")
     assert type(abft_available) is bool, "The native checksum branch must have been probed"
-    print(f"FP32 native checksum branch: {'V-ABFT' if abft_available else 'Python fallback'}")
+    print(f"\n{_FP32_BRANCH_PREFIX} {'V-ABFT' if abft_available else 'Python fallback'}", flush=True)
     if abft_available is False:
         torch.testing.assert_close(corrupted.cpu().double(), expected, rtol=0, atol=1e-5)
     torch.ops.torchtitan_npu.sdc_matmul_checksum.default(left, right, expected.to(device=device, dtype=torch.float32))
