@@ -256,6 +256,7 @@ Checkpoint manager 的 NPU 替换与文件级 SHA-256 manifest 校验不再是 o
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
 | `activation_checkpoint.update_save_ops` | `SelectiveAC.Config` | `SelectiveACWithSaveOpEdits.Config` | 在 selective activation checkpointing 的保存集合中增删算子；`edits` 形如 `+torch.ops.aten.bmm.default` / `-torch.ops.aten.mm.default`，默认空表（安装即 no-op）。需与 `activation-checkpoint:selective` 子命令同时使用 |
+| `activation_checkpoint.moe_gmm` | `SelectiveAC.Config` | `MoEGmmSelectiveAC.Config` | 保存前两次 grouped matmul 输出（对应 W1/W3）。与同 target 的 `activation_checkpoint.update_save_ops` 互斥 |
 | `optimizer.virtual` | `OptimizersContainer.Config` | `VirtualOptimizersContainer.Config` | 将 Adam/AdamW 的 `exp_avg` 和 `exp_avg_sq` 放入 NPU swap memory |
 | `optimizer.cpu_offload` | `OptimizersContainer.Config` | `CpuOffloadOptimizersContainer.Config` | optimizer 规范状态保留在 CPU，更新在 NPU 上执行；要求 `--training.enable-cpu-offload` |
 | `optimizer.swap_optimizer` | `OptimizersContainer.Config` | `OptimizerStateSwapContainer.Config` | 统一 offload 策略入口：已设 `--training.enable-cpu-offload` 时转发 `cpu_offload`，否则将 optimizer state 放入 NPU swap memory |

@@ -115,6 +115,8 @@ class SwapRegistry:
         for tensor in tensors:
             if not isinstance(tensor, torch.Tensor):
                 raise ValueError("Swap group members must be tensors")
+            if tensor.is_conj() or tensor.is_neg():
+                raise ValueError("Swap group members must not be conjugate or negative view tensors")
             num_bytes = tensor.numel() * tensor.element_size()
             storage = tensor.untyped_storage()
             if not (tensor.is_contiguous() and tensor.storage_offset() == 0 and storage.size() == num_bytes):
@@ -134,6 +136,13 @@ class SwapRegistry:
     @classmethod
     def get_entry_by_name(cls, tensor_name: str):
         return cls.tensor_registry.get(tensor_name, None)
+
+    @classmethod
+    def require_entry(cls, tensor_name: str) -> SwapTensorEntry:
+        entry = cls.get_entry_by_name(tensor_name)
+        if entry is None:
+            raise RuntimeError(f"Swap tensor is not available: {tensor_name}")
+        return entry
 
     @classmethod
     def pop_entry_by_name(cls, tensor_name: str):

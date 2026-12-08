@@ -8,9 +8,11 @@
 import copy
 import gc
 import importlib.util
+import inspect
 import sys
 import types
 import weakref
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -19,7 +21,7 @@ import torch
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import RegisterPostBackwardFunction
-from torch.utils.checkpoint import DefaultDeviceType
+from torch.utils.checkpoint import DefaultDeviceType, checkpoint, create_selective_checkpoint_contexts
 
 
 class CpuSwapBackend:
@@ -34,6 +36,23 @@ class CpuSwapBackend:
     def register_tensor(self, tensor, name):
         self.tensors[name] = tensor.detach()
         self.calls.append(("register", name))
+
+    def offload_snapshot(self, name, tensor):
+        self.host[name] = tensor.clone()
+        self.tensors[name] = tensor.new_empty(tensor.shape)
+        self.calls.append(("D2H", name))
+
+    def offload_many(self, names):
+        for name in names:
+            self.execute(name, "D2H")
+
+    def offload_snapshot_many(self, names, tensors):
+        for name, tensor in zip(names, tensors, strict=True):
+            self.offload_snapshot(name, tensor)
+
+    def restore_many(self, names):
+        for name in names:
+            self.execute(name, "H2D")
 
     def execute(self, name, action):
         self.calls.append((action, name))
@@ -229,7 +248,10 @@ class FsdpInputBlock(nn.Module):
         return self.block(value)
 
 
-def test_checkpoint_fsdp_views_restore_values_and_gradients(offload_module, monkeypatch):
+@pytest.mark.parametrize("selective", [False, True])
+def test_checkpoint_fsdp_views_restore_values_and_gradients(offload_module, monkeypatch, selective):
+    if selective and "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters:
+        pytest.skip("PyTorch lacks selective checkpoint saved-tensor hooks")
     module, backend = offload_module
     # CPU-only inputs otherwise inherit the default checkpoint accelerator.
     monkeypatch.setattr(DefaultDeviceType, "get_device_type", lambda: "cpu")
@@ -237,11 +259,16 @@ def test_checkpoint_fsdp_views_restore_values_and_gradients(offload_module, monk
         torch.manual_seed(41)
         reference = nn.Sequential(nn.Linear(8, 8), nn.Tanh(), nn.Linear(8, 8), nn.Tanh())
     candidate = copy.deepcopy(reference)
-    candidate = nn.Sequential(
-        FsdpInputBlock(checkpoint_wrapper(nn.Sequential(candidate[0], candidate[1]))),
-        FsdpInputBlock(checkpoint_wrapper(nn.Sequential(candidate[2], candidate[3]))),
+    wrap = (
+        partial(checkpoint_wrapper, context_fn=partial(create_selective_checkpoint_contexts, []))
+        if selective
+        else checkpoint_wrapper
     )
-    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1)
+    candidate = nn.Sequential(
+        FsdpInputBlock(wrap(nn.Sequential(candidate[0], candidate[1]))),
+        FsdpInputBlock(wrap(nn.Sequential(candidate[2], candidate[3]))),
+    )
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=selective)
     # CPU tests replace only device eligibility, preserving the production
     # compact-storage and Parameter/view checks that caused the FSDP failure.
     monkeypatch.setattr(
@@ -261,6 +288,8 @@ def test_checkpoint_fsdp_views_restore_values_and_gradients(offload_module, monk
     with manager.microbatch():
         actual = candidate(value)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if selective:
+            torch.testing.assert_close(value, expected_input, rtol=0, atol=0)
         actual.square().sum().backward()
         gc.collect()
         assert all(ref() is None for ref in backend.restored_refs)
@@ -278,3 +307,165 @@ def test_checkpoint_fsdp_views_restore_values_and_gradients(offload_module, monk
     assert [block.backward_count for block in candidate] == [1, 1]
     assert backend.tensors == {}
     assert backend.host == {}
+
+
+@pytest.mark.skipif(
+    "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters,
+    reason="PyTorch lacks selective checkpoint saved-tensor hooks",
+)
+def test_selective_cache_group_prefetch_and_exact_gradients(offload_module, monkeypatch):
+    module, backend = offload_module
+    monkeypatch.setattr(DefaultDeviceType, "get_device_type", lambda: "cpu")
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=True)
+    monkeypatch.setattr(manager, "_candidate", lambda value: value.numel() > 0)
+    context_fn = partial(create_selective_checkpoint_contexts, [torch.ops.aten.sin.default, torch.ops.aten.cos.default])
+
+    class Block(nn.Module):
+        def forward(self, x):
+            return x.sin().cos().square()
+
+    model = nn.Sequential(*(checkpoint_wrapper(Block(), context_fn=context_fn) for _ in range(2)))
+    manager.install([model])
+    x = torch.linspace(-0.6, 0.9, 12, requires_grad=True)
+    reference = x.detach().clone().requires_grad_()
+    expected = Block()(Block()(reference))
+    expected.sum().backward()
+    with manager.microbatch():
+        actual = model(x)
+        groups = [[token.name for token in group.selected] for group in manager._groups]
+        assert [len(group) for group in groups] == [3, 3]
+        assert backend.calls == [("D2H", name) for group in groups for name in group]
+        assert x.untyped_storage().nbytes() == x.numel() * x.element_size()
+        actual.sum().backward()
+        assert manager._stats["sac_d2h"] == 4
+        assert manager._stats["prefetch"] == 3
+        assert backend.calls[6:12] == [("H2D", name) for group in reversed(groups) for name in group]
+        assert not backend.tensors and not backend.host
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, reference.grad, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters,
+    reason="PyTorch lacks selective checkpoint saved-tensor hooks",
+)
+def test_selective_cache_detects_mutation_after_forward(offload_module, monkeypatch):
+    module, backend = offload_module
+    monkeypatch.setattr(DefaultDeviceType, "get_device_type", lambda: "cpu")
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=True)
+    monkeypatch.setattr(manager, "_candidate", lambda value: value.numel() > 0)
+    context_fn = partial(create_selective_checkpoint_contexts, [torch.ops.aten.sin.default])
+    saved = []
+
+    class Block(nn.Module):
+        def forward(self, x):
+            y = x.sin()
+            saved.append(y)
+            return y.cos()
+
+    model = checkpoint_wrapper(Block(), context_fn=context_fn)
+    manager.install([model])
+    with pytest.raises(RuntimeError, match=r"cached.*mutated"), manager.microbatch():
+        output = model(torch.ones(4, requires_grad=True))
+        with torch.no_grad():
+            saved[0].add_(1)
+        output.sum().backward()
+    assert not backend.tensors and not backend.host
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError])
+def test_failed_fullac_submission_cleans_registered_name(offload_module, monkeypatch, error):
+    module, backend = offload_module
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1)
+    monkeypatch.setattr(manager, "_candidate", lambda value: True)
+
+    def fail(names):
+        assert names[0] in backend.tensors
+        raise error("submit failed")
+
+    monkeypatch.setattr(backend, "offload_many", fail)
+    with pytest.raises(error, match="submit failed"), manager.microbatch():
+        group = manager._begin_group()
+        manager.pack(torch.ones(4, requires_grad=True))
+        manager._finish_group(group, torch.zeros(1))
+    assert not backend.tensors and not manager._live_names
+
+
+def test_conj_and_neg_views_are_filtered(offload_module):
+    module, _ = offload_module
+    conj_view = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64).conj()
+    neg_view = torch._neg_view(torch.tensor([1.0, 2.0]))
+
+    assert not module.ActivationBoundaryOffload._has_compact_activation_storage(conj_view)
+    assert not module.ActivationBoundaryOffload._has_compact_activation_storage(neg_view)
+    assert module.ActivationBoundaryOffload._has_compact_activation_storage(conj_view.resolve_conj())
+    assert module.ActivationBoundaryOffload._has_compact_activation_storage(neg_view.resolve_neg())
+
+
+@pytest.mark.skipif(
+    "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters,
+    reason="PyTorch lacks selective checkpoint saved-tensor hooks",
+)
+@pytest.mark.parametrize("kind", ["conj", "neg"])
+@pytest.mark.parametrize("site", ["boundary", "sac_cache"])
+def test_selective_skips_conj_and_neg_views_and_preserves_logical_values(offload_module, monkeypatch, kind, site):
+    module, backend = offload_module
+    monkeypatch.setattr(DefaultDeviceType, "get_device_type", lambda: "cpu")
+    manager = module.ActivationBoundaryOffload(min_tensor_bytes=1, selective=True)
+
+    def cpu_candidate(value):
+        if not isinstance(value, torch.Tensor):
+            return False
+        if not value.requires_grad and not (manager._active_group and manager._active_group.inside_block):
+            return False
+        if value.numel() == 0 or value.numel() * value.element_size() < manager.min_tensor_bytes:
+            return False
+        if not manager._has_compact_activation_storage(value):
+            manager._skips["unsafe_storage_or_parameter"] += 1
+            return False
+        return True
+
+    monkeypatch.setattr(manager, "_candidate", cpu_candidate)
+
+    if kind == "conj":
+        saved_op = torch.ops.aten._conj.default
+
+        class Block(nn.Module):
+            def forward(self, x):
+                y = (x + 0.5).conj() if site == "sac_cache" else x * 2
+                assert site != "sac_cache" or y.is_conj()
+                return (y * y).real
+
+        x = torch.complex(torch.linspace(-0.5, 0.7, 6), torch.linspace(0.2, -0.4, 6)).requires_grad_()
+        boundary = x.conj() if site == "boundary" else x
+    else:
+        saved_op = torch.ops.aten._neg_view.default
+
+        class Block(nn.Module):
+            def forward(self, x):
+                y = torch._neg_view(x + 0.5) if site == "sac_cache" else x * 2
+                assert site != "sac_cache" or y.is_neg()
+                return y.sin() * y
+
+        x = torch.linspace(-0.6, 0.8, 6, requires_grad=True)
+        boundary = torch._neg_view(x) if site == "boundary" else x
+
+    ref_x = x.detach().clone().requires_grad_()
+    ref_boundary = (ref_x.conj() if kind == "conj" else torch._neg_view(ref_x)) if site == "boundary" else ref_x
+    expected = Block()(ref_boundary)
+    expected.sum().backward()
+
+    save_ops = [saved_op] if site == "sac_cache" else []
+    model = checkpoint_wrapper(Block(), context_fn=partial(create_selective_checkpoint_contexts, save_ops))
+    manager.install([model])
+    with manager.microbatch():
+        actual = model(boundary)
+        actual.sum().backward()
+
+    expected_d2h = 0 if site == "boundary" else 1
+    assert manager._stats["d2h"] == expected_d2h
+    assert manager._stats["sac_d2h"] == 0
+    assert manager._skips["unsafe_storage_or_parameter"] >= 1
+    assert not backend.tensors and not backend.host
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, ref_x.grad, rtol=0, atol=0)

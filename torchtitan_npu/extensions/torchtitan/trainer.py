@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from torchtitan.config import derive
-from torchtitan.distributed.activation_checkpoint import FullAC
+from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 from torchtitan.tools.logging import logger
 from torchtitan.trainer import Trainer
 
@@ -281,14 +281,16 @@ class TrainerEx(Trainer):
         if getattr(config.training, "enable_activation_offload", False):
             from torchtitan_npu.extensions.cpu_offload import activation_offload
 
-            if not isinstance(config.activation_checkpoint, FullAC.Config):
-                raise ValueError("--training.enable-activation-offload requires eager FullAC activation checkpointing")
+            selective = isinstance(config.activation_checkpoint, SelectiveAC.Config)
+            if not selective and not isinstance(config.activation_checkpoint, FullAC.Config):
+                raise ValueError("--training.enable-activation-offload requires eager FullAC or SelectiveAC")
             if config.parallelism.pipeline_parallel_degree > 1:
                 raise ValueError("--training.enable-activation-offload does not support pipeline parallelism")
             if config.compile.enable:
                 raise ValueError("--training.enable-activation-offload requires eager execution")
             self.activation_offload = activation_offload.ActivationBoundaryOffload(
                 min_tensor_bytes=config.training.activation_offload_min_bytes,
+                selective=selective,
             )
             self.activation_offload.install(self.model_parts)
 

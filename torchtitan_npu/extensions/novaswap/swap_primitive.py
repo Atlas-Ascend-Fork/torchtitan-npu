@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -29,6 +30,7 @@ class SwapHandle:
     owner: str | None = None
     transfer: str = "D2H"
     device_waited: bool = False
+    snapshot_shape: torch.Size | None = None
 
 
 @dataclass
@@ -45,6 +47,11 @@ def _logical_nbytes(tensor: torch.Tensor) -> int:
 
 def validate_tensor_for_swap(tensor: torch.Tensor) -> None:
     """Validate the storage contract before scheduling an asynchronous copy."""
+    if tensor.is_conj() or tensor.is_neg():
+        raise ValueError(
+            "Unified swap D2H does not support conjugate or negative view tensors; "
+            f"got is_conj={tensor.is_conj()}, is_neg={tensor.is_neg()}."
+        )
     expected_bytes = _logical_nbytes(tensor)
     actual_bytes = tensor.untyped_storage().size()
     if not (tensor.is_contiguous() and tensor.storage_offset() == 0 and actual_bytes == expected_bytes):
@@ -147,6 +154,115 @@ def _h2d_group(handle: SwapGroupHandle, stream: torch_npu.npu.Stream) -> SwapGro
     return result
 
 
+def _foreach_copy_(destinations: list[torch.Tensor], sources: list[torch.Tensor]) -> None:
+    foreach_copy = getattr(torch, "_foreach_copy_", None)
+    if foreach_copy is None:
+        for destination, source in zip(destinations, sources, strict=True):
+            destination.copy_(source, non_blocking=True)
+    else:
+        foreach_copy(destinations, sources, non_blocking=True)
+
+
+def _logical_storage_view(tensor: torch.Tensor) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
+        tensor.untyped_storage(), tensor.storage_offset() * tensor.element_size(), (_logical_nbytes(tensor),), (1,)
+    )
+
+
+def d2h_many(tensors: list[torch.Tensor], stream, owners: Sequence[str | None]) -> list[SwapHandle]:
+    if not tensors:
+        return []
+    for tensor in tensors:
+        validate_tensor_for_swap(tensor)
+    if len(tensors) != len(owners):
+        raise ValueError("owners must match tensors")
+    cpu_tensors = []
+    try:
+        for tensor, owner in zip(tensors, owners, strict=True):
+            cpu_tensors.append(PinnedCpuStorage.allocate(_logical_nbytes(tensor), owner=owner))
+    except Exception:
+        for buffer, owner in zip(cpu_tensors, owners, strict=False):
+            PinnedCpuStorage.free(buffer, owner=owner)
+        raise
+    try:
+        ready = torch_npu.npu.Event()
+        ready.record()
+        with torch.no_grad(), torch_npu.npu.stream(stream):
+            stream.wait_event(ready)
+            _foreach_copy_([_logical_storage_view(t) for t in cpu_tensors], [_logical_storage_view(t) for t in tensors])
+            event = torch_npu.npu.Event()
+            event.record()
+    except Exception:
+        stream.synchronize()
+        for tensor, owner in zip(cpu_tensors, owners, strict=True):
+            PinnedCpuStorage.free(tensor, owner=owner)
+        raise
+    return [
+        SwapHandle(
+            tensor_npu=tensor, tensor_cpu=buffer, swap_event=event, use_storage_copy=True, owner=owner, transfer="D2H"
+        )
+        for tensor, buffer, owner in zip(tensors, cpu_tensors, owners, strict=True)
+    ]
+
+
+def h2d_many(handles: list[SwapHandle], stream) -> list[SwapHandle]:
+    if not handles:
+        return []
+    cpus, npus = [], []
+    original_targets = []
+    for handle in handles:
+        cpu, npu = handle.tensor_cpu, handle.tensor_npu
+        if cpu is None or npu is None:
+            raise RuntimeError("H2D requires CPU and NPU tensors")
+        shape = handle.snapshot_shape if handle.snapshot_shape is not None else npu.shape
+        if _logical_nbytes(cpu) != shape.numel() * npu.element_size():
+            raise ValueError("Raw H2D storage sizes do not match")
+        cpus.append(cpu)
+        npus.append(npu)
+        original_targets.append((npu.shape, npu.untyped_storage().size()))
+    ready = torch_npu.npu.Event()
+    ready.record()
+    try:
+        with torch.no_grad(), torch_npu.npu.stream(stream):
+            stream.wait_event(ready)
+            for handle, npu in zip(handles, npus, strict=True):
+                if handle.swap_event is not None:
+                    stream.wait_event(handle.swap_event)
+                if handle.snapshot_shape is not None:
+                    npu.resize_(handle.snapshot_shape)
+                size = _logical_nbytes(npu)
+                if npu.untyped_storage().size() != size:
+                    npu.untyped_storage().resize_(size)
+                npu.record_stream(stream)
+            _foreach_copy_([_logical_storage_view(t) for t in npus], [_logical_storage_view(t) for t in cpus])
+            event = torch_npu.npu.Event()
+            event.record()
+    except Exception:
+        stream.synchronize()
+        with torch.no_grad(), torch_npu.npu.stream(stream):
+            for npu, (shape, storage_bytes) in zip(npus, original_targets, strict=True):
+                if npu.shape != shape:
+                    npu.resize_(shape)
+                if npu.untyped_storage().size() != storage_bytes:
+                    npu.untyped_storage().resize_(storage_bytes)
+        raise
+    restored = [
+        SwapHandle(
+            tensor_npu=h.tensor_npu,
+            tensor_cpu=h.tensor_cpu,
+            swap_event=event,
+            use_storage_copy=h.use_storage_copy,
+            owner=h.owner,
+            transfer="H2D",
+            snapshot_shape=h.snapshot_shape,
+        )
+        for h in handles
+    ]
+    for handle in handles:
+        handle.tensor_cpu = None
+    return restored
+
+
 def d2h(
     tensor: torch.Tensor,
     stream: torch_npu.npu.Stream,
@@ -198,6 +314,12 @@ def h2d(handle: SwapHandle, stream: torch_npu.npu.Stream) -> SwapHandle:
     current_event = torch_npu.npu.Event()
     current_event.record()
 
+    if handle.snapshot_shape is not None:
+        # The independent restore target belongs to the H2D stream. At
+        # consumption remove_device_waited records it on the compute stream.
+        with torch_npu.npu.stream(stream):
+            tensor_npu.resize_(handle.snapshot_shape)
+
     # Dtype and layout cannot distinguish raw buffers from logical uint8 tensors.
     use_storage_copy = handle.use_storage_copy
     if use_storage_copy:
@@ -236,6 +358,7 @@ def h2d(handle: SwapHandle, stream: torch_npu.npu.Stream) -> SwapHandle:
         use_storage_copy=use_storage_copy,
         owner=handle.owner,
         transfer="H2D",
+        snapshot_shape=handle.snapshot_shape,
     )
     handle.tensor_cpu = None  # Transfer CPU-buffer ownership to the H2D handle.
     return result

@@ -15,13 +15,15 @@ from .storage.pinned_cpu_memory_pool import PinnedCpuStorage
 
 # TORCHTITAN-NPU MOD: resolve the copied backend from the plugin package.
 # Remove when: this backend is moved to a shared upstream swap package.
-from .swap_ir import ActionManager
+from .swap_ir import ActionManager, SwapAction
 from .swap_primitive import (
     SwapGroupHandle,
     SwapHandle,
     d2h,
     d2h_group,
+    d2h_many,
     h2d,
+    h2d_many,
     validate_tensor_for_swap,
 )
 from .swap_registry import SwapRegistry
@@ -211,6 +213,121 @@ class SwapEngine:
         cls._ready = True
 
     @classmethod
+    def offload_snapshot(cls, name: str, source: torch.Tensor) -> None:
+        """Copy a cached value without resizing storage visible to other owners."""
+        cls.offload_snapshot_many([name], [source])
+
+    @classmethod
+    def _validate_d2h_phase(cls, tensor_name, entry) -> None:
+        previous_handles = cls._handles.get(tensor_name)
+        if previous_handles is not None:
+            if not all(handle.transfer == "H2D" and handle.device_waited for handle in previous_handles):
+                raise AssertionError(f"D2H requires a WAIT_DEVICE-completed H2D handle for {tensor_name!r}")
+            expected_handle_count = 1 if entry.group_registration is not None else len(entry.storage_tensors)
+            if len(previous_handles) != expected_handle_count:
+                raise AssertionError(f"Swap handle group size changed for {tensor_name!r}")
+
+    @classmethod
+    def offload_many(cls, names: list[str]) -> None:
+        if not names:
+            return
+        cls._init()
+        worker = cls._release_worker
+        if worker is None:
+            raise RuntimeError("SwapEngine release worker is not initialized")
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate names in batched D2H")
+        entries = [SwapRegistry.require_entry(name) for name in names]
+        for name, entry in zip(names, entries, strict=True):
+            cls._validate_d2h_phase(name, entry)
+        all_tensors = tuple(tensor for entry in entries for tensor in entry.storage_tensors)
+        _reject_duplicate_storage(all_tensors, "batched D2H")
+        # Repeated transfers use execute's phase validation and retirement of
+        # the previous pinned H2D source.
+        if any(name in cls._handles for name in names) or any(
+            entry.group_registration is not None or len(entry.storage_tensors) != 1 for entry in entries
+        ):
+            for tensor in all_tensors:
+                validate_tensor_for_swap(tensor)
+            for name in names:
+                cls.execute(SwapAction(name, "", "D2H"))
+            return
+        tensors = [entry.storage_tensors[0].detach() for entry in entries]
+        handles = d2h_many(tensors, cls._offload_stream, names)
+        for name, handle in zip(names, handles, strict=True):
+            cls._handles[name] = (handle,)
+            worker.enqueue(name, handle, "npu")
+
+    @classmethod
+    def restore_many(cls, names: list[str]) -> None:
+        if not names:
+            return
+        cls._init()
+        worker = cls._release_worker
+        if worker is None:
+            raise RuntimeError("SwapEngine release worker is not initialized")
+        pending = []
+        for name in dict.fromkeys(names):
+            group = cls._handles.get(name)
+            if not group:
+                raise AssertionError(f"H2D lacks a live D2H handle for {name!r}")
+            if all(handle.transfer == "H2D" for handle in group):
+                continue
+            if not all(handle.transfer == "D2H" for handle in group):
+                raise AssertionError(f"Mixed swap handle phases for {name!r}")
+            pending.append(name)
+        if not pending:
+            return
+        if any(len(cls._handles[name]) != 1 or isinstance(cls._handles[name][0], SwapGroupHandle) for name in pending):
+            for name in pending:
+                cls.execute(SwapAction(name, "", "H2D"))
+            return
+        handles = [cls._handles[name][0] for name in pending]
+        for name, handle in zip(pending, handles, strict=True):
+            worker.cancel_pending_release(name, handle)
+        worker.drain_completed()
+        try:
+            restored = h2d_many(handles, cls._prefetch_stream)
+        except Exception:
+            for name, handle in zip(pending, handles, strict=True):
+                if handle.snapshot_shape is None:
+                    worker.enqueue(name, handle, "npu")
+            raise
+        for name, handle in zip(pending, restored, strict=True):
+            cls._handles[name] = (handle,)
+
+    @classmethod
+    def offload_snapshot_many(cls, names: list[str], sources: list[torch.Tensor]) -> None:
+        if len(names) != len(sources):
+            raise ValueError("names must match sources")
+        if not names:
+            return
+        cls._init()
+        stream = cls._offload_stream
+        if stream is None:
+            raise RuntimeError("SwapEngine offload stream is not initialized")
+        for source in sources:
+            validate_tensor_for_swap(source)
+        registered = []
+        try:
+            for name, source in zip(names, sources, strict=True):
+                SwapRegistry.register_tensor(source.new_empty(0), name)
+                registered.append(name)
+            for source in sources:
+                source.record_stream(stream)
+            handles = d2h_many(sources, stream, names)
+        except Exception:
+            for name in registered:
+                SwapRegistry.remove_entry_by_name(name)
+            raise
+        for name, source, handle in zip(names, sources, handles, strict=True):
+            # Registration detaches the empty tensor. Resize the exact header
+            # returned to checkpoint, since detach shares storage but not shape.
+            handle.tensor_npu = SwapRegistry.require_entry(name).payload
+            handle.snapshot_shape = source.shape
+            cls._handles[name] = (handle,)
+
+    @classmethod
     def on_operator_hook(cls, hook_name: str) -> None:
         if not cls._ready:
             cls._init()
@@ -229,16 +346,9 @@ class SwapEngine:
         action_type = str(action.type).upper()
 
         if action_type == "D2H":
-            entry = SwapRegistry.get_entry_by_name(tensor_name)
-            if entry is None:
-                raise RuntimeError(f"Swap tensor is not available: {tensor_name}")
+            entry = SwapRegistry.require_entry(tensor_name)
             previous_handles = cls._handles.get(tensor_name)
-            if previous_handles is not None:
-                if not all(handle.transfer == "H2D" and handle.device_waited for handle in previous_handles):
-                    raise AssertionError(f"D2H requires a WAIT_DEVICE-completed H2D handle for {tensor_name!r}")
-                expected_handle_count = 1 if entry.group_registration is not None else len(entry.storage_tensors)
-                if len(previous_handles) != expected_handle_count:
-                    raise AssertionError(f"Swap handle group size changed for {tensor_name!r}")
+            cls._validate_d2h_phase(tensor_name, entry)
 
             tensors = entry.storage_tensors
 

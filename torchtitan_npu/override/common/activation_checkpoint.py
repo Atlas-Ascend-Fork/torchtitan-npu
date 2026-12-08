@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from typing import cast
 
 import torch
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint_contexts
 from torchtitan.config import derive, override
 from torchtitan.distributed.activation_checkpoint import SelectiveAC
 
@@ -104,3 +106,60 @@ def update_save_ops(
 ) -> SelectiveACWithSaveOpEdits.Config:
     """Install the editing policy; ``edits`` defaults to empty (a no-op)."""
     return derive(cfg, SelectiveACWithSaveOpEdits.Config, save_op_edits=_parse_edits(edits))
+
+
+class MoEGmmSelectiveAC(SelectiveAC):
+    """Cache the W1 and W3 grouped-matmul outputs for ordinary Ascend EP."""
+
+    _GMM_OUTPUTS_TO_SAVE = 2
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(SelectiveAC.Config):
+        pass
+
+    @staticmethod
+    def _gmm_op():
+        try:
+            return torch.ops.aten._grouped_mm.default
+        except AttributeError as exc:
+            raise ValueError("moe_gmm requires the aten grouped-matmul operator") from exc
+
+    def get_save_ops(self) -> set:
+        # A set describes the grouped-matmul family. The context policy below
+        # limits saving to its first two calls, which are W1 and W3.
+        return {self._gmm_op()}
+
+    def _contexts(self):
+        gmm_op = self._gmm_op()
+        gmm_count = 0
+
+        def policy(ctx, op, *args, **kwargs):
+            nonlocal gmm_count
+            if op == gmm_op and not ctx.is_recompute:
+                save_output = gmm_count < self._GMM_OUTPUTS_TO_SAVE
+                gmm_count += 1
+                if save_output:
+                    return CheckpointPolicy.MUST_SAVE
+            return CheckpointPolicy.PREFER_RECOMPUTE
+
+        return create_selective_checkpoint_contexts(policy)
+
+    def _wrap_block(self, module, *, base_fqn=None):
+        return checkpoint_wrapper(
+            module,
+            context_fn=self._contexts,
+            preserve_rng_state=self.config.preserve_rng_state,
+            determinism_check=self.config.determinism_check,
+            early_stop=False,
+            debug=self.config.debug,
+        )
+
+
+@override(target=SelectiveAC.Config, description="Cache the first two grouped matmul outputs")
+def moe_gmm(cfg: SelectiveAC.Config) -> MoEGmmSelectiveAC.Config:
+    """Save the W1 and W3 grouped-matmul outputs for ordinary BF16 routed experts."""
+    if cfg.force_recompute_mm_shapes_by_fqns != SelectiveAC.Config().force_recompute_mm_shapes_by_fqns:
+        raise ValueError(
+            "moe_gmm uses a fixed save policy and does not support custom force_recompute_mm_shapes_by_fqns"
+        )
+    return derive(cfg, MoEGmmSelectiveAC.Config)

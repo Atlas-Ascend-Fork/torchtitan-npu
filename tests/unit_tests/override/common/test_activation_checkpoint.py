@@ -6,6 +6,7 @@
 """Contracts for the selective-AC save-op edit override."""
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ from torchtitan.config import Configurable, OverrideConfig, apply_overrides
 from torchtitan.config.override import parse_cli_imports
 from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
 
+from torchtitan_npu.override.common import activation_checkpoint
 from torchtitan_npu.override.common.activation_checkpoint import (
     SelectiveACWithSaveOpEdits,
     update_save_ops,
@@ -141,3 +143,46 @@ def test_policy_rejects_an_unresolvable_edit_when_building_save_set(op: str, err
 
     with pytest.raises(ValueError, match=error):
         config.build().get_save_ops()
+
+
+def test_moe_gmm_policy_saves_w1_and_w3_outputs(monkeypatch):
+    monkeypatch.setattr(activation_checkpoint, "create_selective_checkpoint_contexts", lambda policy: policy)
+
+    config = _Root.Config()
+    default_ops = config.activation_checkpoint.build().get_save_ops()
+    apply_overrides(OverrideConfig(imports=["torchtitan_npu.override.common.activation_checkpoint.moe_gmm"]), config)
+    ac = config.activation_checkpoint.build()
+    assert isinstance(ac, activation_checkpoint.MoEGmmSelectiveAC)
+    grouped_mm = torch.ops.aten._grouped_mm.default
+    assert ac.get_save_ops() == {grouped_mm}
+    assert _default_save_ops() == default_ops
+
+    policy = ac._contexts()
+    ctx = SimpleNamespace(is_recompute=False)
+    assert policy(ctx, grouped_mm) == activation_checkpoint.CheckpointPolicy.MUST_SAVE
+    assert policy(ctx, grouped_mm) == activation_checkpoint.CheckpointPolicy.MUST_SAVE
+    assert policy(ctx, grouped_mm) == activation_checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
+    assert policy(ctx, torch.ops.aten.relu.default) == activation_checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def test_moe_gmm_recomputes_grouped_mm_after_the_first_two_outputs(monkeypatch):
+    monkeypatch.setattr(activation_checkpoint, "create_selective_checkpoint_contexts", lambda policy: policy)
+    ac = activation_checkpoint.moe_gmm(SelectiveAC.Config()).build()
+    policy = ac._contexts()
+    ctx = SimpleNamespace(is_recompute=False)
+    grouped_mm = torch.ops.aten._grouped_mm.default
+
+    decisions = [policy(ctx, grouped_mm) for _ in range(4)]
+
+    assert decisions == [
+        activation_checkpoint.CheckpointPolicy.MUST_SAVE,
+        activation_checkpoint.CheckpointPolicy.MUST_SAVE,
+        activation_checkpoint.CheckpointPolicy.PREFER_RECOMPUTE,
+        activation_checkpoint.CheckpointPolicy.PREFER_RECOMPUTE,
+    ]
+
+
+def test_moe_gmm_rejects_custom_mm_config():
+    cfg = SelectiveAC.Config(force_recompute_mm_shapes_by_fqns=["custom"])
+    with pytest.raises(ValueError, match="force_recompute_mm_shapes_by_fqns"):
+        activation_checkpoint.moe_gmm(cfg)

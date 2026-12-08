@@ -23,6 +23,23 @@ def register_tensor(tensor: torch.Tensor | Sequence[torch.Tensor], tensor_name: 
     SwapRegistry.register_tensor(tensor, tensor_name)
 
 
+def offload_many(names: list[str]) -> None:
+    SwapEngine.offload_many(names)
+
+
+def restore_many(names: list[str]) -> None:
+    SwapEngine.restore_many(names)
+
+
+def offload_snapshot_many(names: list[str], tensors: list[torch.Tensor]) -> None:
+    SwapEngine.offload_snapshot_many(names, tensors)
+
+
+def offload_snapshot(name: str, tensor: torch.Tensor) -> None:
+    """Start D2H with an independent restore target for a checkpoint cache entry."""
+    SwapEngine.offload_snapshot(name, tensor)
+
+
 def register_group(
     tensors: Sequence[torch.Tensor],
     tensor_name: str,
