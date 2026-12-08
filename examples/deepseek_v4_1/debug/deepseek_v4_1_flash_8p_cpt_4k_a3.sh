@@ -196,4 +196,5 @@ bash scripts/run_train.sh \
     $CHECKPOINT_ARGS \
     --override.imports "${NPU_OPS_OVERRIDES[@]}" $OPTIMIZER_OVERRIDES \
     "${CLI_OVERRIDES[@]}" \
+    ${EXTRA_CLI_OVERRIDE:+"$EXTRA_CLI_OVERRIDE"} \
     "$@"

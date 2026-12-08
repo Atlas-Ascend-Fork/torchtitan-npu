@@ -135,13 +135,37 @@ bash examples/deepseek_v4_1/debug/deepseek_v4_1_flash_8p_sft_4k_a3.sh \
 A5 使用同样的调用方式，将 launcher 换为同目录
 `deepseek_v4_1_flash_8p_sft_4k_a5.sh`；它复用 A5 CPT wrapper，由后者继续负责量化与融合算子配置。
 
-需要覆盖官方 encoding 选项时，将参数放在同一个 override JSON 中，例如：
+通过 `EXTRA_CLI_OVERRIDE` 自定义 SFT loader 选项，然后执行对应的 A3 或 A5 SFT 启动命令。用单引号将模块名及其 JSON 参数作为一条导入项传入，JSON 中的空格会完整保留。
 
 ```sh
-'torchtitan_npu.override.deepseek_v4_1.vision_language_dataloader.sft={"thinking_mode":"thinking","drop_thinking":false,"reasoning_effort":"high"}'
+export EXTRA_CLI_OVERRIDE='torchtitan_npu.override.deepseek_v4_1.vision_language_dataloader.sft={"thinking_mode": "thinking", "drop_thinking": false, "reasoning_effort": "high"}'
 ```
 
 encoder 只调用模型目录 `encoding/encoding.py` 的 `encode_messages` 公共入口，并通过官方前缀编码求 assistant span；`drop_thinking` 使历史前缀变化时，改用完整对话的公开字段探针求边界。它不复刻工具合并、thinking 清理或逐消息渲染规则；若未来官方版本不再保持上述公共行为，loader 会在生成 loss mask 前明确失败，避免静默监督错位。
+
+#### A5 图文 SFT
+
+按 [Flash 完整主干多机训练](#flash-完整主干多机训练) 配置网卡。将 `NODE_IPS` 的 16 个示例地址换成参与训练的节点 IP，所有节点按相同顺序导出这份完整列表。`HF_ASSETS_PATH` 指向包含 tokenizer 和官方 `encoding/encoding.py` 的模型资源目录，`CKPT_INIT_LOAD_PATH` 指向初始权重，`CKPT_SAVE_LOAD_PATH` 指向各节点可访问的 checkpoint 目录。各节点从仓库根目录执行以下命令。
+
+```bash
+export NODE_IPS="192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,\
+192.0.2.5,192.0.2.6,192.0.2.7,192.0.2.8,\
+192.0.2.9,192.0.2.10,192.0.2.11,192.0.2.12,\
+192.0.2.13,192.0.2.14,192.0.2.15,192.0.2.16"
+export HF_ASSETS_PATH=/path/to/DeepSeek-V4.1-Flash
+export DATASET_PATH=/path/to/sft/train.jsonl
+export CKPT_INIT_LOAD_PATH=/path/to/DeepSeek-V4.1-Flash-bf16
+export CKPT_SAVE_LOAD_PATH=/path/to/sft-checkpoints
+
+bash examples/deepseek_v4_1/deepseek_v4_1_flash_sft_4k_a5.sh \
+    --training.steps 128 --lr-scheduler.total-steps 128
+```
+
+若要保存训练后的权重用于重载评估，在命令末尾追加 `--checkpoint.no-load-only`。从初始权重开始一轮新实验时，使用空的 checkpoint 输出目录。
+
+#### DOCCI 样例样本
+
+解压 DOCCI 样本后保留 `docci_sft.jsonl` 与 `images/` 的相对位置。在上面的启动命令中将 `DATASET_PATH` 设为解压后的 `docci_sft.jsonl`。 [DOCCI 样本 ZIP](https://raw.gitcode.com/cann/torchtitan-npu/attachment/uploads/3bb0f2e6-754f-4e63-ac67-c0b8ab689bf2/docci_samples.zip)
 
 ### 相同初始权重（生成与加载）
 
