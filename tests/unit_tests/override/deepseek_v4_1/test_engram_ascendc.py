@@ -5,56 +5,29 @@
 
 """CPU adapter checks; the fake buffer does not exercise pinned memory or HCCL."""
 
+import copy
 import sys
 import types
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from torchtitan.config import Configurable, OverrideConfig, TrainingConfig, apply_overrides
+from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 
 from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
     HostSparseOptimizersContainer,
     SparseAdam,
 )
+from torchtitan_npu.models.deepseek_v4_1.engram.core import Engram, EngramContextGate
 from torchtitan_npu.models.deepseek_v4_1.engram.host import _HAS_OPAQUE_OBJECT_API, HostEngramTable
 from torchtitan_npu.models.deepseek_v4_1.parallelize import _shard_engram_tables
 from torchtitan_npu.override.deepseek_v4_1.engram import ascendc, mxfp8
 
 pytestmark = pytest.mark.cpu
-
-
-def test_graph_parallelize_rejects_elastic_buffer_before_initializing_communication():
-    from torchtitan_npu.models.deepseek_v4_1.parallelize import parallelize_graph_trainer_deepseek_v4_1
-    from torchtitan_npu_recipes.graph_trainer.deepseek_v4_1 import (
-        graph_trainer_deepseek_v4_1_flash_40layers_16experts_text,
-    )
-
-    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(hf_assets_path="tests/assets/deepseek_v3")
-    table_config = recipe.model.layers[1].engram.table
-    from torchtitan.config import derive
-
-    recipe.model.layers[1].engram.table = derive(
-        table_config, ascendc.HostOffloadEngramTable.Config, num_max_tokens_per_rank=16, pin_memory=True
-    )
-    with torch.device("meta"):
-        model = recipe.model.build()
-    table = model.layers["1"].engram.table
-    with pytest.raises(NotImplementedError, match="ElasticBuffer is not supported"):
-        parallelize_graph_trainer_deepseek_v4_1(
-            model,
-            parallelism_context=None,
-            training=recipe.training,
-            parallelism=recipe.parallelism,
-            compile_config=recipe.compile,
-            activation_remat=recipe.activation_remat,
-            dump_folder="unused",
-        )
-    assert table._elastic_buffer is None and table.lookup_mesh is None
-    with pytest.raises(NotImplementedError, match="ElasticBuffer is not supported"):
-        table.enable_graph_training()
 
 
 class _Root(Configurable):
@@ -108,16 +81,17 @@ class _FakeBuffer:
         return reduced, unique
 
 
-@pytest.mark.parametrize("recompute", [False, True], ids=["eager", "full_ac"])
-def test_override_sparse_update_reuses_registered_storage(monkeypatch, recompute):
+@pytest.fixture
+def offload_engram(monkeypatch, request):
     monkeypatch.setattr(DefaultDeviceType, "_default_device_type", "cpu")
+    factory = getattr(request, "param", "host_offload")
     root = _Root.Config(
         table=HostEngramTable.Config(
             vocab_size=16,
             layer_id=0,
             ngram_orders=(2,),
             num_heads=1,
-            head_vocab_sizes=(11,),
+            head_vocab_sizes=(5,),
             embedding_dim=128,
             num_embeddings=12,
             require_token_id_map=False,
@@ -128,14 +102,27 @@ def test_override_sparse_update_reuses_registered_storage(monkeypatch, recompute
         OverrideConfig(
             imports=[
                 (
-                    "torchtitan_npu.override.deepseek_v4_1.engram.host_offload",
+                    f"torchtitan_npu.override.deepseek_v4_1.engram.{factory}",
                     {"num_max_tokens_per_rank": 4},
                 )
             ]
         ),
         root,
     )
-    table = root.table.build()
+    engram = Engram.Config(
+        table=root.table,
+        gate=EngramContextGate.Config(
+            hidden_size=8,
+            memory_dim=128,
+            num_branches=4,
+            param_init={
+                "wkv": partial(torch.nn.init.normal_, std=0.02),
+                "q_weight": torch.nn.init.ones_,
+                "k_weight": torch.nn.init.ones_,
+            },
+        ),
+    ).build()
+    table = engram.table
     assert isinstance(table, ascendc.HostOffloadEngramTable) and table.pin_memory
     # Simulate an already-sharded CPU weight; actual EP/HCCL needs NPU validation.
     table.weight = torch.nn.Parameter(torch.zeros(6, 128))
@@ -143,16 +130,27 @@ def test_override_sparse_update_reuses_registered_storage(monkeypatch, recompute
     table.ep_mesh = SimpleNamespace(size=lambda: 2, get_group=lambda: "ep")
     monkeypatch.setattr(ascendc, "_dedicated_engram_group", lambda group: "engram")
     monkeypatch.setattr(table, "_elastic_buffer_type", lambda: _FakeBuffer)
-    model = torch.nn.Module()
-    model.add_module("table", table)
     ignored = _shard_engram_tables(
-        model,
+        engram,
         edp_mesh=SimpleNamespace(size=lambda: 1),
         edp_mesh_dims=None,
         training=TrainingConfig(mixed_precision_param="bfloat16"),
     )
     assert ignored == {table.weight}
-    table.init_states(buffer_device=torch.device("cpu"))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        engram.init_states(buffer_device=torch.device("cpu"))
+    return engram
+
+
+@pytest.fixture
+def offload_table(offload_engram):
+    return offload_engram.table
+
+
+@pytest.mark.parametrize("recompute", [False, True], ids=["eager", "full_ac"])
+def test_override_sparse_update_reuses_registered_storage(offload_table, recompute):
+    table = offload_table
     buffer = table._elastic_buffer
     assert buffer.group == "engram" and buffer.kwargs["with_grad"]
     assert buffer.kwargs["num_cpu_bytes"] == 6 * 128 * 4
@@ -187,6 +185,130 @@ def test_override_sparse_update_reuses_registered_storage(monkeypatch, recompute
     table.weight = torch.nn.Parameter(table.weight.detach().clone())
     with pytest.raises(RuntimeError, match="storage was replaced"):
         table._distributed_lookup(torch.tensor([0]))
+
+
+@pytest.mark.skipif(not _HAS_OPAQUE_OBJECT_API, reason="GraphTrainer Host Engram requires opaque custom ops")
+@pytest.mark.parametrize("offload_engram", ["host_offload", "host_offload_mxfp8"], indirect=True)
+@pytest.mark.parametrize("hidden_grad", [True, False], ids=["hidden-anchor", "gate-anchor"])
+def test_joint_graph_engram_forward_replays_sparse_updates(monkeypatch, offload_engram, hidden_grad):
+    engram = offload_engram
+    table = engram.table
+    elastic_module = types.ModuleType("cann_ops_transformer.ops.mc2.common.elastic_buffer")
+    elastic_module.EngramFetchCtx = SimpleNamespace
+    monkeypatch.setitem(sys.modules, elastic_module.__name__, elastic_module)
+    reference = torch.nn.Embedding.from_pretrained(table.weight.detach().clone(), freeze=False, sparse=True)
+    reference_gate = copy.deepcopy(engram.gate)
+    optimizer = HostSparseOptimizersContainer.Config(
+        optimizers=[SparseAdam.Config(pattern=".*", lr=0.05, betas=(0.9, 0.999), eps=1e-08)],
+    ).build(model_parts=[table])
+    reference_optimizer = torch.optim.SparseAdam(reference.parameters(), lr=0.05)
+    table.enable_graph_training()
+    hidden = torch.randn(4, 4, 8, generator=torch.Generator().manual_seed(42), requires_grad=hidden_grad)
+    positions = torch.arange(4)
+    batches = (torch.tensor([4, 4, 5, 4]), torch.tensor([1, 3, 1, 4]))
+    low_precision = isinstance(table, mxfp8.MXFP8HostOffloadEngramTable)
+
+    def joint(x, ids, pos):
+        output = engram(x, ids, pos)
+        inputs = (x, *engram.gate.parameters()) if hidden_grad else tuple(engram.gate.parameters())
+        return output, torch.autograd.grad(output.square().mean(), inputs)
+
+    traced = minimal_fx_tracer(joint, module=engram)(hidden, batches[0], positions)
+    targets = {node.target for node in traced.gm.graph.nodes}
+    assert torch.ops.torchtitan_npu.ascendc_engram_lookup.default in targets
+    assert torch.ops.torchtitan_npu.ascendc_engram_lookup_backward.default in targets
+    assert table.pending_sparse_grad() is None
+    traced.gm.graph.eliminate_dead_code()
+    traced.gm.recompile()
+    replay = run_traced(traced, module=engram)
+    for tokens in batches:
+        actual, gradients = replay(hidden, tokens, positions)
+        rows = reference(table.hash(tokens, positions).flatten())
+        if low_precision:
+            # Match the BF16 backward boundary while forming the lookup independently.
+            cast_rows = rows.bfloat16()
+            rows = _reference_mxfp8_rows(rows) + (cast_rows - cast_rows.detach())
+        expected = hidden + reference_gate(hidden, rows.to(hidden.dtype))
+        reference_inputs = (*reference_gate.parameters(), reference.weight)
+        if hidden_grad:
+            reference_inputs = (hidden, *reference_inputs)
+        *expected_gradients, expected_grad = torch.autograd.grad(expected.square().mean(), reference_inputs)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        for actual_grad, model_grad in zip(gradients, expected_gradients, strict=True):
+            torch.testing.assert_close(actual_grad, model_grad, atol=0, rtol=0)
+        assert table.weight.grad is None
+        actual_grad = table.pending_sparse_grad()
+        expected_grad = expected_grad.coalesce()
+        torch.testing.assert_close(actual_grad.indices(), expected_grad.indices(), atol=0, rtol=0)
+        torch.testing.assert_close(actual_grad.values(), expected_grad.values(), atol=0, rtol=0)
+        optimizer.step()
+        reference.weight.grad = expected_grad
+        reference_optimizer.step()
+        torch.testing.assert_close(table.weight, reference.weight, atol=0, rtol=0)
+        assert table.pending_sparse_grad() is None
+        optimizer.zero_grad()
+        reference_optimizer.zero_grad(set_to_none=True)
+
+
+@pytest.mark.skipif(not _HAS_OPAQUE_OBJECT_API, reason="GraphTrainer Host Engram requires opaque custom ops")
+@pytest.mark.parametrize("offload_engram", ["host_offload", "host_offload_mxfp8"], indirect=True)
+def test_joint_graph_engram_forward_with_frozen_table(offload_engram):
+    engram = offload_engram
+    table = engram.table
+    table.weight.requires_grad_(False)
+    table.enable_graph_training()
+    master = table.weight.detach().clone()
+    tokens = torch.tensor([4, 4, 5, 4])
+    positions = torch.arange(tokens.numel())
+    hidden = torch.randn(4, 4, 8, generator=torch.Generator().manual_seed(42), requires_grad=True)
+
+    def joint(x, ids, pos):
+        output = engram(x, ids, pos)
+        return output, torch.autograd.grad(output.square().mean(), (x, *engram.gate.parameters()))
+
+    traced = minimal_fx_tracer(joint, module=engram)(hidden, tokens, positions)
+    targets = {node.target for node in traced.gm.graph.nodes}
+    assert torch.ops.torchtitan_npu.ascendc_engram_lookup.default in targets
+    assert torch.ops.torchtitan_npu.ascendc_engram_lookup_backward.default not in targets
+    output, gradients = run_traced(traced, module=engram)(hidden, tokens, positions)
+    rows = master[table.hash(tokens, positions).reshape(-1)]
+    if isinstance(table, mxfp8.MXFP8HostOffloadEngramTable):
+        rows = _reference_mxfp8_rows(rows)
+    expected = hidden + engram.gate(hidden, rows.to(hidden.dtype))
+    expected_gradients = torch.autograd.grad(expected.square().mean(), (hidden, *engram.gate.parameters()))
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    torch.testing.assert_close(gradients, expected_gradients, atol=0, rtol=0)
+    assert table.pending_sparse_grad() is None
+    assert table.weight.grad is None
+    torch.testing.assert_close(table.weight, master, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _HAS_OPAQUE_OBJECT_API, reason="GraphTrainer Host Engram requires opaque custom ops")
+@pytest.mark.parametrize("field", ["rows", "send_counts", "recv_local_entry"])
+def test_compiled_fetch_rejects_invalid_result_metadata(monkeypatch, offload_table, field):
+    buffer = offload_table._elastic_buffer
+    real_fetch = buffer.engram_fetch
+
+    def malformed_fetch(indices):
+        rows, context = real_fetch(indices)()
+        if field == "rows":
+            rows = rows.to(torch.bfloat16)
+        else:
+            setattr(context, field, getattr(context, field)[:-1])
+        return lambda: (rows, context)
+
+    monkeypatch.setattr(buffer, "engram_fetch", malformed_fetch)
+    offload_table.enable_graph_training()
+    with pytest.raises(RuntimeError, match=f"Engram Fetch returned {field} with"):
+        offload_table._distributed_lookup(torch.tensor([0, 1]), gradient_anchor=torch.ones((), requires_grad=True))
+
+
+def _reference_mxfp8_rows(rows):
+    blocks = rows.detach().unflatten(-1, (-1, 32))
+    exponent = torch.ceil(torch.log2(blocks.abs().amax(-1) / 448)).clamp(-127, 127)
+    scale = torch.exp2(exponent)
+    values = (blocks / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    return (values * scale[..., None]).flatten(-2).bfloat16()
 
 
 def test_mxfp8_override_refreshes_derived_storage(monkeypatch):
@@ -248,10 +370,14 @@ def test_mxfp8_override_refreshes_derived_storage(monkeypatch):
     torch.testing.assert_close(scale[1].float(), untouched_scale.float(), rtol=0, atol=0)
 
     loaded = {"weight": torch.full_like(table.weight, 0.125)}
+    loaded["weight"][0, :32].zero_()
     table.load_state_dict(loaded)
     expected_storage, expected_scale = mxfp8._quantize_mxfp8_rows(table.weight)
     torch.testing.assert_close(storage.float(), expected_storage.float(), rtol=0, atol=0)
     torch.testing.assert_close(scale.float(), expected_scale.float(), rtol=0, atol=0)
+    restored_rows = table._distributed_lookup(ids)
+    torch.testing.assert_close(restored_rows, _reference_mxfp8_rows(loaded["weight"][ids]), rtol=0, atol=0)
+    torch.testing.assert_close(restored_rows[0, :32], torch.zeros(32, dtype=torch.bfloat16), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("backend", ["torch", "fp32", "mxfp8"])
@@ -393,10 +519,7 @@ def test_compiled_lookup_preserves_sparse_updates(monkeypatch, compiler_cache, b
                 if backend == "fp32":
                     return rows
                 # Independent arithmetic oracle; straight-through gradient to master rows.
-                blocks = rows.detach().unflatten(-1, (-1, 32))
-                scale = torch.exp2(torch.ceil(torch.log2(blocks.abs().amax(-1) / 448)))
-                values = (blocks / scale[..., None]).to(torch.float8_e4m3fn).float()
-                decoded = (values * scale[..., None]).flatten(-2).bfloat16().float()
+                decoded = _reference_mxfp8_rows(rows).float()
                 return rows + (decoded - rows).detach()
 
             expected_a = reference_rows(ids_a) * reference_gain

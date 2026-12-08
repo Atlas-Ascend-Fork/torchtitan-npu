@@ -61,9 +61,6 @@ class HostOffloadEngramTable(HostEngramTable):
         num_max_tokens_per_rank: int
         pin_memory: bool = True
 
-    def validate_graph_training(self) -> None:
-        raise NotImplementedError("GraphTrainer supports Torch Host Engram lookup; ElasticBuffer is not supported.")
-
     def __init__(self, config: Config):
         super().__init__(config)
         if config.num_max_tokens_per_rank <= 0:
@@ -87,6 +84,7 @@ class HostOffloadEngramTable(HostEngramTable):
             raise ValueError("AscendC Host Engram requires pin_memory=True for direct storage registration.")
         self.num_max_tokens_per_rank = config.num_max_tokens_per_rank
         self.pin_memory = config.pin_memory
+        self._graph_lookup_enabled = False
         self._registered_storage: torch.Tensor | None = None
         self._registered_scale: torch.Tensor | None = None
         self._elastic_buffer = None
@@ -222,6 +220,10 @@ class HostOffloadEngramTable(HostEngramTable):
                 self._fetch_scale(),
             )
 
+    def enable_graph_training(self) -> None:
+        super().enable_graph_training()
+        self._graph_lookup_enabled = True
+
     def _lookup_dtype(self) -> torch.dtype:
         return torch.float32
 
@@ -243,10 +245,12 @@ class HostOffloadEngramTable(HostEngramTable):
     def _distributed_lookup(
         self, row_ids: torch.Tensor, *, gradient_anchor: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if gradient_anchor is not None:
-            raise NotImplementedError("GraphTrainer supports Torch Host Engram lookup; ElasticBuffer is not supported.")
-        if torch.compiler.is_compiling():
-            return compiled_lookup(self, row_ids)
+        if self._graph_lookup_enabled or torch.compiler.is_compiling():
+            anchor = self._resolve_lookup_anchor(gradient_anchor)
+            if self._graph_lookup_enabled and not self.graph_training:
+                # Frozen tables still need the opaque Fetch boundary during FX capture.
+                anchor = anchor.detach()
+            return compiled_lookup(self, row_ids, anchor=anchor)
         flat_ids = row_ids.reshape(-1)
         return _EngramFetchSparseOffload.apply(self.weight, flat_ids, self, self._grad_keepalive).view(
             *row_ids.shape, self.embedding_dim

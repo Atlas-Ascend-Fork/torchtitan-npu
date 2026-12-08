@@ -3,10 +3,10 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Compile boundary for CANN Host lookup and sparse-gradient accumulation.
+"""Graph boundary for CANN Host lookup and sparse-gradient accumulation.
 
-Communication and CPU work execute at runtime inside the custom ops. This is
-torch.compile integration, not device-graph capture of the Host optimizer.
+Communication and CPU work execute at runtime inside the custom ops. The
+joint training graph supplies an explicit differentiable anchor for FetchGrad.
 """
 
 from typing import TYPE_CHECKING, cast
@@ -20,13 +20,13 @@ if TYPE_CHECKING:
     from .ascendc import HostOffloadEngramTable
 
 
-def compiled_lookup(table: "HostOffloadEngramTable", row_ids: torch.Tensor) -> torch.Tensor:
+def compiled_lookup(table: "HostOffloadEngramTable", row_ids: torch.Tensor, *, anchor: torch.Tensor) -> torch.Tensor:
     if not host._HAS_OPAQUE_OBJECT_API:
         raise RuntimeError("Compiled AscendC Host Engram requires the PyTorch opaque-object API.")
     return _lookup(
         table.weight,
         row_ids.reshape(-1),
-        table._grad_keepalive,
+        anchor,
         table._ep_size * table._efsdp_size,
         table.num_max_tokens_per_rank,
         table._lookup_dtype(),
@@ -36,6 +36,11 @@ def compiled_lookup(table: "HostOffloadEngramTable", row_ids: torch.Tensor) -> t
 
 if host._HAS_OPAQUE_OBJECT_API:
     from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTableHandle
+
+    def _fetch_metadata_sizes(num_rows: int, rank_size: int, capacity: int) -> tuple[int, ...]:
+        # EngramFetchCtx uses 32-byte send-count slots and reserves capacity
+        # received entries per source rank.
+        return num_rows, rank_size * 8, rank_size, capacity * rank_size, 1
 
     @torch.library.custom_op("torchtitan_npu::ascendc_engram_lookup", mutates_args=())
     def _lookup(
@@ -48,7 +53,23 @@ if host._HAS_OPAQUE_OBJECT_API:
         table: HostEngramTableHandle,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         rows, fetch = cast("HostOffloadEngramTable", table.value)._fetch_rows(row_ids)
-        return rows, fetch.perm, fetch.send_counts, fetch.recv_counts, fetch.recv_local_entry, fetch.num_recv
+        num_rows = row_ids.numel()
+        expected_shape = (num_rows, weight.shape[1])
+        if rows.shape != expected_shape or rows.dtype != output_dtype or rows.device != row_ids.device:
+            raise RuntimeError(
+                f"Engram Fetch returned rows with {rows.shape}, {rows.dtype}, {rows.device}; "
+                f"expected {expected_shape}, {output_dtype}, {row_ids.device}."
+            )
+        metadata = (fetch.perm, fetch.send_counts, fetch.recv_counts, fetch.recv_local_entry, fetch.num_recv)
+        names = ("perm", "send_counts", "recv_counts", "recv_local_entry", "num_recv")
+        sizes = _fetch_metadata_sizes(num_rows, rank_size, capacity)
+        for name, tensor, size in zip(names, metadata, sizes, strict=True):
+            if tensor.shape != (size,) or tensor.dtype != torch.int32 or tensor.device != row_ids.device:
+                raise RuntimeError(
+                    f"Engram Fetch returned {name} with {tensor.shape}, {tensor.dtype}, {tensor.device}; "
+                    f"expected {(size,)}, torch.int32, {row_ids.device}."
+                )
+        return (rows, *metadata)
 
     # Fetch is a read of the input weight and can be recomputed by AC, as in
     # eager mode. Each call returns its own backward metadata; each table has
@@ -56,21 +77,11 @@ if host._HAS_OPAQUE_OBJECT_API:
 
     @_lookup.register_fake
     def _lookup_fake(weight, row_ids, keepalive, rank_size, capacity, output_dtype, table):
-        # CANN ElasticBuffer's EngramFetchCtx / engram_fetch_train meta kernel
-        # define these as 1D int32 tensors on the indices device. send_counts
-        # uses a 32-byte slot (8 int32s) per rank; received entries reserve
-        # capacity rows per source rank. ElasticBuffer validates this layout
-        # before FetchGrad. See ops-transformer df1d648, elastic_buffer.py.
-        def metadata(size):
-            return row_ids.new_empty((size,), dtype=torch.int32)
-
+        num_rows = row_ids.numel()
+        sizes = _fetch_metadata_sizes(num_rows, rank_size, capacity)
         return (
-            row_ids.new_empty((row_ids.numel(), weight.shape[1]), dtype=output_dtype),
-            metadata(row_ids.numel()),
-            metadata(rank_size * 8),
-            metadata(rank_size),
-            metadata(capacity * rank_size),
-            metadata(1),
+            row_ids.new_empty((num_rows, weight.shape[1]), dtype=output_dtype),
+            *(row_ids.new_empty((size,), dtype=torch.int32) for size in sizes),
         )
 
     def _setup_context(ctx, inputs, output):

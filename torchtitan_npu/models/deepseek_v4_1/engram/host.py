@@ -441,20 +441,25 @@ class HostEngramTable(EngramTable):
         finally:
             self._pending_sparse_grad = pending
 
+    def _resolve_lookup_anchor(self, gradient_anchor: torch.Tensor | None) -> torch.Tensor:
+        if not self.graph_training:
+            return self._grad_keepalive
+        if gradient_anchor is None:
+            raise ValueError("GraphTrainer Host Engram requires a differentiable gate anchor.")
+        if torch.is_grad_enabled() and not gradient_anchor.requires_grad:
+            raise ValueError("GraphTrainer Host Engram requires a trainable gate scale or hidden-state input.")
+        return gradient_anchor
+
     def _distributed_lookup(
         self, row_ids: torch.Tensor, *, gradient_anchor: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if self.graph_training:
-            if gradient_anchor is None:
-                raise ValueError("GraphTrainer Host Engram requires a differentiable gate anchor.")
-            if torch.is_grad_enabled() and not gradient_anchor.requires_grad:
-                raise ValueError("GraphTrainer Host Engram requires a trainable gate scale or hidden-state input.")
+        anchor = self._resolve_lookup_anchor(gradient_anchor)
         if not _HAS_OPAQUE_OBJECT_API:
             # Torch builds without the opaque-object API keep the legacy
             # autograd lookup: eager training only.
             if torch.compiler.is_compiling():
                 raise RuntimeError("Torch Host Engram lookup currently supports eager training only.")
-            return HostEngramLookup.apply(self.weight, row_ids, self, self._grad_keepalive)
+            return HostEngramLookup.apply(self.weight, row_ids, self, anchor)
         # The host lookup runs behind a custom-op boundary so torch.compile
         # fullgraph treats it as an opaque node instead of tracing the
         # data-dependent all_to_all / CPU row access. The same op serves the
@@ -462,7 +467,7 @@ class HostEngramTable(EngramTable):
         return _host_engram_lookup(
             self.weight,
             row_ids,
-            gradient_anchor if self.graph_training else self._grad_keepalive,
+            anchor,
             self._ep_size > 1,
             self._host_lookup_handle,
         )[0]
