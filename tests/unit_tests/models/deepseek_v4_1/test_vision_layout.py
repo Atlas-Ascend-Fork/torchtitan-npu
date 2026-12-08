@@ -37,7 +37,9 @@ def _multimodal_model():
     return model
 
 
-@pytest.mark.parametrize("grids", ((), ((3, 3),), ((3, 6), (6, 3))), ids=("text-dummy", "single-image", "two-grids"))
+@pytest.mark.parametrize(
+    "grids", ((), ((1, 3, 3),), ((1, 3, 6), (1, 6, 3))), ids=("text-dummy", "single-image", "two-grids")
+)
 def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
     model = _multimodal_model()
     reference = deepcopy(model)
@@ -51,9 +53,10 @@ def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
         types = torch.cat((types[:boundary], torch.full((2,), TEXT), types[boundary:]))
         indices = torch.cat((indices[:boundary], torch.full((2,), -1), indices[boundary:]))
     generator = torch.Generator().manual_seed(17)
-    image_grid = torch.tensor(grids or ((1, 1),))
+    image_grid = torch.tensor(grids or ((1, 1, 1),))
     patches = pad_sequence(
-        [torch.randn(int(h * w), 588, generator=generator) for h, w in image_grid.tolist()], batch_first=True
+        [torch.randn(int(t * h * w), 588, generator=generator) for t, h, w in image_grid.tolist()],
+        batch_first=True,
     )
     actual, image_mask = model._modality_inputs(
         tokens, pixel_values=patches, image_grid=image_grid, image_feature_indices=indices, token_types=types
@@ -68,7 +71,10 @@ def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
     ):
         expected[types.unsqueeze(0) == kind] = parameter
     features = torch.cat(
-        [row[: ((h + 2) // 3) * ((w + 2) // 3)] for row, (h, w) in zip(visual, image_grid.tolist(), strict=True)]
+        [
+            row[: int(t) * ((h + 2) // 3) * ((w + 2) // 3)]
+            for row, (t, h, w) in zip(visual, image_grid.tolist(), strict=True)
+        ]
     )
     if grids:
         for token, feature in enumerate(indices.tolist()):

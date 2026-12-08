@@ -616,12 +616,10 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         image_patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run the tower and write its features into the token embeddings."""
-        from .vision.data import scatter_image_features
-
         if pixel_values.ndim == 4:
             pixel_values = pixel_values.flatten(0, 1)
         if image_grid.ndim == 3:
-            image_grid = image_grid.flatten(0, 1)
+            image_grid = image_grid.reshape(-1, 3)
         hidden = self.tok_embeddings(tokens)
         if token_types is not None:
             hidden = self.image_marker_embeddings(hidden, token_types)
@@ -630,8 +628,10 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
             features = visual.index_select(0, image_feature_indices.clamp_min(0)).to(hidden.dtype)
             return torch.where(image_feature_indices.unsqueeze(-1) >= 0, features, hidden)
         ratio = self.vision_encoder.aligner.downsample_ratio
-        counts = ((image_grid[:, 0].to(torch.long) + ratio - 1) // ratio) * (
-            (image_grid[:, 1].to(torch.long) + ratio - 1) // ratio
+        counts = (
+            image_grid[:, 0].to(torch.long)
+            * ((image_grid[:, 1].to(torch.long) + ratio - 1) // ratio)
+            * ((image_grid[:, 2].to(torch.long) + ratio - 1) // ratio)
         )
         flat_visual = (
             torch.cat(
@@ -641,7 +641,18 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
             if counts.numel()
             else visual.new_empty((0, visual.shape[-1]))
         )
-        return scatter_image_features(hidden, flat_visual, image_feature_indices)
+        from torchtitan.models.common.multimodal import (
+            add_zero_vision_dependency,
+            gather_vision_embeds,
+        )
+
+        if flat_visual.shape[0] == 0:
+            return add_zero_vision_dependency(hidden, flat_visual)
+        return gather_vision_embeds(
+            hidden,
+            vision_bank_VD=flat_visual,
+            vision_bank_indices_T=image_feature_indices,
+        )
 
     def forward(  # pyrefly: ignore [bad-override]
         self,

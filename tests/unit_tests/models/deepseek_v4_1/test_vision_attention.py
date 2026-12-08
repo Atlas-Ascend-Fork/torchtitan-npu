@@ -33,7 +33,7 @@ def _dense_reference(module, x, cos, sin, lengths):
 
 @pytest.mark.parametrize(
     ("unbatched", "grids"),
-    [(True, [[2, 3]]), (False, [[2, 3]]), (False, [[1, 3]]), (False, [[2, 3], [1, 3]])],
+    [(True, [[1, 2, 3]]), (False, [[1, 2, 3]]), (False, [[1, 1, 3]]), (False, [[1, 2, 3], [1, 1, 3]])],
     ids=["unbatched", "single-image", "padded-single-image", "padded-images"],
 )
 def test_vision_attention_4d_sdpa_matches_dense_outputs_and_gradients(monkeypatch, unbatched, grids):
@@ -43,7 +43,7 @@ def test_vision_attention_4d_sdpa_matches_dense_outputs_and_gradients(monkeypatc
         attention.init_states(buffer_device=torch.device("cpu"))
     generator = torch.Generator().manual_seed(17)
     inputs = torch.randn(len(grids), 6, 8, generator=generator)
-    lengths = [height * width for height, width in grids]
+    lengths = [num_frames * height * width for num_frames, height, width in grids]
     valid = torch.arange(6)[None, :] < torch.tensor(lengths)[:, None]
     cos, sin = _vision_rope_batch(torch.tensor(grids), 6, 2, 10000.0, inputs.device)
     reference_inputs = inputs.clone().requires_grad_()
