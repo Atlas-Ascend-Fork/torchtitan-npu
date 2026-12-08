@@ -168,19 +168,20 @@
 <li><code>SDC.Config.build(...)</code>：模型及编译包装完成后，传入模型和梯度累积步数，一次完成全部初始化。</li>
 <li><code>finalize_sdc_step()</code>：训练步骤成功完成后调用。</li>
 </ul>
-<pre><code class="language-python">import torch
-import torch.nn as nn
-from torchtitan.trainer import Trainer
+<pre><code class="language-python">from types import SimpleNamespace
 
+import torch
+import torch.nn as nn
+
+from torchtitan_npu.config.configs import CompileConfig, ModelCompileConfig
 from torchtitan_npu.extensions.components.sdc import SDC
 
 # 1. 配置 compiled SDC 的训练约束。
 # trainer_config 用于校验当前训练配置满足 compiled SDC 的约束。
-trainer_config = Trainer.Config()
-trainer_config.compile.enable = True
-trainer_config.compile.components = [&quot;model&quot;]
-trainer_config.compile.backend = &quot;inductor&quot;
-trainer_config.parallelism.pipeline_parallel_degree = 1
+trainer_config = SimpleNamespace(
+    compile=CompileConfig(model=ModelCompileConfig(backend=&quot;inductor&quot;)),
+    parallelism=SimpleNamespace(pipeline_parallel_degree=1),
+)
 
 sdc_config = SDC.Config(
     gradient_enabled=True,

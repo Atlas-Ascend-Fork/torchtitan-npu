@@ -205,9 +205,7 @@ compiled gradient、checksum 或 typed HCCL 控制。</p>
   --sdc.gradient-enabled \
   --sdc.with-checksum \
   --sdc.hccl-mode 2 \
-  --compile.enable \
-  --compile.components model \
-  --compile.backend inductor
+  --compile.model.backend inductor
 </code></pre>
 <p>typed SDC 参数说明如下：</p>
 <table>
@@ -286,8 +284,7 @@ CLI 指定非零 HCCL 模式时，在导入 torch-npu 后覆盖原生关闭值 <
 pass/custom op 调用 <code>torch_npu.matmul_checksum</code>，把 native checksum 调用插入 compiled graph。</p>
 <p>compiled SDC 要求：</p>
 <ul>
-<li><code>compile.enable=true</code>，且 <code>compile.components</code> 包含 <code>model</code>。</li>
-<li><code>compile.backend=inductor</code>。</li>
+<li><code>compile.model</code> 已配置，且 <code>compile.model.backend=inductor</code>。</li>
 <li><code>parallelism.pipeline_parallel_degree=1</code>，不支持流水线并行。</li>
 <li>HCCL 检测在模型构建完成后一次性启用，覆盖此后的 forward、backward 和训练步骤间
   collective，不覆盖 Trainer 构造期间的初始化通信。启用 HCCL SDC 可能带来额外性能损耗。</li>
