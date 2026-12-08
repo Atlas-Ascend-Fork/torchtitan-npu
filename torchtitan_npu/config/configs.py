@@ -138,7 +138,7 @@ class QuantizationExtensionConfig:
     """Add attention/mHC/MoE-routing NPU ops to the selective-AC MUST_SAVE
     list (1-3, cumulative; recipe-independent). Off (0) by default."""
     all_to_all_quant_format: AllToAllQuantFormat | None = None
-    """Optional DeepEP activation wire format; ``None`` preserves BF16 communication."""
+    """Optional EP activation wire format; ``None`` preserves BF16 communication."""
 
     def validate(self) -> None:
         if self.fsdp_prequantize_dtype not in ("fp8", "mxfp4"):

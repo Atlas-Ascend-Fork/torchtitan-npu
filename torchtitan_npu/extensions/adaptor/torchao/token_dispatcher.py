@@ -11,7 +11,7 @@ __all__ = ["get_mxfp8_deepep_dispatcher_cls", "resolve_mxfp8_deepep_dispatcher_f
 
 from copy import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from torchao_npu.ops.mxfp8_deepep_payload import (
@@ -27,31 +27,35 @@ if TYPE_CHECKING:
     from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
 
 
-def resolve_mxfp8_deepep_dispatcher_factory(routed_config):
-    """Resolve CANN once through the public override without mutating the model tree."""
-    from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
-
+def _resolve_mxfp8_dispatcher_factory(routed_config, dispatcher_cls, override_name, specialize):
+    """Resolve the backend via its public override without mutating the model tree."""
     probe = copy(routed_config)
-    if type(probe.token_dispatcher) is not DeepEPTokenDispatcher.Config:
-        probe.token_dispatcher = derive(probe.token_dispatcher, DeepEPTokenDispatcher.Config)
+    if type(probe.token_dispatcher) is not dispatcher_cls.Config:
+        probe.token_dispatcher = derive(probe.token_dispatcher, dispatcher_cls.Config)
     apply_overrides(
-        OverrideConfig(imports=["torchtitan_npu.override.common.token_dispatcher.asc_deepep"]),
+        OverrideConfig(imports=[f"torchtitan_npu.override.common.token_dispatcher.{override_name}"]),
         probe,
     )
-    owner = type(probe.token_dispatcher)._owner
-    if owner is None or owner is DeepEPTokenDispatcher:
-        raise ValueError("Could not resolve the CANN DeepEP dispatcher for MXFP8 communication")
-    cann_cls = cast("type[DeepEPTokenDispatcher]", owner)
+    asc_cls = type(probe.token_dispatcher)._owner
+    if asc_cls is None or asc_cls is dispatcher_cls:
+        raise ValueError(f"Could not resolve the NPU {dispatcher_cls.__name__} override for MXFP8 communication")
 
-    def factory(parent_cls: type | None) -> type[DeepEPTokenDispatcher]:
-        if parent_cls is DeepEPTokenDispatcher:
-            parent_cls = cann_cls
-        if parent_cls is None or not issubclass(parent_cls, cann_cls):
-            raise ValueError(f"MXFP8 DeepEP requires a CANN DeepEP dispatcher, got {parent_cls}")
-        # ``get_mxfp8_deepep_dispatcher_cls`` already caches one class per dispatcher.
-        return get_mxfp8_deepep_dispatcher_cls(parent_cls)
+    def factory(parent_cls):
+        if parent_cls is dispatcher_cls:
+            parent_cls = asc_cls
+        if parent_cls is None or not issubclass(parent_cls, asc_cls):
+            raise ValueError(f"MXFP8 communication requires {asc_cls.__name__}, got {parent_cls}")
+        return specialize(parent_cls)
 
     return factory
+
+
+def resolve_mxfp8_deepep_dispatcher_factory(routed_config):
+    from torchtitan.models.common.moe.token_dispatcher import DeepEPTokenDispatcher
+
+    return _resolve_mxfp8_dispatcher_factory(
+        routed_config, DeepEPTokenDispatcher, "asc_deepep", get_mxfp8_deepep_dispatcher_cls
+    )
 
 
 class _MXFP8DeepEPDispatch(torch.autograd.Function):

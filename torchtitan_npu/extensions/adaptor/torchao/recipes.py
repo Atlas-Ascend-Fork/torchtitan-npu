@@ -312,9 +312,8 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
     """Replace only the EP dispatcher; routed experts keep their own quantizer.
 
     The wire format is the experts' activation quantizer, so this converter runs
-    after the recipe has quantized ``w13``/``w2``. Only the DeepEP backend is
-    ported on this branch; a Standard all-to-all dispatcher fails fast instead of
-    silently falling back to a high-precision exchange.
+    after the recipe has quantized ``w13``/``w2``. Select the MXFP8 dispatcher
+    for the model's existing Standard AllToAll or DeepEP backend.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -334,7 +333,9 @@ class NpuAllToAllQuantizeConverter(QuantizationConverter):
 
             return DeepEPTokenDispatcher.Config, resolve_mxfp8_deepep_dispatcher_factory(routed_config)
         if isinstance(dispatcher_config, AllToAllTokenDispatcher.Config):
-            raise ValueError(f"MXFP8 communication for Standard AllToAll is not supported at {fqn}.token_dispatcher")
+            from .standard_token_dispatcher import resolve_mxfp8_alltoall_dispatcher_factory
+
+            return AllToAllTokenDispatcher.Config, resolve_mxfp8_alltoall_dispatcher_factory(routed_config)
         raise ValueError(
             f"MXFP8 communication does not support {type(dispatcher_config).__qualname__} at {fqn}.token_dispatcher"
         )

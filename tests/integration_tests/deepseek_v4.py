@@ -42,6 +42,14 @@ def build_deepseek_v4_checkpoint_resume_test_list() -> list[OverrideDefinitions]
 def build_deepseek_v4_quantized_test_list() -> list[OverrideDefinitions]:
     return [
         OverrideDefinitions(
+            test_name="dsv4_mxfp8_standard_alltoall_ep2",
+            test_descr="DeepSeek-V4 Standard AllToAll MXFP8, two eager training steps on A5",
+            env_vars={"MODULE": _OPTIONAL_RECIPES, "CONFIG": "dsv4_mxfp8_standard_alltoall_ep2"},
+            ngpu=2,
+            check_loss=False,
+            expected_steps=((1, 2),),
+        ),
+        OverrideDefinitions(
             test_name="dsv4_mxfp4_communication_fsdp2",
             test_descr="MXFP4 QAT communication, two forward/backward/optimizer steps on A5",
             env_vars={"MODULE": _OPTIONAL_RECIPES, "CONFIG": "dsv4_mxfp4_communication_fsdp2"},

@@ -226,7 +226,21 @@ attention 等 dense 权重仍使用 FP8。专家在 `[E, N, K]` 布局下沿 K �
 
 ## MoE 专家激活 MXFP8 通信
 
-Python 字段 `config.extension.quantization.all_to_all_quant_format` 控制 EP token 通信的量化格式，默认 `None`，关闭通信量化。通信后端由模型 recipe 选择。当前 `mxfp8` 适用于 CANN DeepEP，Standard AllToAll 暂未接入。
+Python 字段 `config.extension.quantization.all_to_all_quant_format` 控制 EP token 通信的量化格式，默认 `None`，关闭通信量化。通信后端由模型 recipe 选择。`mxfp8` 支持 Standard AllToAll 和 CANN DeepEP。
+
+### Standard AllToAll 启用方式
+
+使用已选择 Standard AllToAll 的 eager recipe，将 expert parallel degree 设为大于 1，并设置：
+
+```python
+config.extension.quantization.enable_quantized_training = True
+config.extension.quantization.recipe = "all_block_fp8"
+config.extension.quantization.all_to_all_quant_format = "mxfp8"
+```
+
+需要单独安装支持 MXFP8 all-to-all 的 `torchao_npu`，并使用支持 Block MX grouped matmul 的 NPU 和 CANN/HCCL 环境。`w13`、`w2` 须使用相同的 E4M3 激活量化配置。converter 自动选择标准后端的 MXFP8 dispatcher，已有的 `asc` override 可保留。EP=1 时仍走本地路由。
+
+Dispatch 前向和 combine 反向使用 HCCL 传输 E4M3 数据与 E8M0 scale，专家计算可直接复用收到的量化张量。Combine 前向、dispatch 反向和 router score 交换保持原精度。
 
 ### DeepEP 启用方式
 
@@ -265,7 +279,7 @@ dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。c
 | `enable-fsdp-prequantize` | `False` | 启用 FSDP 参数 all-gather 前预量化 |
 | `fsdp-prequantize-dtype` | `fp8` | Routed experts 的预量化通信格式；`mxfp4` 要求专家启用 MXFP4 QAT。`all_block_fp8` 下 attention 等 dense 权重仍使用 FP8 通信，启用范围由白名单决定 |
 | `fsdp-prequantize-fqns` | `None` | 预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 `.attention.wq_b,.attention.wo_a`）；`None` 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 的 Block FP8 投影），显式空表与开关同开报 `ValueError`，命中但对齐失败的权重启动即报错 |
-| `all-to-all-quant-format` | `None` | EP token 通信量化格式；`mxfp8` 仅支持 CANN DeepEP，需 `enable-quantized-training` 与 Block MX 专家配置 |
+| `all-to-all-quant-format` | `None` | EP token 通信量化格式；`mxfp8` 支持 Standard AllToAll 和 CANN DeepEP，需 `enable-quantized-training` 与 Block MX 专家配置 |
 | `kv-norm-quantization.format` | 未设置 | V4 nope KV Cache 量化格式，目前为 `mxfp8`（8 bit E4M3） |
 | `kv-norm-quantization.fqns` | 空列表 | V4 的量化插入位置，脚本使用 `.attention.kv_norm,.attention.compressor.norm,.attention.compressor_128.norm` |
 | `kv-norm-quantization.block-size` | `32` | V4 KV Cache MXFP8 的 block size；A5 脚本使用 `64` |

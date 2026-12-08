@@ -132,18 +132,59 @@ def configure_dispatchers_for_compile(model: torch.nn.Module, *, eager_all_to_al
 
 
 class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
-    """Token dispatcher for EP>1 with NPU fused permute/unpermute kernels.
+    """Standard EP dispatcher with fused NPU token permutations.
 
-    Overrides only ``dispatch`` and ``combine``. The all-to-all exchange
-    helpers (``_token_count_exchange``, ``_sync_token_count_exchange``,
-    ``_dispatch_token_exchange``, ``_combine_token_exchange``) and
-    ``_permute`` / ``_unpermute`` (rank-major <-> expert-major) are inherited
-    from ``AllToAllTokenDispatcher``.
+    Activation hooks provide exchange and rerouting for specialized wire formats.
+    Token counts and router scores use the inherited all-to-all helpers.
     """
 
     @dataclass(kw_only=True, slots=True)
     class Config(AllToAllTokenDispatcher.Config):
         pass
+
+    def dispatch_activation_exchange(
+        self,
+        routed_input_ND: torch.Tensor,
+        pg: str,
+        output_splits: list[int],
+        input_splits: list[int],
+    ) -> torch.Tensor:
+        """Exchange activations; router scores use ``_dispatch_token_exchange``."""
+        return self._dispatch_token_exchange(routed_input_ND, pg, output_splits, input_splits)
+
+    def reroute_activation(
+        self,
+        routed_input_RD: torch.Tensor,
+        expert_token_num_per_rank: torch.Tensor,
+        routed_scores_rank_major_R: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """Return expert-major tokens and scores, the inverse row map, and expert counts."""
+        return npu_moe_re_routing(
+            routed_input_RD,
+            expert_token_num_per_rank,
+            per_token_scales=routed_scores_rank_major_R,
+        )
+
+    def combine_activation_exchange(
+        self,
+        routed_output_RD: torch.Tensor,
+        restore_indices: torch.Tensor,
+        pg: str,
+        input_splits: list[int],
+        output_splits: list[int],
+    ) -> torch.Tensor:
+        """Restore rank-major order and return expert outputs to their source ranks."""
+        routed_output_rank_major = npu_moe_token_unpermute(
+            routed_output_RD,
+            restore_indices,
+            probs=None,
+        )
+        return self._combine_token_exchange(
+            routed_output_rank_major,
+            pg,
+            input_splits,
+            output_splits,
+        )
 
     # pyrefly: ignore [bad-override]
     def dispatch(
@@ -241,7 +282,7 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
             input_splits_list = input_splits.tolist()
             output_splits_list = output_splits.tolist()
-            routed_input_RD = self._dispatch_token_exchange(
+            routed_input_RD = self.dispatch_activation_exchange(
                 routed_input_ND,
                 pg,
                 output_splits_list,
@@ -269,10 +310,10 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
                 permuted_scales,
                 restore_indices,
                 num_global_tokens_per_local_expert_e,
-            ) = npu_moe_re_routing(
+            ) = self.reroute_activation(
                 routed_input_RD,
                 expert_token_num_per_rank,
-                per_token_scales=routed_scores_rank_major_R,
+                routed_scores_rank_major_R,
             )
             routed_scores_R = permuted_scales if routed_scores_ND is not None else None
 
@@ -326,13 +367,9 @@ class AscAllToAllTokenDispatcher(AllToAllTokenDispatcher):
 
         with maybe_set_sparse_mesh():
             pg = "ep"
-            routed_output_RD = npu_moe_token_unpermute(
+            routed_output_RD = self.combine_activation_exchange(
                 routed_output_RD,
                 metadata.permuted_indices,
-                probs=None,
-            )
-            routed_output_RD = self._combine_token_exchange(
-                routed_output_RD,
                 pg,
                 metadata.input_splits,
                 metadata.output_splits,

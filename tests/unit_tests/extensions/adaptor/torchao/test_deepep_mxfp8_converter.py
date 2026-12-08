@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""CPU coverage for selecting the final CANN MXFP8 dispatcher before build."""
+"""CPU coverage for selecting the final MXFP8 dispatcher before build."""
 
 from dataclasses import dataclass
 
@@ -21,7 +21,7 @@ from torchtitan.models.common.linear import GroupedLinear
 
 from torchtitan_npu.config.configs import QuantizationExtensionConfig
 from torchtitan_npu.extensions.adaptor.torchao import converter
-from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
+from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher, AscDeepEPTokenDispatcher
 from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import (
     AllToAllTokenDispatcher,
     DeepEPTokenDispatcher,
@@ -112,12 +112,25 @@ def test_converter_keeps_already_quantized_dispatcher(apply_mxfp8):
     assert experts.token_dispatcher is dispatcher
 
 
-def test_converter_rejects_standard_alltoall(apply_mxfp8):
+@pytest.mark.parametrize("include_override", [False, True], ids=["automatic-asc", "explicit-asc"])
+def test_converter_selects_mxfp8_standard_alltoall(apply_mxfp8, include_override):
     experts = _experts()
-    experts.token_dispatcher = AllToAllTokenDispatcher.Config(num_experts=8, top_k=2)
+    experts.token_dispatcher = AllToAllTokenDispatcher.Config(num_experts=8, top_k=2, absorb_router_scores=True)
+    override = OverrideConfig(
+        imports=["torchtitan_npu.override.common.token_dispatcher.asc"] if include_override else []
+    )
+    apply_overrides(override, experts)
 
-    with pytest.raises(ValueError, match="Standard AllToAll is not supported"):
-        apply_mxfp8(experts)
+    apply_mxfp8(experts, override)
+
+    dispatcher = experts.token_dispatcher
+    assert isinstance(dispatcher.build(), AscAllToAllTokenDispatcher)
+    assert type(dispatcher) is not AscAllToAllTokenDispatcher.Config
+    assert dispatcher._activation_quant_config is experts.w13._torchao_npu_config.activation_config
+    assert dispatcher.absorb_router_scores
+    apply_overrides(override, experts)
+    apply_mxfp8(experts, override)
+    assert experts.token_dispatcher is dispatcher
 
 
 def test_converter_rejects_mixed_dispatcher_families_before_replacing_deepep(apply_mxfp8):

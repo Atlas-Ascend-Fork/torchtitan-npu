@@ -45,6 +45,24 @@ def dsv4_mxfp4_communication_fsdp2():
     return _integration_run(config)
 
 
+def dsv4_mxfp8_standard_alltoall_ep2():
+    config = deepseek_v4_debugmodel(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=2,
+            expert_parallel_degree=2,
+            fsdp_reshard_after_forward="always",
+        ),
+        hf_assets_path="tests/assets/deepseek_v3",
+        seq_len=256,
+    )
+    config.training.num_tokens_per_microbatch_per_dp_rank = 256
+    config.training.num_tokens_per_train_step = 512
+    config.extension.quantization.enable_quantized_training = True
+    config.extension.quantization.recipe = "all_block_fp8"
+    config.extension.quantization.all_to_all_quant_format = "mxfp8"
+    return _integration_run(config)
+
+
 def dsv4_grain_sft():
     assets = os.environ.get("DSV4_SFT_ASSETS")
     if not assets or not os.environ.get("DSV4_SFT_DATASET"):
