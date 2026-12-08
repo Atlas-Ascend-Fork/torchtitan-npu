@@ -382,6 +382,9 @@ def test_single_context_budget_and_shifted_batch_contract(tmp_path, tokenizer):
     assert inputs["loss_token_count"] == (expected_labels != -100).sum()
     torch.testing.assert_close(labels, expected_labels, rtol=0, atol=0)
     for key, value in expected_inputs.items():
+        if value is None:
+            assert key not in inputs
+            continue
         torch.testing.assert_close(inputs[key], value, rtol=0, atol=0)
 
 
@@ -460,14 +463,19 @@ def test_grain_sft_preserves_processed_multimodal_fixture(tmp_path, tokenizer, n
         loader.close()
     torch.testing.assert_close(labels, expected_labels, rtol=0, atol=0)
     for key, value in expected_inputs.items():
+        if value is None:
+            assert key not in inputs
+            continue
         torch.testing.assert_close(inputs[key], value, rtol=0, atol=0)
     expected_reply = [*tokenizer.tokenizer.encode("Blue and red.").ids, tokenizer.eos_id]
     assert labels[labels != -100].tolist() == expected_reply
     assert inputs["loss_token_count"] == len(expected_reply)
-    assert inputs["pixel_values"].shape[0] == max(num_images, 1)
-    if not num_images:
-        assert (inputs["image_feature_indices"] == -1).all()
-        assert torch.count_nonzero(inputs["pixel_values"]) == 0
+    if num_images:
+        assert inputs["pixel_values"].shape[1] == 588
+        assert inputs["image_grid"].shape == (num_images, 3)
+    else:
+        assert "pixel_values" not in inputs
+        assert "image_grid" not in inputs
 
 
 def test_repeating_sft_rejects_a_dp_shard_with_no_valid_samples(tmp_path, tokenizer):

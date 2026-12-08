@@ -9,7 +9,6 @@ from copy import deepcopy
 
 import pytest
 import torch
-from torch.nn.utils.rnn import pad_sequence
 
 from torchtitan_npu.models.deepseek_v4_1 import build_model_config
 from torchtitan_npu.models.deepseek_v4_1.vision.data import TEXT, build_image_token_layout
@@ -54,9 +53,9 @@ def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
         indices = torch.cat((indices[:boundary], torch.full((2,), -1), indices[boundary:]))
     generator = torch.Generator().manual_seed(17)
     image_grid = torch.tensor(grids or ((1, 1, 1),))
-    patches = pad_sequence(
+    patches = torch.cat(
         [torch.randn(int(t * h * w), 588, generator=generator) for t, h, w in image_grid.tolist()],
-        batch_first=True,
+        dim=0,
     )
     actual, image_mask = model._modality_inputs(
         tokens, pixel_values=patches, image_grid=image_grid, image_feature_indices=indices, token_types=types
@@ -70,12 +69,7 @@ def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
         (3, reference.image_marker_embeddings.image_end),
     ):
         expected[types.unsqueeze(0) == kind] = parameter
-    features = torch.cat(
-        [
-            row[: int(t) * ((h + 2) // 3) * ((w + 2) // 3)]
-            for row, (t, h, w) in zip(visual, image_grid.tolist(), strict=True)
-        ]
-    )
+    features = visual
     if grids:
         for token, feature in enumerate(indices.tolist()):
             if feature >= 0:

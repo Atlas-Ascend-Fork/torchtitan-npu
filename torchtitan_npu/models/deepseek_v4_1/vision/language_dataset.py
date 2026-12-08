@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from PIL import Image
-from torch.nn.utils.rnn import pad_sequence
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.data.collators import Collator
 from torchtitan.components.data.dataset import GrainDataset, SampleProcessor, SingleDatasetConfig
@@ -248,14 +247,11 @@ class DeepSeekV41VisionLanguageProcessor:
         )
         ids = []
         types = []
-        indices = []
         target_mask = []
         patches = []
         grids = []
-        feature_base = 0
 
         def add_image(source: object) -> None:
-            nonlocal feature_base
             if isinstance(source, dict):
                 if source.get("bytes") is not None:
                     source = source["bytes"]
@@ -291,7 +287,7 @@ class DeepSeekV41VisionLanguageProcessor:
             else:
                 raise ValueError("image source must be a local path, data URL, or decoded image")
             grid_thw = (1, int(grid[0]), int(grid[1]))
-            layout_ids, layout_types, layout_indices = build_image_token_layout(
+            layout_ids, layout_types, _ = build_image_token_layout(
                 [grid_thw],
                 span_start=0,
                 vocab_size=self.tokenizer.get_vocab_size(),
@@ -301,14 +297,7 @@ class DeepSeekV41VisionLanguageProcessor:
             grids.append(grid_thw)
             ids.extend(layout_ids.tolist())
             types.extend(layout_types.tolist())
-            indices.extend(index + feature_base if index >= 0 else -1 for index in layout_indices.tolist())
             target_mask.extend([False] * len(layout_ids))
-            ratio = self.processor.downsample_ratio
-            feature_base += (
-                grid_thw[0]
-                * ((grid_thw[1] + ratio - 1) // ratio)
-                * ((grid_thw[2] + ratio - 1) // ratio)
-            )
 
         cursor = 0
         for image_position, image_source in zip(image_positions, image_sources, strict=True):
@@ -316,32 +305,19 @@ class DeepSeekV41VisionLanguageProcessor:
                 raise ValueError("image positions must be ordered")
             ids.extend(text_ids[cursor:image_position])
             types.extend([TEXT] * (image_position - cursor))
-            indices.extend([-1] * (image_position - cursor))
             target_mask.extend(text_mask[cursor:image_position])
             add_image(image_source)
             cursor = image_position
         ids.extend(text_ids[cursor:])
         types.extend([TEXT] * (len(text_ids) - cursor))
-        indices.extend([-1] * (len(text_ids) - cursor))
         target_mask.extend(text_mask[cursor:])
         if not any(target_mask[1:]):
             raise ValueError("V4.1 chat SFT requires an assistant response")
         if len(ids) > self.seq_len:
             return None
-        if not patches:
-            from torchtitan.models.common.multimodal import build_dummy_vision_inputs
-
-            dummy_pixels, dummy_grid = build_dummy_vision_inputs(
-                patch_dim=3 * self.processor.patch_size**2,
-                grid_thw=(1, 1, 1),
-                device=torch.device("cpu"),
-            )
-            patches = [dummy_pixels.to(torch.bfloat16)]
-            grids = [tuple(int(value) for value in dummy_grid[0].tolist())]
         pad = self.seq_len - len(ids)
         tokens = torch.tensor(ids + [self.tokenizer.eos_id] * pad, dtype=torch.long)
         token_types = torch.tensor(types + [TEXT] * pad, dtype=torch.long)
-        feature_indices = torch.tensor(indices + [-1] * pad, dtype=torch.long)
         padding_mask = torch.zeros(self.seq_len, dtype=torch.bool)
         if pad:
             padding_mask[-pad:] = True
@@ -352,10 +328,9 @@ class DeepSeekV41VisionLanguageProcessor:
         inputs = {
             "input": tokens,
             "positions": torch.arange(self.seq_len),
-            "pixel_values": pad_sequence(patches, batch_first=True),
-            "image_grid": torch.tensor(grids),
+            "pixel_values": torch.cat(patches, dim=0) if patches else None,
+            "image_grid": torch.tensor(grids, dtype=torch.long) if grids else None,
             "token_types": token_types,
-            "image_feature_indices": feature_indices,
             "padding_mask": padding_mask,
         }
         return cast("tuple[dict[str, torch.Tensor], torch.Tensor]", (inputs, labels))
@@ -421,15 +396,11 @@ class _SFTCollator(Collator):
         # Preserve structural padding separately from the prompt loss mask:
         # image and user tokens can legitimately have IGNORE_INDEX labels.
         inputs: dict[str, Any] = {
-            key: torch.as_tensor(sample[key])
-            for key in (
-                *_STACKED_INPUT_KEYS,
-                "padding_mask",
-                "pixel_values",
-                "image_grid",
-                "image_feature_indices",
-            )
+            key: torch.as_tensor(sample[key]) for key in (*_STACKED_INPUT_KEYS, "padding_mask")
         }
+        for key in ("pixel_values", "image_grid"):
+            if sample.get(key) is not None:
+                inputs[key] = sample[key]
         labels = torch.as_tensor(sample["labels"])
         padding_mask = inputs.pop("padding_mask")
         return TokenizedTrainingMicrobatch(

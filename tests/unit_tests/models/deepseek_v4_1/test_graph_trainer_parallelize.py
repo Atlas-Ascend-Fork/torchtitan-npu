@@ -130,14 +130,13 @@ def test_graph_parallelize_initializes_v040_model_parallel_axes(
 
 @pytest.mark.parametrize(
     "invalid_input",
-    [None, "zero-height", "negative-width", "extra-patches", "missing-patches", "feature-oob", "invalid-sentinel"],
+    [None, "zero-height", "negative-width", "extra-patches", "missing-patches", "invalid-sentinel"],
     ids=[
         "valid",
         "zero-height",
         "negative-width",
         "extra-patches",
         "missing-patches",
-        "feature-oob",
         "invalid-sentinel",
     ],
 )
@@ -170,7 +169,7 @@ def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gra
                 "input_ids": tokens,
                 "labels": tokens.clone(),
                 "positions": torch.arange(128),
-                "pixel_values": [(patches.squeeze(0), torch.tensor([3, 3]))],
+                "pixel_values": [(patches.squeeze(0), torch.tensor([1, 3, 3]))],
             }
         ]
     )
@@ -178,16 +177,16 @@ def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gra
     batch["loss_kwargs"] = {"loss_mask": torch.ones(128)}
     if invalid_input is not None:
         if invalid_input == "zero-height":
-            batch["image_grid"][0, 0] = 0
+            batch["image_grid"][0, 1] = 0
         elif invalid_input == "negative-width":
-            batch["image_grid"][0, 1] = -1
+            batch["image_grid"][0, 2] = -1
         elif invalid_input == "extra-patches":
-            batch["pixel_values"] = torch.cat([batch["pixel_values"], patches[:, :1]], dim=1)
+            batch["pixel_values"] = torch.cat([batch["pixel_values"], patches.reshape(-1, 588)[:1]], dim=0)
         elif invalid_input == "missing-patches":
-            batch["pixel_values"] = batch["pixel_values"][:, :-1]
+            batch["pixel_values"] = batch["pixel_values"][:-1]
         else:
-            batch["image_feature_indices"][0] = 1 if invalid_input == "feature-oob" else -2
-        with pytest.raises(ValueError, match=r"Image|image_feature_indices"):
+            batch["image_grid"] = batch["image_grid"].repeat(2, 1)
+        with pytest.raises(ValueError, match=r"[Ii]mage|image_feature_indices"):
             model.preprocess_inputs(
                 batch,
                 parallelism_context=single_rank_spmd,

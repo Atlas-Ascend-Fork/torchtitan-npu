@@ -254,8 +254,7 @@ class ImageAligner(Module):
             sharding_config=vision_invariant_linear_sharding_config(),
         ).build()
 
-    def forward(self, x, grids, *, patch_indices=None):
-        ratio = self.downsample_ratio
+    def forward(self, x, grid, *, patch_indices=None, use_unfold: bool = False):
         if patch_indices is not None:
             # Match unfold's channel-major order and zero padding at grid edges.
             patches = x.index_select(0, patch_indices.clamp_min(0).flatten())
@@ -263,26 +262,16 @@ class ImageAligner(Module):
             patches = patches.masked_fill(patch_indices.unsqueeze(-1) < 0, 0)
             features = patches.transpose(1, 2).flatten(1)
             return self.w2(F.gelu(self.w1(features)))
-        if x.shape[0] == 1:
-            num_frames, height, width = (int(value) for value in grids[0].tolist())
-            planes = x[0, : num_frames * height * width].view(num_frames, height, width, -1)
-            return self._unfold_frames(
-                planes, num_frames, height, width, always_pad=True, use_unfold=True
-            ).unsqueeze(0)
-
-        outputs = []
-        max_tokens = 0
-        grid_values = grids.to(device="cpu").tolist()
-        for sample, (num_frames, height, width) in zip(x, grid_values, strict=True):
-            num_frames, height, width = int(num_frames), int(height), int(width)
-            planes = sample[: num_frames * height * width].view(num_frames, height, width, -1)
-            rows = self._unfold_frames(planes, num_frames, height, width)
-            outputs.append(rows)
-            max_tokens = max(max_tokens, rows.shape[0])
-        result = x.new_zeros((len(outputs), max_tokens, self.w2.out_features))
-        for idx, sample in enumerate(outputs):
-            result[idx, : sample.shape[0]] = sample
-        return result
+        num_frames, height, width = (int(value) for value in grid.tolist())
+        planes = x.view(num_frames, height, width, -1)
+        return self._unfold_frames(
+            planes,
+            num_frames,
+            height,
+            width,
+            always_pad=use_unfold,
+            use_unfold=use_unfold,
+        )
 
     def _unfold_frames(
         self,
@@ -371,38 +360,49 @@ class DeepSeekV41VisionEncoder(Module):
     def forward(
         self, patches: torch.Tensor, grids: torch.Tensor, *, patch_indices: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if patches.ndim > 2:
+            patches = patches.reshape(-1, patches.shape[-1])
         if patch_indices is not None:
-            x = self.patch_embed(patches.squeeze(0))
+            x = self.patch_embed(patches)
             position = torch.arange(x.shape[0], device=x.device)
-            width = grids[0, 2]
+            width = int(grids[0, 2])
             rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope_from_positions(position // width, position % width, rope_dim, self.rope_theta)
             valid = torch.ones_like(position, dtype=torch.bool)
             for block in self.layers:
                 x = block(x, cos.squeeze(0), sin.squeeze(0), valid)
-            return self.aligner(self.norm(x), grids, patch_indices=patch_indices)
+            return self.aligner(x, grids[0], patch_indices=patch_indices)
 
-        if patches.shape[0] == 1:
-            num_frames, height, width = (int(value) for value in grids[0].tolist())
-            patch_count = num_frames * height * width
-            x = self.patch_embed(patches[0, :patch_count])
-            rope_dim = self.dim // self.num_heads // 2
+        grid_values = grids.to(device="cpu").tolist()
+        # Keep the historical per-algorithm numerics: a single-item batch used
+        # F.unfold, a multi-item batch reshaped explicitly.
+        use_unfold = len(grid_values) == 1
+        x = self.patch_embed(patches)
+        offset = 0
+        outputs = []
+        rope_dim = self.dim // self.num_heads // 2
+        for num_frames, height, width in grid_values:
+            num_frames, height, width = int(num_frames), int(height), int(width)
+            count = num_frames * height * width
+            sample = x[offset : offset + count]
+            offset += count
             cos, sin = _vision_rope(height, width, rope_dim, self.rope_theta, x.device)
             cos, sin = cos.squeeze(0), sin.squeeze(0)
             if num_frames > 1:
                 cos = cos.repeat(num_frames, 1, 1)
                 sin = sin.repeat(num_frames, 1, 1)
-            valid = torch.ones(patch_count, dtype=torch.bool, device=x.device)
+            valid = torch.ones(count, dtype=torch.bool, device=x.device)
             for block in self.layers:
-                x = block(x, cos, sin, valid)
-            x = self.norm(x)
-            return self.aligner(x.unsqueeze(0), grids).clone()
+                sample = block(sample, cos, sin, valid)
+            sample = self.norm(sample)
+            outputs.append(
+                self.aligner(
+                    sample,
+                    torch.tensor([num_frames, height, width], device=x.device),
+                    use_unfold=use_unfold,
+                )
+            )
+        if not outputs:
+            return x.new_empty((0, self.aligner.w2.out_features))
+        return torch.cat(outputs, dim=0)
 
-        x = self.patch_embed(patches)
-        num_patches = (grids[:, 0] * grids[:, 1] * grids[:, 2]).to(torch.long)
-        valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
-        rope_dim = self.dim // self.num_heads // 2
-        cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)
-        for block in self.layers:
-            x = block(x, cos, sin, valid)
-        return self.aligner(self.norm(x), grids)

@@ -19,7 +19,6 @@ import grain.python as grain
 import numpy as np
 import torch
 from PIL import Image
-from torch.nn.utils.rnn import pad_sequence
 from torchtitan.components.data import GrainDataLoader, HuggingFaceStreamingSource
 from torchtitan.components.data.collators import Collator
 from torchtitan.components.data.dataset import SampleProcessor
@@ -75,7 +74,7 @@ class _V41Collator:
         (sample,) = batch
         ids, labels, positions = (sample[k] for k in ("input_ids", "labels", "positions"))
         sample_padding_mask = sample.get("padding_mask", torch.zeros_like(ids, dtype=torch.bool))
-        images = sample["pixel_values"]
+        images = sample.get("pixel_values") or []
         real_length = sample.get("packed_length", ids.numel())
         sample_padding_mask = sample_padding_mask.clone()
         if real_length < ids.numel():
@@ -86,33 +85,33 @@ class _V41Collator:
         positions[real_length:] = torch.arange(ids.numel() - real_length)
         starts = (positions[:real_length] == 0).nonzero().flatten().tolist()
         types = torch.full_like(ids, TEXT)
-        indices = torch.full_like(ids, -1)
-        feature_base = 0
-        for start, (_, grid) in zip(starts, images, strict=True):
-            _, image_types, feature_ids = build_image_token_layout(
+        for start_position, (_, grid) in zip(starts, images, strict=True):
+            _, image_types, _ = build_image_token_layout(
                 [tuple(int(value) for value in grid)], span_start=0, vocab_size=self.vocab_size
             )
-            span = slice(start + 1, start + 1 + image_types.numel())
+            span = slice(start_position + 1, start_position + 1 + image_types.numel())
             types[span] = image_types
-            indices[span] = torch.where(feature_ids >= 0, feature_ids + feature_base, -1)
-            feature_base += int((feature_ids >= 0).sum())
         pad = self.seq_len - ids.numel()
         tokens = torch.nn.functional.pad(ids, (0, pad))
         token_types = torch.nn.functional.pad(types, (0, pad), value=TEXT)
-        feature_indices = torch.nn.functional.pad(indices, (0, pad), value=-1)
         padding_mask = torch.nn.functional.pad(sample_padding_mask, (0, pad), value=True)
         # BOS labels are already masked, so shifting a pack never supervises
         # EOS -> the next document's BOS. Padding is a separate document.
         targets = torch.nn.functional.pad(labels[1:], (0, pad + 1), value=-100)
         positions = torch.cat((positions, torch.arange(ids.numel() - real_length, self.seq_len - real_length)))
+        if images:
+            pixel_values = torch.cat([patches for patches, _ in images], dim=0)
+            image_grid = torch.stack([grid for _, grid in images])
+        else:
+            pixel_values = None
+            image_grid = None
         return {
             "input": tokens,
             "positions": positions,
             "padding_mask": padding_mask,
             "token_types": token_types,
-            "image_feature_indices": feature_indices,
-            "pixel_values": pad_sequence([p for p, _ in images], batch_first=True),
-            "image_grid": torch.stack([g for _, g in images]),
+            "pixel_values": pixel_values,
+            "image_grid": image_grid,
         }, targets
 
 

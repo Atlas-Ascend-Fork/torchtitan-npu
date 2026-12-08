@@ -546,7 +546,7 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
     def preprocess_inputs(self, input_dict, *, parallelism_context, parallelism, **kwargs):
         # The decoder seam annotates its own inputs; the vision inputs have their
         # own DP-local layout and must be handled by the multimodal model.
-        vision_names = ("pixel_values", "image_grid", "image_feature_indices", "token_types")
+        vision_names = ("pixel_values", "image_grid", "token_types")
         vision_inputs = {name: input_dict[name] for name in vision_names if name in input_dict}
         decoder_inputs = {name: value for name, value in input_dict.items() if name not in vision_inputs}
         inputs, labels, extra_kwargs, loss_kwargs = super().preprocess_inputs(
@@ -556,10 +556,16 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         from torchtitan.models.common.decoder_sharding import token_id_placement
         from torchtitan.models.common.vision_encoder_sharding import multimodal_input_sharding
 
+        from .vision.data import image_feature_indices_from_token_types
+
+        if vision_inputs.get("token_types") is not None:
+            vision_inputs["image_feature_indices"] = image_feature_indices_from_token_types(
+                vision_inputs["token_types"]
+            )
         vision_layout = multimodal_input_sharding()["pixel_values"]
         annotate_input_spmd_types(
             parallelism_context,
-            vision_inputs,
+            {name: value for name, value in vision_inputs.items() if value is not None},
             {
                 "pixel_values": vision_layout,
                 "image_grid": vision_layout,
@@ -589,68 +595,59 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
         token types at all, which the consumers read as "no modality".
         """
         image_mask = token_types.ge(0) if token_types is not None else None
+        hidden = input_embeds if input_embeds is not None else self.tok_embeddings(tokens)
+        if token_types is not None:
+            hidden = self.image_marker_embeddings(hidden, token_types)
         if pixel_values is None:
-            if input_embeds is not None:
-                return input_embeds, image_mask
-            hidden = self.tok_embeddings(tokens)
-            return hidden, image_mask
+            from torchtitan.models.common.multimodal import (
+                add_zero_vision_dependency,
+                build_dummy_vision_inputs,
+            )
+
+            patch_dim = self.vision_encoder.patch_embed.proj.in_features
+            dummy_pixels, dummy_grid = build_dummy_vision_inputs(
+                patch_dim=patch_dim, grid_thw=(1, 1, 1), device=hidden.device
+            )
+            visual = self.vision_encoder(dummy_pixels.to(hidden.dtype), dummy_grid)
+            return add_zero_vision_dependency(hidden, visual), image_mask
         if image_grid is None or image_feature_indices is None:
             raise ValueError("pixel_values requires image_grid and image_feature_indices")
         return self._scatter_visual_features(
-            tokens,
+            hidden,
             pixel_values=pixel_values,
             image_grid=image_grid,
             image_feature_indices=image_feature_indices,
-            token_types=token_types,
             image_patch_indices=image_patch_indices,
         ), image_mask
 
     def _scatter_visual_features(
         self,
-        tokens: torch.Tensor,
+        hidden: torch.Tensor,
         *,
         pixel_values: torch.Tensor,
         image_grid: torch.Tensor,
         image_feature_indices: torch.Tensor,
-        token_types: torch.Tensor | None,
         image_patch_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run the tower and write its features into the token embeddings."""
-        if pixel_values.ndim == 4:
-            pixel_values = pixel_values.flatten(0, 1)
+        """Run the tower and write its flat feature bank into the token embeddings."""
+        if pixel_values.ndim > 2:
+            pixel_values = pixel_values.reshape(-1, pixel_values.shape[-1])
         if image_grid.ndim == 3:
             image_grid = image_grid.reshape(-1, 3)
-        hidden = self.tok_embeddings(tokens)
-        if token_types is not None:
-            hidden = self.image_marker_embeddings(hidden, token_types)
         visual = self.vision_encoder(pixel_values, image_grid, patch_indices=image_patch_indices)
         if image_patch_indices is not None:
             features = visual.index_select(0, image_feature_indices.clamp_min(0)).to(hidden.dtype)
             return torch.where(image_feature_indices.unsqueeze(-1) >= 0, features, hidden)
-        ratio = self.vision_encoder.aligner.downsample_ratio
-        counts = (
-            image_grid[:, 0].to(torch.long)
-            * ((image_grid[:, 1].to(torch.long) + ratio - 1) // ratio)
-            * ((image_grid[:, 2].to(torch.long) + ratio - 1) // ratio)
-        )
-        flat_visual = (
-            torch.cat(
-                [features[: int(count)] for features, count in zip(visual, counts.tolist(), strict=True)],
-                dim=0,
-            )
-            if counts.numel()
-            else visual.new_empty((0, visual.shape[-1]))
-        )
         from torchtitan.models.common.multimodal import (
             add_zero_vision_dependency,
             gather_vision_embeds,
         )
 
-        if flat_visual.shape[0] == 0:
-            return add_zero_vision_dependency(hidden, flat_visual)
+        if visual.shape[0] == 0:
+            return add_zero_vision_dependency(hidden, visual)
         return gather_vision_embeds(
             hidden,
-            vision_bank_VD=flat_visual,
+            vision_bank_VD=visual,
             vision_bank_indices_T=image_feature_indices,
         )
 
@@ -764,15 +761,17 @@ class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, Deep
 
         patches = model_kwargs.get("pixel_values")
         grids = model_kwargs.get("image_grid")
-        if patches is None or grids is None or grids.shape != (1, 2) or patches.ndim != 3 or patches.shape[0] != 1:
+        if patches is None or grids is None or grids.shape != (1, 3) or patches.ndim != 2:
             raise ValueError("DeepSeek V4.1 GraphTrainer requires one image per microbatch")
         if grids.dtype not in (torch.int32, torch.int64):
             raise ValueError("Image grid height and width must be integers")
 
-        height, width = grids[0].tolist()
+        num_frames, height, width = (int(value) for value in grids[0].tolist())
+        if num_frames != 1:
+            raise ValueError("DeepSeek V4.1 GraphTrainer requires one frame per image")
         if height <= 0 or width <= 0:
             raise ValueError("Image grid height and width must be positive")
-        if patches.shape[1] != height * width:
+        if patches.shape[0] != height * width:
             raise ValueError("Image patch count must equal image grid height * width; padded patches are not supported")
         ratio = self.vision_encoder.aligner.downsample_ratio
         feature_count = ((height + ratio - 1) // ratio) * ((width + ratio - 1) // ratio)
@@ -796,7 +795,7 @@ class GraphTrainerDeepSeekV41MultimodalModel(_GraphTrainerDeepSeekV41Model, Deep
         )
         # The memory-policy pass queries activation sizes before retracing.
         # Unbacked dimensions keep those queries from fixing the first image size.
-        mark_unbacked(patches, 1)
+        mark_unbacked(patches, 0)
         mark_unbacked(indices, 0)
         model_kwargs["image_patch_indices"] = indices
         return inputs, labels, model_kwargs, loss_kwargs

@@ -38,6 +38,7 @@ from torchtitan_npu.models.common.compile_policy import configure_model_compile
 from torchtitan_npu.models.common.fsdp import disable_expert_replication_dims, make_param_dtype_override_fn
 
 from .engram.host import HostEngramTable
+from .model import DeepSeekV41MultimodalModel
 
 
 def validate_deepseek_v4_1_parallelism(

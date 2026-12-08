@@ -100,6 +100,19 @@ def build_image_token_layout(
     )
 
 
+def image_feature_indices_from_token_types(token_types: torch.Tensor) -> torch.Tensor:
+    """Derive the packed vision-bank indices from the image token roles.
+
+    ``IMAGE`` tokens are the feature positions emitted by the aligner, in
+    frame-major order; the layout builder gives them consecutive bank rows.
+    """
+    if token_types.ndim != 1:
+        raise ValueError("token_types must be one-dimensional")
+    is_image = token_types.eq(IMAGE)
+    indices = torch.cumsum(is_image.to(torch.long), dim=0) - 1
+    return torch.where(is_image, indices, torch.full_like(indices, -1))
+
+
 def build_shifted_labels(input_ids: torch.Tensor, token_types: torch.Tensor) -> torch.Tensor:
     """Create next-token labels, masking targets that belong to image protocol."""
     if input_ids.shape != token_types.shape:

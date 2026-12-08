@@ -19,7 +19,12 @@ from PIL import Image
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
-from torchtitan_npu.models.deepseek_v4_1.vision.data import IMAGE_END, IMAGE_START, ImagePatchProcessor
+from torchtitan_npu.models.deepseek_v4_1.vision.data import (
+    IMAGE_END,
+    IMAGE_START,
+    ImagePatchProcessor,
+    image_feature_indices_from_token_types,
+)
 from torchtitan_npu.models.deepseek_v4_1.vision.dataloader import _process_mm_sample, caption_dataloader_config
 from torchtitan_npu.models.common.alignment import compression_alignment
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import deepseek_v4_1_debugmodel_multimodal
@@ -88,15 +93,14 @@ def test_packed_images_supervision_and_positions(tokenizer):
     assert len(packed) < len(unpacked)
     actual_captions = []
     for inputs, labels in map(_unpack, packed):
-        tokens, positions, types, indices = [
-            inputs[k] for k in ("input", "positions", "token_types", "image_feature_indices")
-        ]
+        tokens, positions, types = (inputs[k] for k in ("input", "positions", "token_types"))
+        indices = image_feature_indices_from_token_types(types)
         assert tokens.ndim == labels.ndim == positions.ndim == 1
         assert type(inputs["num_valid_tokens"]) is int
         assert inputs["num_valid_tokens"] == (labels != -100).sum()
         starts = (tokens == tokenizer.bos_id).nonzero().flatten().tolist()
         ends = (tokens == tokenizer.eos_id).nonzero().flatten().tolist()
-        assert len(starts) == len(ends) == inputs["pixel_values"].shape[0]
+        assert len(starts) == len(ends) == int((types == IMAGE_START).sum())
         assert (types == IMAGE_START).sum() == (types == IMAGE_END).sum() == len(starts)
         assert torch.equal(indices[indices >= 0], torch.arange((indices >= 0).sum()))
         for start, end in zip(starts, ends, strict=True):
@@ -226,8 +230,14 @@ def test_packed_vision_batch_reaches_folded_attention_metadata(tokenizer, single
     )
     assert tokens.ndim == targets.ndim == 1
     assert valid == (targets != -100).sum()
-    for key in ("positions", "token_types", "image_feature_indices", "pixel_values", "image_grid"):
+    for key in ("positions", "token_types", "pixel_values", "image_grid"):
         torch.testing.assert_close(kwargs[key], batch[key], rtol=0, atol=0)
+    torch.testing.assert_close(
+        kwargs["image_feature_indices"],
+        image_feature_indices_from_token_types(batch["token_types"]),
+        rtol=0,
+        atol=0,
+    )
     boundaries = torch.cat(((batch["positions"] == 0).nonzero().flatten(), torch.tensor([512]))).int()
     for layer in recipe.model.layers:
         attention = layer.attention.inner_attention
