@@ -53,7 +53,7 @@ def validate_deepseek_v4_1_parallelism(
     ):
         if not allow_context_parallel:
             raise NotImplementedError("DeepSeek-V4.1 GraphTrainer requires TP=CP=PP=1.")
-        raise NotImplementedError("DeepSeek-V4.1 eager training requires TP=PP=1.")
+        raise NotImplementedError("DeepSeek-V4.1 training requires TP=PP=1.")
     if parallelism.context_parallel_degree > 1 and isinstance(config, DeepSeekV41MultimodalModel.Config):
         raise NotImplementedError("DeepSeek-V4.1 multimodal training requires CP=1.")
     for layer in config.layers:
@@ -150,11 +150,13 @@ def parallelize_graph_trainer_deepseek_v4_1(
     model, *, parallelism_context, training, parallelism, compile_config, activation_remat, dump_folder
 ):
     validate_deepseek_v4_1_parallelism(
-        model.config, training=training, parallelism=parallelism, allow_context_parallel=False
+        model.config, training=training, parallelism=parallelism, allow_context_parallel=True
     )
     for module in model.modules():
         if isinstance(module, HostEngramTable):
             module.validate_graph_training()
+    if parallelism_context.cp > 1 and not getattr(model.config, "_requires_cp_layout_specialization", False):
+        raise ValueError("DeepSeek-V4.1 GraphTrainer CP requires a document CP graph model.")
     if training.num_tokens_per_microbatch_per_dp_rank % parallelism_context.seq_len_divisor:
         raise ValueError("The token budget must be divisible by the sequence sharding degree")
     enabled = compile_config.ep_overlap.enabled

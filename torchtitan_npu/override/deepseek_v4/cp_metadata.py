@@ -3,10 +3,12 @@
 
 """Packed document permutations and KV exchange plans."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 
 import torch
+from torch._dynamo.decorators import mark_unbacked
+from torch.utils._pytree import register_dataclass
 from torchtitan.distributed.context_parallel import ContextParallelLoadBalancer
 from torchtitan.distributed.spmd_types import spmd_mesh_size
 
@@ -57,16 +59,16 @@ def document_alignment(ratios, parallelism):
 @dataclass(frozen=True, slots=True)
 class FlattenExchange:
     send_index: torch.Tensor | None
-    send_split: list[int]
-    recv_split: list[int]
+    send_split: list[int | torch.Tensor]
+    recv_split: list[int | torch.Tensor]
     recv_index: torch.Tensor
 
 
 @dataclass(frozen=True, slots=True)
 class WindowExchange:
     send_index: torch.Tensor
-    send_split: list[int]
-    recv_split: list[int]
+    send_split: list[int | torch.Tensor]
+    recv_split: list[int | torch.Tensor]
     key_indices: tuple[torch.Tensor, ...]
 
 
@@ -83,6 +85,71 @@ class DocumentCPMetadata:
             return (slice(None),)
         middle = num_tokens // 2
         return slice(None, middle), slice(middle, None)
+
+
+# Keep tensor metadata as runtime graph inputs instead of capturing one batch's
+# document boundaries and exchange indices in the traced function's closure.
+for _metadata_cls in (FlattenExchange, WindowExchange, DocumentCPMetadata):
+    register_dataclass(_metadata_cls)
+
+
+def dynamic_graph_metadata(metadata: DocumentCPMetadata) -> DocumentCPMetadata:
+    """Make document counts and collective splits runtime shapes for GraphTrainer."""
+
+    def dynamic(tensor, minimum=0):
+        if tensor is not None:
+            mark_unbacked(tensor, 0, min=minimum)
+        return tensor
+
+    def split_shapes(splits):
+        # No payload: at most one storage byte per peer, regardless of split size.
+        # .size(0) becomes a SymInt in make_fx and in collective backward graphs.
+        return [dynamic(torch.empty_strided((size,), (0,), dtype=torch.uint8, device="cpu")) for size in splits]
+
+    def dynamic_gather(tensor):
+        # Empty and identity paths take different Python branches in the consumers.
+        if tensor is not None and tensor.numel():
+            dynamic(tensor, 1)
+
+    for entry in metadata.entries:
+        # V4.1 also retains the original row boundaries outside its CP frames.
+        for name in ("cu_seq_q", "cu_seq_k"):
+            dynamic(getattr(entry, name, None), 2)
+        sparse_attn = getattr(getattr(entry, "aicpu_metadata", None), "sparse_attn", None)
+        for frame in (entry.q, entry.swa_k, entry.cmp_k, getattr(sparse_attn, "window_query", None)):
+            if frame is not None:
+                dynamic(frame.cu_seqlens, 2)
+                dynamic(frame.seqused, 1)
+                dynamic(frame.residual, 1)
+        workaround = getattr(entry, "a3_workaround", None)
+        for name in ("swa_k_gather", "cmp_k_gather"):
+            dynamic_gather(getattr(workaround, name, None))
+        dynamic_gather(getattr(sparse_attn, "window_query_rows", None))
+    flat = metadata.flat
+    # Keep the pytree structure stable when the document permutation is identity.
+    send_index = flat.send_index
+    if send_index is None:
+        send_index = torch.arange(flat.recv_index.numel(), device=flat.recv_index.device)
+    return replace(
+        metadata,
+        flat=replace(
+            flat,
+            send_index=send_index,
+            send_split=split_shapes(flat.send_split),
+            recv_split=split_shapes(flat.recv_split),
+        ),
+        window=replace(
+            metadata.window,
+            send_index=dynamic(metadata.window.send_index),
+            send_split=split_shapes(metadata.window.send_split),
+            recv_split=split_shapes(metadata.window.recv_split),
+            key_indices=tuple(
+                dynamic(index, flat.recv_index.numel() // max(len(metadata.entries), 1))
+                for index in metadata.window.key_indices
+            ),
+        ),
+        compressor_cu_seqlens=dynamic(metadata.compressor_cu_seqlens, 2),
+    )
 
 
 def _token_ids(starts, ends, device):

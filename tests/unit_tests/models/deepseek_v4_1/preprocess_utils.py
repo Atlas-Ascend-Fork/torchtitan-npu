@@ -124,3 +124,44 @@ def cp_parallel_dims(cp_size: int, cp_rank: int) -> SimpleNamespace:
     """A parallelism context with CP on, over :class:`FakeCpMesh`."""
     mesh = FakeCpMesh(cp_size, cp_rank)
     return SimpleNamespace(cp_enabled=True, get_mesh=lambda name: mesh, spmd_dense_mesh=spmd_dense_mesh)
+
+
+def tiny_graph_v41_model(monkeypatch, *, multimodal=False):
+    # Eager preprocessing tests do not need the optional graph-trainer stack.
+    from torchtitan.config import derive
+
+    from torchtitan_npu.models.deepseek_v4_1 import EngramArgs
+    from torchtitan_npu.models.deepseek_v4_1.engram.config import _make_engram_configs
+    from torchtitan_npu.models.deepseek_v4_1.model import (
+        GraphTrainerDeepSeekV41Model,
+        GraphTrainerDeepSeekV41MultimodalModel,
+    )
+
+    def configure(config):
+        engrams = _make_engram_configs(
+            hidden_size=8,
+            hc_mult=4,
+            vocab_size=64,
+            engram=EngramArgs(
+                layer_ids=(1, 14),
+                vocab_size_per_ngram=(11, 17),
+                n_embed_per_ngram=8,
+                num_heads_per_ngram=2,
+                pad_id=2,
+                require_token_id_map=False,
+            ),
+        )
+        for layer_id, engram in engrams.items():
+            config.layers[layer_id].engram = engram
+        if multimodal:
+            config.vision_encoder.num_layers = 1
+
+    eager, config = tiny_v41_model(
+        monkeypatch,
+        configure=configure,
+        flavor="deepseek_v4_1_debugmodel" if multimodal else "deepseek_v4_1_debugmodel_text",
+    )
+    del eager
+    cls = GraphTrainerDeepSeekV41MultimodalModel if multimodal else GraphTrainerDeepSeekV41Model
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        return build_cpu_model(derive(config, cls.Config))

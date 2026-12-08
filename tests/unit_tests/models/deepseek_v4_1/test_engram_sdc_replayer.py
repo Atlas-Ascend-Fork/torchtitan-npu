@@ -5,7 +5,11 @@
 
 import pytest
 import torch
+from torchtitan.experiments.graph_trainer.common_utils import accumulate_param_grads_
+from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 from torchtitan.observability.sdc_replayer import SDCReplayer, SDCReplayMismatch
+
+from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_graph_v41_model
 
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 
@@ -108,3 +112,60 @@ def test_sdc_replayer_detects_corrupted_host_engram_sparse_grad() -> None:
 
     with pytest.raises(SDCReplayMismatch, match=r"buffer:0:table\._pending_sparse_grad"):
         replayer.run_fwd_bwd(execute, step=1, get_loss=lambda v: v)
+
+
+@pytest.mark.parametrize("corrupt", [False, True], ids=["restore-ga2", "detect-row-swap"])
+def test_graph_root_sdc_preserves_registered_sparse_accumulation_across_microbatches(monkeypatch, corrupt):
+    model = tiny_graph_v41_model(monkeypatch)
+    engram = model.layers["1"].engram
+    engram.table.enable_graph_training()
+    weight = engram.gate.wkv
+    with torch.no_grad():
+        weight[0, 0] = 0.25
+    rows = [torch.tensor([1, 3, 1]), torch.tensor([3, 7])]
+    values = [
+        torch.tensor([[1.0, 2.0, 3.0, 4.0], [0.5, 1.5, 2.5, 3.5], [0.25, 0.5, 0.75, 1.0]]),
+        torch.tensor([[2.0, 1.0, 0.5, 0.25], [3.0, 2.0, 1.0, 0.5]]),
+    ]
+
+    def joint(gradient_rows):
+        current_weight = engram.gate.wkv
+        loss = current_weight[0, 0] * gradient_rows.sum()
+        return loss, torch.autograd.grad(loss, current_weight)[0]
+
+    replay = run_traced(minimal_fx_tracer(joint, module=model)(values[0]), module=model, _validate_runtime=True)
+    replayer = SDCReplayer.Config(num_steps=1, num_replays=2).build(modules=[model], device=torch.device("cpu"))
+    calls = 0
+
+    def execute():
+        nonlocal calls
+        calls += 1
+        loss = torch.zeros(())
+        for index, (row, value) in enumerate(zip(rows, values, strict=True)):
+            sparse_value = value.flip(0) if corrupt and calls == 2 and index == 1 else value
+            engram.table.accumulate_sparse_gradient(row, sparse_value)
+            micro_loss, gradient = replay(value)
+            accumulate_param_grads_([weight], [gradient])
+            loss += micro_loss
+        return loss
+
+    if corrupt:
+        with pytest.raises(SDCReplayMismatch, match=r"buffer:0:layers\.1\.engram\.table\._pending_sparse_grad"):
+            replayer.run_fwd_bwd(execute, step=1, get_loss=lambda value: value)
+        return
+
+    loss = replayer.run_fwd_bwd(execute, step=1, get_loss=lambda value: value)
+    assert calls == 3
+    torch.testing.assert_close(loss, torch.tensor(7.6875), rtol=0, atol=0)
+    expected_gradient = torch.zeros_like(weight)
+    expected_gradient[0, 0] = 30.75
+    torch.testing.assert_close(weight.grad, expected_gradient, rtol=0, atol=0)
+    sparse = engram.table.pending_sparse_grad()
+    assert sparse is engram.table._buffers["_pending_sparse_grad"]
+    assert "layers.1.engram.table._pending_sparse_grad" not in dict(model.named_buffers())
+    torch.testing.assert_close(sparse.indices(), torch.tensor([[1, 3, 7]]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        sparse.values(),
+        torch.tensor([[1.25, 2.5, 3.75, 5.0], [2.5, 2.5, 3.0, 3.75], [3.0, 2.0, 1.0, 0.5]]),
+        rtol=0, atol=0,
+    )

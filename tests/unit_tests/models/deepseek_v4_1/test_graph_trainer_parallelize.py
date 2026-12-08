@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch.distributed.tensor import DTensor
-from torchtitan.config import derive
+from torchtitan.config import apply_overrides, derive
+from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.linear import Linear
 
 from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_v41_model
@@ -263,7 +264,7 @@ def test_graph_bfloat16_forward_backward_preserves_hc_fp32_parameters(monkeypatc
     torch.testing.assert_close(hc._parameters["hc_fn"].grad.to_local(), reference.hc_fn.grad, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("axis", ["tensor", "context", "pipeline"], ids=["tp", "cp", "pp"])
+@pytest.mark.parametrize("axis", ["tensor", "pipeline"], ids=["tp", "pp"])
 def test_graph_parallelize_rejects_unsupported_axes_before_mesh_initialization(axis):
     recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(
         hf_assets_path="tests/assets/deepseek_v3", engram_enabled=False
@@ -273,7 +274,7 @@ def test_graph_parallelize_rejects_unsupported_axes_before_mesh_initialization(a
         model = recipe.model.build()
     from torchtitan_npu.models.deepseek_v4_1.parallelize import parallelize_graph_trainer_deepseek_v4_1
 
-    with pytest.raises(NotImplementedError, match="TP=CP=PP=1"):
+    with pytest.raises(NotImplementedError, match="TP=PP=1"):
         parallelize_graph_trainer_deepseek_v4_1(
             model,
             parallelism_context=None,
@@ -308,3 +309,113 @@ def test_graph_parallelize_rejects_dispatcher_capacity_before_buffer_initializat
             activation_remat=recipe.activation_remat,
             dump_folder="unused",
         )
+
+
+def test_graph_parallelize_rejects_cp_enabled_after_graph_recipe():
+    from torchtitan_npu.models.deepseek_v4_1.parallelize import parallelize_graph_trainer_deepseek_v4_1
+
+    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(
+        flavor="deepseek_v4_1_debugmodel_text",
+        seq_len=8,
+        hf_assets_path="tests/assets/deepseek_v3",
+        engram_enabled=False,
+    )
+    recipe.parallelism.context_parallel_degree = 2
+    with torch.device("meta"):
+        model = recipe.model.build()
+
+    with pytest.raises(ValueError, match="requires a document CP graph model"):
+        parallelize_graph_trainer_deepseek_v4_1(
+            model,
+            parallelism_context=SimpleNamespace(cp=2),
+            training=recipe.training,
+            parallelism=recipe.parallelism,
+            compile_config=recipe.compile,
+            activation_remat=recipe.activation_remat,
+            dump_folder="unused",
+        )
+
+
+def test_graph_recipe_rejects_cp_without_document_transform(monkeypatch):
+    from torchtitan_npu_recipes.graph_trainer import deepseek_v4_1 as graph_recipes
+    from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _make_trainer_config
+
+    base = _make_trainer_config(
+        "deepseek_v4_1_debugmodel_text", hf_assets_path="tests/assets/deepseek_v3", engram_enabled=False
+    )
+    base.parallelism.context_parallel_degree = 2
+    monkeypatch.setattr(graph_recipes, "_make_trainer_config", lambda *args, **kwargs: base)
+
+    with pytest.raises(ValueError, match="requires configure_context_parallel before graph conversion"):
+        graph_trainer_deepseek_v4_1_flash_40layers_16experts_text()
+
+
+def test_graph_cp_public_recipe_explicit_overrides_build_document_metadata():
+    from torchtitan_npu.override.deepseek_v4.context_parallel import (
+        CPAttention,
+        CPIndexer,
+        GraphTrainerV41DocumentCPModel,
+    )
+    from torchtitan_npu.override.deepseek_v4_1.lightning_indexer.ascendc import AscInnerIndexer
+    from torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc import AscV41SparseAttention
+
+    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(
+        parallelism=ParallelismConfig(context_parallel_degree=2, data_parallel_shard_degree=1),
+        hf_assets_path="tests/assets/deepseek_v3",
+        engram_enabled=False,
+    )
+    assert isinstance(recipe.model, GraphTrainerV41DocumentCPModel.Config)
+    positions = torch.cat((torch.arange(256), torch.arange(256)))
+    attention = recipe.model.layers[2].attention
+    with pytest.raises(ValueError, match="requires an AscendC sparse attention backend"):
+        attention.inner_attention.build_attention_metadata(positions)
+
+    recipe.override.imports.extend(
+        [
+            "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
+            "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
+        ]
+    )
+    apply_overrides(recipe.override, recipe)
+    attention = recipe.model.layers[2].attention
+
+    assert isinstance(attention.inner_attention, CPAttention.Config)
+    assert type(attention.inner_attention.kernel) is AscV41SparseAttention.Config
+    assert attention.indexer is not None
+    assert isinstance(attention.indexer.inner_indexer, CPIndexer.Config)
+    assert type(attention.indexer.inner_indexer.kernel) is AscInnerIndexer.Config
+    assert attention.inner_attention.aux_loss is not None
+    packed = attention.inner_attention.build_attention_metadata(positions)
+    torch.testing.assert_close(packed.row.cu_seq_q, torch.tensor([0, 256, 512], dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(packed.row.cu_seq_k, torch.tensor([0, 128, 256], dtype=torch.int32), rtol=0, atol=0)
+
+
+def test_graph_cp_recipe_preserves_engram_history_before_document_sharding(monkeypatch):
+    from torchtitan_npu.override.deepseek_v4 import context_parallel as document_cp
+
+    recipe = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text(
+        flavor="deepseek_v4_1_debugmodel_text",
+        seq_len=8,
+        parallelism=ParallelismConfig(context_parallel_degree=2, data_parallel_shard_degree=1),
+        hf_assets_path="tests/assets/deepseek_v3",
+    )
+    with torch.random.fork_rng(devices=[]), torch.device("meta"):
+        model = recipe.model.build()
+    assert isinstance(recipe.model, document_cp.GraphTrainerV41DocumentCPModel.Config)
+    assert isinstance(recipe.model, document_cp._V41DocumentCPModel.Config)
+    assert recipe.model._requires_cp_layout_specialization
+    assert model.engram_history_size == 3
+
+    def shard_rank_one(input_dict, input_shardings, parallelism):
+        # Fixed CP2 document permutation: rank one owns the second half of each document.
+        assert parallelism.context_parallel_degree == 2
+        assert "engram_token_history" in input_shardings
+        owned = torch.tensor([2, 3, 6, 7])
+        return {**{name: value[owned] for name, value in input_dict.items()}, "attention_metadata": {}}
+
+    monkeypatch.setattr(document_cp, "_shard_documents", shard_rank_one)
+    result = model._cp_shard({"input": torch.arange(8)}, {}, None, recipe.parallelism)
+    torch.testing.assert_close(result["input"], torch.tensor([2, 3, 6, 7]), rtol=0, atol=0)
+    torch.testing.assert_close(
+        result["engram_token_history"], torch.tensor([[1, 0, 0], [2, 1, 0], [5, 4, 3], [6, 5, 4]]), rtol=0, atol=0
+    )

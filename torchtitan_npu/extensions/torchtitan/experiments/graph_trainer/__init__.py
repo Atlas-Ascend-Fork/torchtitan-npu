@@ -1,13 +1,22 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# GraphTrainingEngine's overridden method signature follows TorchTitan v0.4.0:
+# https://github.com/pytorch/torchtitan/blob/45e33cd413b64cb37a7840cfd3c9765d3c639ae1/torchtitan/experiments/graph_trainer/trainer.py
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
 """NPU extensions for TorchTitan's graph trainer."""
 
+import copy
+import logging
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
+import torch
+import torch.distributed as dist
+from torch.utils import _pytree as pytree
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer, GraphTrainingEngine
 
@@ -20,6 +29,8 @@ from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import graph_tr
 from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx, TrainingEngineEx
 from . import auto_overlap
+
+logger = logging.getLogger(__name__)
 
 
 def _apply_auto_overlap_runtime_context_patch(config) -> None:
@@ -35,6 +46,90 @@ def _apply_auto_overlap_runtime_context_patch(config) -> None:
 
 class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
     """Keep GraphTrainingEngine ownership when adding NPU trainer features."""
+
+    def _initialize_forward_backward(self) -> None:
+        config = self.config
+        if (
+            self.parallelism_context.cp > 1
+            and not self.parallelism_context.pp_enabled
+            and getattr(self.model_config, "_requires_cp_layout_specialization", False)
+            and config.training.num_tokens_per_train_step
+            // (
+                config.training.num_tokens_per_microbatch_per_dp_rank
+                * self.parallelism_context.dp_replicate
+                * self.parallelism_context.dp_shard
+            )
+            > 1
+        ):
+            # Construct document CP's one-microbatch runtime before upstream
+            # validates native GA rewrites. Trainer still owns the full step.
+            runtime_config = copy.copy(config)
+            runtime_config.training = copy.copy(config.training)
+            runtime_config.training.num_tokens_per_train_step = -1
+            self.config = runtime_config
+            try:
+                super()._initialize_forward_backward()
+            finally:
+                # Runtime graph providers retain this view for later tracing.
+                runtime_config.training.num_tokens_per_train_step = config.training.num_tokens_per_train_step
+                self.config = config
+        else:
+            super()._initialize_forward_backward()
+
+    def _pp_forward_backward_microbatch_group(
+        self,
+        *,
+        inputs: list[tuple[torch.Tensor, ...]] | None,
+        labels: list[torch.Tensor] | None,
+        model_kwargs: list[dict[str, Any]],
+        loss_kwargs: list[dict[str, Any]],
+        finalize_gradients: bool = True,
+    ) -> tuple[torch.Tensor, list[dict[str, torch.Tensor]]]:
+        if (
+            self.parallelism_context.cp > 1
+            and not self.parallelism_context.pp_enabled
+            and getattr(self.model_config, "_requires_cp_layout_specialization", False)
+        ):
+            leaves, spec = pytree.tree_flatten((inputs, labels, model_kwargs, loss_kwargs, finalize_gradients))
+
+            def tensor_signature(value):
+                dynamic_dims = getattr(value, "_dynamo_unbacked_indices", ())
+                shape = tuple(None if dim in dynamic_dims else size for dim, size in enumerate(value.shape))
+                return type(value), shape, value.stride(), value.dtype, value.device
+
+            signature = (
+                spec,
+                tuple(
+                    tensor_signature(value) if isinstance(value, torch.Tensor) else (type(value), value)
+                    for value in leaves
+                ),
+            )
+            need_rebuild = signature != getattr(self, "_cp_graph_input_signature", None) or any(
+                stage.graphs is None for stage in self.pp_schedule.schedule._stages
+            )
+            if dist.is_available() and dist.is_initialized():
+                # Auto-overlap calibration aligns costs on WORLD, beyond a CP
+                # group. All ranks must vote before choosing trace or replay.
+                vote = torch.tensor(int(need_rebuild), dtype=torch.int32, device=self.device)
+                dist.all_reduce(vote, op=dist.ReduceOp.MAX)
+                need_rebuild = bool(vote.item())
+            if need_rebuild:
+                # Unmarked dimensions and Python values remain specialized.
+                # Dynamic CP metadata can reuse the graph across document layouts.
+                if hasattr(self, "_cp_graph_input_signature"):
+                    logger.debug(
+                        "Rebuilding document CP graph: static input signature changed or a rank's graph cache is empty."
+                    )
+                for stage in self.pp_schedule.schedule._stages:
+                    stage.graphs = None
+                self._cp_graph_input_signature = signature
+        return super()._pp_forward_backward_microbatch_group(
+            inputs=inputs,
+            labels=labels,
+            model_kwargs=model_kwargs,
+            loss_kwargs=loss_kwargs,
+            finalize_gradients=finalize_gradients,
+        )
 
 
 class GraphTrainerEx(TrainerEx, GraphTrainer):

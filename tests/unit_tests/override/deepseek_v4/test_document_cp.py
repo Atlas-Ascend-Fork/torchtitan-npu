@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 from torchtitan.models.common.attention.cp_attention import CPInnerAttention
 
 from torchtitan_npu.models.common.metadata import KernelFrame
@@ -75,3 +77,25 @@ def test_recipe_selects_cp_inner_attention(family, cp_degree):
         for layer in model.layers.values():
             inner_attention = layer.attention.inner_attention
             assert inner_attention.aux_loss is inner_attention.inner.aux_loss
+
+
+def test_document_metadata_tensors_are_runtime_graph_inputs():
+    offsets = torch.tensor([0, 8, 16], dtype=torch.int32)
+    row = SimpleNamespace(
+        ratio=2,
+        q=KernelFrame(cu_seqlens=offsets, seqused=offsets.diff()),
+        cmp_k=None,
+        position_k=torch.arange(8).repeat(2),
+    )
+    balancer = DocumentCPLoadBalancer.Config().build(seq_len=16, cp_size=2, attention_metadata=SimpleNamespace(row=row))
+    plan = DocumentCPPlan.build(balancer.generate_permutation(), offsets, cp_size=2, cp_rank=0, head_tail=False)
+    metadata = plan.prepare(row, window_size=3, overlap=False, build_entry=lambda **frames: tuple(frames.values()))
+
+    def restore_positions(entry):
+        return entry.position_k.index_select(0, entry.flat.recv_index)
+
+    traced = minimal_fx_tracer(restore_positions)(metadata)
+    replay = run_traced(traced, _validate_runtime=True)
+    torch.testing.assert_close(replay(metadata), torch.tensor([0, 1, 2, 3, 4, 5, 6, 7]))
+    updated = replace(metadata, position_k=metadata.position_k + 10)
+    torch.testing.assert_close(replay(updated), torch.tensor([10, 11, 12, 13, 14, 15, 16, 17]))

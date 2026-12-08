@@ -1,4 +1,8 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
+# Parts of this file are adapted from torchtitan/models/deepseek_v4/model.py (v0.4.0).
+# https://github.com/pytorch/torchtitan/tree/45e33cd413b64cb37a7840cfd3c9765d3c639ae1
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
@@ -53,7 +57,7 @@ from torchtitan.models.common.linear import Linear
 from torchtitan_npu.models.common.attention_metadata import GeometryAttentionMetadataMixin
 from torchtitan_npu.models.common.metadata import KernelFrame
 
-from .engram import Engram  # noqa: TC001
+from .engram import Engram, HostEngramTable
 from .indexer import IndexerMode
 from .mhc import HcPost, HcPre
 
@@ -710,6 +714,28 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
 
 
 class _GraphTrainerDeepSeekV41Model(GraphTrainerModel):
+    def named_buffers(self, prefix: str = "", recurse: bool = True, remove_duplicate: bool = True):
+        # Sparse optimizer accumulation stays registered for SDC, but is not
+        # a graph input: None becomes a sparse tensor after the first backward.
+        seen = set()
+        for name, buffer in super().named_buffers(  # pyrefly: ignore [missing-attribute]
+            prefix=prefix, recurse=recurse, remove_duplicate=False
+        ):
+            if name.rpartition(".")[2] == "_pending_sparse_grad":
+                prefix_length = len(prefix) + 1
+                relative_name = name[prefix_length:] if prefix else name
+                owner = self.get_submodule(  # pyrefly: ignore [missing-attribute]
+                    relative_name.rpartition(".")[0]
+                )
+                if isinstance(owner, HostEngramTable):
+                    continue
+            if remove_duplicate:
+                identity = id(buffer)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+            yield name, buffer
+
     def parallelize(self, **kwargs):
         from .parallelize import parallelize_graph_trainer_deepseek_v4_1
 

@@ -77,14 +77,14 @@ NPU recipe 显式设置 `disable_passes=["cudagraph_pass"]`，不启用上游 CU
 
 调试配置默认将每个 hash head 的目标表行数缩为 `100000`，可通过 `TORCHTITAN_ENGRAM_TABLE_ROWS` 调整。该设置保留 N-gram、head 数、embedding width 和 tokenizer compression 规则；完整表及优化器状态需要另行评估主机内存。
 
-配置入口见 [GraphTrainer recipe](../../torchtitan_npu_recipes/graph_trainer/deepseek_v4_1.py)。通信重叠原理见 [EP overlap](graph_trainer_ep_overlap.md) 和 [Auto Overlap](graph_trainer_auto_overlap.md)。
+配置入口见 [GraphTrainer recipe](../../torchtitan_npu_recipes/graph_trainer/deepseek_v4_1.py)。CP 配置与集成用例见 [上下文并行](context_parallel.md#配置)。通信重叠原理见 [EP overlap](graph_trainer_ep_overlap.md) 和 [Auto Overlap](graph_trainer_auto_overlap.md)。
 
 ## 支持范围与限制
 
 | 能力 | 当前范围与限制 |
 | --- | --- |
-| 并行拓扑 | 当前仅验证 `FSDP = EP`、`TP = CP = PP = 1`。`CP` 场景未适配。 |
-| 梯度累积 | 默认只使用一个 microbatch，TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合使用。 |
+| 并行拓扑 | BF16 纯文本支持逐文档 CP，要求 `TP = PP = 1`；多模态仍要求 `CP = 1`。A3 八卡 `FSDP = EP` 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。 |
+| 梯度累积 | 默认每步一个 microbatch。`CP>1` 的逐文档路径保留外层实际梯度累积，图内每次回放一个 microbatch；此回退仅用于该 CP 路径，上游原生多 microbatch 图仍不支持与 EP overlap 或自定义 pass pipeline 组合。 |
 | 多模态 | 每个 microbatch 仅一张图。符号 patch 维已有实现，不代表所有分辨率组合与连续变分辨率回放都已验证。 |
 | Host Engram | 默认开启原生 Torch Host lookup，CPU 表使用 SparseAdam；暂不支持 ElasticBuffer 后端，发布规模表及图路径 checkpoint 保存恢复尚未验证。 |
 

@@ -11,6 +11,7 @@ import pytest
 import torch
 from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
 
+from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_graph_v41_model
 from tests.unit_tests.models.deepseek_v4_1.test_engram import _build_engram
 from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer.whole_graph_benchmark import _preserve_model_state
 
@@ -107,3 +108,120 @@ def test_calibration_restores_existing_pending_sparse_gradient():
         engram.table.accumulate_sparse_gradient(torch.tensor([2]), torch.ones(1, engram.table.embedding_dim))
         raise RuntimeError("candidate failed")
     assert engram.table.pending_sparse_grad() is pending
+
+
+def test_graph_root_replays_two_microbatches_and_accumulates_host_sparse_updates(monkeypatch):
+    graph = tiny_graph_v41_model(monkeypatch)
+    eager = copy.deepcopy(graph)
+    graph_engrams = [graph.layers[str(layer)].engram for layer in (1, 14)]
+    eager_engrams = [eager.layers[str(layer)].engram for layer in (1, 14)]
+    graph_optim = torch.optim.SparseAdam([module.table.weight for module in graph_engrams], lr=0.05)
+    eager_optim = torch.optim.SparseAdam([module.table.weight for module in eager_engrams], lr=0.05)
+    for module in graph_engrams:
+        module.table.enable_graph_training()
+    tokens, positions = torch.tensor([4, 4, 5, 4]), torch.arange(4)
+    hidden = (torch.arange(128.0).reshape(4, 4, 8) / 64).requires_grad_()
+
+    def joint(x, input_ids, pos):
+        output = sum(module(x, input_ids, pos) for module in graph_engrams)
+        parameters = [
+            parameter
+            for engram_module in graph_engrams
+            for parameter in engram_module.gate.parameters()
+            if parameter.requires_grad
+        ]
+        return output, torch.autograd.grad(output.square().mean(), [x, *parameters])
+
+    traced = minimal_fx_tracer(joint, module=graph)(hidden, tokens, positions)
+    replay = run_traced(traced, module=graph, _validate_runtime=True)
+    names = tuple(name for name, _ in graph.named_buffers())
+    assert not any("_pending_sparse_grad" in name for name in traced.state_fqns)
+    for microbatch in range(2):
+        eager.zero_grad(set_to_none=True)
+        x = (hidden.detach() + microbatch / 8).requires_grad_()
+        expected_x = x.detach().clone().requires_grad_()
+        expected = sum(module(expected_x, tokens, positions) for module in eager_engrams)
+        expected.square().mean().backward()
+        output, gradients = replay(x, tokens, positions)
+
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        expected_gradients = [expected_x.grad]
+        expected_gradients.extend(
+            parameter.grad
+            for module in eager_engrams
+            for parameter in module.gate.parameters()
+            if parameter.requires_grad
+        )
+        for actual, reference in zip(gradients, expected_gradients, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        assert tuple(name for name, _ in graph.named_buffers()) == names
+        for actual, reference in zip(graph_engrams, eager_engrams, strict=True):
+            pending = actual.table.pending_sparse_grad()
+            assert pending is actual.table._buffers["_pending_sparse_grad"]
+            torch.testing.assert_close(
+                pending.to_dense(), reference.table.pending_sparse_grad().to_dense(), rtol=0, atol=0
+            )
+
+    for modules, optimizer in ((graph_engrams, graph_optim), (eager_engrams, eager_optim)):
+        for module in modules:
+            module.table.prepare_sparse_optimizer_step()
+            torch.testing.assert_close(
+                module.table.weight.grad.to_dense(), module.table.pending_sparse_grad().to_dense(), rtol=0, atol=0
+            )
+        optimizer.step()
+    for actual, reference in zip(graph_engrams, eager_engrams, strict=True):
+        torch.testing.assert_close(actual.table.weight, reference.table.weight, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "image"])
+def test_graph_buffer_view_preserves_other_owners_aliases_and_cpu_sparse_state(monkeypatch, multimodal):
+    model = tiny_graph_v41_model(monkeypatch, multimodal=multimodal)
+    table = model.layers["1"].engram.table
+    table.enable_graph_training()
+    table.accumulate_sparse_gradient(torch.tensor([1]), torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+    pending = table.pending_sparse_grad()
+    model.register_buffer("_pending_sparse_grad", torch.tensor(9.0))
+    model.buffer_observer = torch.nn.Module()
+    model.buffer_observer.register_buffer("_pending_sparse_grad", torch.tensor(7.0))
+    model.buffer_observer.register_buffer("sparse_snapshot", pending)
+    model.buffer_observer.register_buffer("sparse_alias", pending)
+    model.table_alias = table
+
+    for prefix in ("", "root.nested"):
+        base = prefix + "." if prefix else ""
+        buffers = dict(model.named_buffers(prefix=prefix))
+        assert base + "layers.1.engram.table._pending_sparse_grad" not in buffers
+        assert base + "table_alias._pending_sparse_grad" not in buffers
+        assert buffers[base + "_pending_sparse_grad"] is model._buffers["_pending_sparse_grad"]
+        assert buffers[base + "buffer_observer._pending_sparse_grad"] is model.buffer_observer._pending_sparse_grad
+        assert buffers[base + "buffer_observer.sparse_snapshot"] is pending
+        assert base + "buffer_observer.sparse_alias" not in buffers
+        duplicates = dict(model.named_buffers(prefix=prefix, remove_duplicate=False))
+        assert duplicates[base + "buffer_observer.sparse_alias"] is pending
+        direct = dict(model.named_buffers(prefix=prefix, recurse=False))
+        assert direct.keys() == {base + "_pending_sparse_grad"}
+        assert direct[base + "_pending_sparse_grad"] is model._buffers["_pending_sparse_grad"]
+
+    model.bfloat16()
+    assert table.pending_sparse_grad() is pending
+    assert table._buffers["_pending_sparse_grad"] is pending
+    assert pending.device.type == "cpu" and pending.dtype == torch.float32
+    assert "layers.1.engram.table._pending_sparse_grad" not in dict(model.named_buffers())
+
+
+def test_graph_root_calibration_restores_sparse_state_hidden_from_graph_inputs(monkeypatch):
+    model = tiny_graph_v41_model(monkeypatch)
+    table = model.layers["1"].engram.table
+    table.enable_graph_training()
+    table.accumulate_sparse_gradient(torch.tensor([1]), torch.tensor([[1.0, 2.0, 3.0, 4.0]]))
+    pending = table.pending_sparse_grad()
+    assert "layers.1.engram.table._pending_sparse_grad" not in dict(model.named_buffers())
+
+    with pytest.raises(RuntimeError, match="candidate failed"), _preserve_model_state(model):
+        table.accumulate_sparse_gradient(torch.tensor([2]), torch.tensor([[4.0, 3.0, 2.0, 1.0]]))
+        raise RuntimeError("candidate failed")
+
+    assert table.pending_sparse_grad() is pending
+    assert table._buffers["_pending_sparse_grad"] is pending
+    torch.testing.assert_close(pending.indices(), torch.tensor([[1]]), rtol=0, atol=0)
+    torch.testing.assert_close(pending.values(), torch.tensor([[1.0, 2.0, 3.0, 4.0]]), rtol=0, atol=0)

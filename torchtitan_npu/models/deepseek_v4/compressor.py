@@ -11,11 +11,13 @@ import spmd_types as spmd
 import torch
 import torch_remat as remat
 from attn_gym.sparse import lightning_indexer
+from torch._subclasses.fake_tensor import unset_fake_temporarily
+from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 from torchtitan.models.base.module import Module
 from torchtitan.models.deepseek_v4 import compressor as v4_compressor
 from torchtitan.models.deepseek_v4.attention import _packed_cu_seqlens
 from torchtitan.models.deepseek_v4.compressor import (
-    _hadamard,  # noqa: F401 -- preserve the existing helper import path
+    _hadamard,
 )
 
 from torchtitan_npu.models.common.document_intervals import document_intervals
@@ -47,6 +49,14 @@ class Indexer(v4_compressor.Indexer):
     def __init__(self, config: Config):
         super().__init__(config)
         self.inner_indexer = config.inner_indexer.build()
+
+    @staticmethod
+    def _rotate_activation(x):
+        # A cached FakeTensor belongs to one trace. Materialize the shared
+        # constant outside tracing before the upstream rotation reads its cache.
+        with unset_fake_temporarily(), disable_proxy_modes_tracing():
+            _hadamard(x.size(-1), dtype=x.dtype, device=x.device)
+        return v4_compressor.Indexer._rotate_activation(x)
 
     def forward(self, x, qr, *, positions, cu_seqlens=None, attention_metadata=None):
         q = self.wq_b(qr).view(x.size(0), self.num_index_heads, self.head_dim)

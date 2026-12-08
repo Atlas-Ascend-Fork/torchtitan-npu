@@ -75,6 +75,29 @@ def build_deepseek_v4_1_graph_engram_test_list() -> list[OverrideDefinitions]:
     ]
 
 
+def build_deepseek_v4_1_graph_cp_test_list() -> list[OverrideDefinitions]:
+    return [
+        OverrideDefinitions(
+            test_name="dsv41_graph_cp2_engram_ga2",
+            test_descr="V4.1 document CP2/GA2 with Host Engram, default passes and EP overlap",
+            env_vars={
+                "MODULE": "tests.integration_tests.engram_graph",
+                "CONFIG": "cp2_ga2",
+                "TITAN_LOG_LEVEL": "INFO",
+                "TRAIN_FILE": "tests.integration_tests.engram_graph",
+                "HCCL_DETERMINISTIC": "true",
+                "CLOSE_MATMUL_K_SHIFT": "1",
+                "PYTHONHASHSEED": "42",
+                "TASK_QUEUE_ENABLE": "1",
+            },
+            expected_steps=((1, 2, 3),),
+            ngpu=4,
+            check_loss=False,
+            timeout=1800,
+        )
+    ]
+
+
 def build_deepseek_v4_1_checkpoint_test_list(
     *,
     optimizers: tuple[str, ...] = ("AdamW", "Muon"),

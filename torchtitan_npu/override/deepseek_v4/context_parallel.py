@@ -4,13 +4,16 @@
 """BF16 document context parallelism selected by a TorchTitan model-config transform."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import Any, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 
 import spmd_types as spmd
 import torch
+import torch.nn.functional as F
 from torch.distributed._functional_collectives import all_to_all_single
+from torch.overrides import TorchFunctionMode
 from torchtitan.config.transform import ModelConfigTransform, convert_config_type, transform_model_config_
 from torchtitan.distributed.context_parallel import cp_all_gather_tensors, get_cp_input_seq_len, shard_tensors
 from torchtitan.distributed.spmd_types import spmd_mesh_group
@@ -23,12 +26,16 @@ from torchtitan.models.deepseek_v4.model import DeepSeekV4Model as TorchTitanV4M
 
 from torchtitan_npu.models.deepseek_v4.compressor import Compressor as V4Compressor
 from torchtitan_npu.models.deepseek_v4.metadata import DeepSeekV4Metadata, build_v4_metadata
-from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
+from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model, GraphTrainerDeepSeekV4Model
 from torchtitan_npu.models.deepseek_v4_1.attention import CompressedSparseInnerAttention2
 from torchtitan_npu.models.deepseek_v4_1.compressor import Compressor as V41Compressor
-from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Metadata, DeepSeekV41Model
+from torchtitan_npu.models.deepseek_v4_1.model import (
+    DeepSeekV41Metadata,
+    DeepSeekV41Model,
+    GraphTrainerDeepSeekV41Model,
+)
 
-from .cp_metadata import DocumentCPLoadBalancer, DocumentCPMetadata, DocumentCPPlan
+from .cp_metadata import DocumentCPLoadBalancer, DocumentCPMetadata, DocumentCPPlan, dynamic_graph_metadata
 
 
 def cp_group():
@@ -39,6 +46,8 @@ def cp_group():
 
 
 def exchange(tensor, send, recv):
+    send = [size.size(0) if isinstance(size, torch.Tensor) else size for size in send]
+    recv = [size.size(0) if isinstance(size, torch.Tensor) else size for size in recv]
     return all_to_all_single(tensor.contiguous(), output_split_sizes=recv, input_split_sizes=send, group=cp_group())
 
 
@@ -255,6 +264,24 @@ def compressor_input_layout(x, metadata: DocumentCPMetadata, *, overlap: bool = 
     return slab, positions, metadata.compressor_cu_seqlens, trim
 
 
+class _GraphCompressorMetadataMode(TorchFunctionMode):
+    """Expand the upstream 1D zero prefix without NPU pad's static-size requirement."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None) -> Any:
+        kwargs = kwargs or {}
+        if (
+            func is F.pad
+            and len(args) == 2
+            and args[1] == (1, 0)
+            and args[0].ndim == 1
+            and args[0].dtype == torch.int32
+            and kwargs.get("mode", "constant") == "constant"
+            and kwargs.get("value") in (None, 0)
+        ):
+            return torch.cat((args[0].new_zeros(1), args[0]))
+        return func(*args, **kwargs)
+
+
 class CPCompressor(V4Compressor):
     """Pool the contiguous key slab, with a one-block carry for CSA."""
 
@@ -266,7 +293,9 @@ class CPCompressor(V4Compressor):
         if not isinstance(attention_metadata, DocumentCPMetadata):
             return super().forward(x, positions, cu_seqlens, attention_metadata=attention_metadata)
         slab, positions, cu_seqlens, trim = compressor_input_layout(x, attention_metadata, overlap=self.overlap)
-        return super().forward(slab, positions, cu_seqlens)[trim:]
+        dynamic_splits = isinstance(attention_metadata.flat.send_split[0], torch.Tensor)
+        with _GraphCompressorMetadataMode() if dynamic_splits else nullcontext():
+            return super().forward(slab, positions, cu_seqlens)[trim:]
 
 
 class ContextParallelCompressor41(V41Compressor):
@@ -339,6 +368,27 @@ class _V4DocumentCPModel(DeepSeekV4Model, _V4DecoderWithCP):
         return _shard_documents(input_dict, input_shardings, parallelism)
 
 
+class _GraphTrainerDocumentCPMixin:
+    def _cp_shard(self, input_dict, input_shardings, parallelism_context, parallelism):
+        # The concrete document-CP model supplies the next method in the MRO.
+        result = super()._cp_shard(  # pyrefly: ignore [missing-attribute]
+            input_dict, input_shardings, parallelism_context, parallelism
+        )
+        result["attention_metadata"] = {
+            key: dynamic_graph_metadata(metadata) for key, metadata in result["attention_metadata"].items()
+        }
+        return result
+
+
+class GraphTrainerV4DocumentCPModel(_GraphTrainerDocumentCPMixin, GraphTrainerDeepSeekV4Model, _V4DocumentCPModel):
+    """Compose graph initialization with the document-CP constructor and input sharding."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GraphTrainerDeepSeekV4Model.Config, _V4DocumentCPModel.Config):
+        # Check static input structure while allowing dynamic document metadata.
+        _requires_cp_layout_specialization: ClassVar[bool] = True
+
+
 class _V41DocumentCPModel(DeepSeekV41Model):
     @dataclass(kw_only=True, slots=True)
     class Config(DeepSeekV41Model.Config):
@@ -349,6 +399,14 @@ class _V41DocumentCPModel(DeepSeekV41Model):
             input_dict["engram_token_history"] = engram_history(input_dict["input"], self.engram_history_size)
             input_shardings["engram_token_history"] = dense_activation_placement(tp=spmd.R, cp=spmd.S(0))
         return _shard_documents(input_dict, input_shardings, parallelism)
+
+
+class GraphTrainerV41DocumentCPModel(_GraphTrainerDocumentCPMixin, GraphTrainerDeepSeekV41Model, _V41DocumentCPModel):
+    """Keep V4.1 document sharding and Engram history in GraphTrainer."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(GraphTrainerDeepSeekV41Model.Config, _V41DocumentCPModel.Config):
+        _requires_cp_layout_specialization: ClassVar[bool] = True
 
 
 @dataclass(kw_only=True, slots=True)

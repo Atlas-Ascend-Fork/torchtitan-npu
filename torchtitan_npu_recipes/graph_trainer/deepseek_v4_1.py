@@ -50,8 +50,19 @@ def _make_graph_trainer_config(
     base.training.num_tokens_per_train_step = -1
     if multimodal:
         base.override.imports.append("torchtitan_npu.override.deepseek_v4_1.vision.asc_unmasked_sdpa")
-    upstream = Trainer.Config(**{f.name: getattr(base, f.name) for f in fields(Trainer.Config)})
     model_cls = GraphTrainerDeepSeekV41MultimodalModel if multimodal else GraphTrainerDeepSeekV41Model
+    if base.parallelism.context_parallel_degree > 1:
+        from torchtitan_npu.override.deepseek_v4.context_parallel import (
+            GraphTrainerV41DocumentCPModel,
+            _V41DocumentCPModel,
+        )
+
+        if not isinstance(base.model, _V41DocumentCPModel.Config):
+            raise ValueError(
+                "DeepSeek-V4.1 GraphTrainer CP requires configure_context_parallel before graph conversion."
+            )
+        model_cls = GraphTrainerV41DocumentCPModel
+    upstream = Trainer.Config(**{f.name: getattr(base, f.name) for f in fields(Trainer.Config)})
     graph = to_graph_trainer_config(upstream, model_cls.Config)
     graph.loss = derive(graph.loss, CoalescedChunkedLoss.Config)
     graph.compile = GraphTrainerCompileConfig(

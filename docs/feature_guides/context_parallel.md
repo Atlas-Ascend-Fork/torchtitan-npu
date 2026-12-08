@@ -4,7 +4,7 @@ DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓�
 
 ## 配置
 
-在 Python recipe 中设置 `ParallelismConfig.context_parallel_degree` 和 `context_parallel_load_balancer`。默认使用逐文档连续切分。设置 `DocumentCPLoadBalancer.Config(head_tail=True)` 后，每个 rank 持有每篇文档的首尾配对片段。该配置来自 `torchtitan_npu.override.deepseek_v4.cp_metadata`。
+在 Python recipe 中将 `ParallelismConfig.context_parallel_degree` 设为大于 1，`context_parallel_load_balancer=None` 使用逐文档连续切分。设置 `DocumentCPLoadBalancer.Config(head_tail=True)` 后，每个 rank 持有每篇文档的首尾配对片段。该配置来自 `torchtitan_npu.override.deepseek_v4.cp_metadata`。
 
 | 布局 | CP rank `r` 持有的 token | 每篇文档的对齐倍数 |
 | --- | --- | --- |
@@ -19,6 +19,19 @@ DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓�
 | `deepseek_v4_1_flash_cpt_1m_a5` | 128 | 256 |
 
 V4.1 的 1M 配方使用 `FullActivationRematConfig`。配方选择和启动参数见 [Python 配置指南](../developer_guides/python_recipes.md)。
+
+GraphTrainer 使用上述 CP 参数，需在图配置转换前完成并行配置和逐文档 CP 模型转换。配置入口及默认优化项见 [V4 配置入口](deepseek_v4_graph_trainer.md#配置入口) 和 [V4.1 图执行模式](deepseek_v4_1_graph_trainer.md#三种图执行模式)。
+
+V4.1 公共文本 GraphTrainer recipe 保留参考后端；传入 CP2 并行配置后，还需显式追加配套的融合实现：
+
+```python
+config.override.imports += [
+    "torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc",
+    "torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc",
+]
+```
+
+以上默认参数对应 Flash 规格；自定义模型宽度时，需为融合 override 传入匹配的几何参数。
 
 ## 切分与通信
 
@@ -39,3 +52,22 @@ python -m tests.integration_tests.run_tests ./test_reports/deepseek-cp \
 ```
 
 精度验证需要固定初始权重、输入和全局有效 token 计数。比较方法见 [数值对齐指南](../developer_guides/numerical_alignment.md)。
+
+## GraphTrainer 双卡集成用例
+
+GraphTrainer 的 `dsv4_graph_cp2_chunk` 用例使用双卡 CP2/GA1 连续切分，执行三步。关闭优化 passes、重计算策略和 EP overlap，`check_loss=False` 仅检查训练完成。
+
+```bash
+python -m tests.integration_tests.run_tests ./test_reports/dsv4-graph-cp2 \
+  --test_suite deepseek_cp --test_name dsv4_graph_cp2_chunk --ngpu 2 --no-parallel
+```
+
+## GraphTrainer 四卡集成用例
+
+V4.1 的 `dsv41_graph_cp2_engram_ga2` 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes、重计算、EP overlap 和 Auto Overlap。执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建；`check_loss=False` 仅作功能检查。
+
+```bash
+python -m tests.integration_tests.run_tests ./test_reports/dsv41-graph-cp \
+  --test_suite deepseek_v4_1_graph_cp \
+  --test_name dsv41_graph_cp2_engram_ga2 --ngpu 4 --no-parallel
+```

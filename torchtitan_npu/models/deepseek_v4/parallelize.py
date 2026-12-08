@@ -96,6 +96,12 @@ def parallelize_graph_trainer_deepseek_v4(
     activation_remat: Any,
     dump_folder: str,
 ):
+    if parallelism_context.cp > 1:
+        if not getattr(model.config, "_requires_cp_layout_specialization", False):
+            raise ValueError("DeepSeek-V4 GraphTrainer CP requires a document CP graph model.")
+        if parallelism_context.tp > 1 or parallelism_context.pp_enabled:
+            raise ValueError("DeepSeek-V4 GraphTrainer document CP requires TP=PP=1.")
+
     token_divisor = parallelism_context.cp * (
         parallelism_context.tp if parallelism_context.enable_sequence_parallel else 1
     )
@@ -103,12 +109,6 @@ def parallelize_graph_trainer_deepseek_v4(
     assert token_budget % token_divisor == 0, (
         f"Token budget {token_budget} must be divisible by the activation sharding degree {token_divisor}."
     )
-
-    # DeepSeek V4 sparse attention does not yet support context parallelism.
-    if parallelism_context.cp_enabled:
-        raise NotImplementedError(
-            "Context Parallel is not yet supported for DeepSeek V4 sparse attention in the GraphTrainer path."
-        )
 
     annotate_deepseek_v4(model)
 
