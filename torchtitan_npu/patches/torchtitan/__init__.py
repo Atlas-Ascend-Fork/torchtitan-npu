@@ -41,7 +41,7 @@ import torchtitan_npu.patches.torchtitan.distributed.checkpoint.filesystem  # no
 
 from . import observability  # noqa: F401
 
-from .models.common import moe, rope, token_dispatcher  # noqa: F401
+from .models.common import decoder, moe, multimodal, rope, token_dispatcher  # noqa: F401
 
 
 def _patch_optional_qwen_short_conv() -> None:

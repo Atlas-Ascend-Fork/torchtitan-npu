@@ -41,11 +41,26 @@ def test_recipe_fp32_parameters_reach_every_shard_with_checkpoint_wrapping(
     monkeypatch.setattr(upstream_fsdp, "fully_shard", record_shard)
     monkeypatch.setattr(npu_fsdp, "fully_shard", record_shard)
 
-    parallelize.apply_deepseek_v4_1_fsdp(
+    from torchtitan.distributed.fsdp import resolve_fsdp_mesh
+    from torchtitan_npu.extensions.torchtitan.distributed.fsdp import (
+        apply_fsdp_to_decoder,
+    )
+
+    extension_kwargs = parallelize.fsdp_extension_kwargs(
         model,
         parallelism_context=single_rank_spmd,
         training=config.training,
         parallelism=config.parallelism,
+    )
+    dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(single_rank_spmd)
+    apply_fsdp_to_decoder(
+        model,
+        dp_mesh,
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        pp_enabled=False,
+        dp_mesh_dims=dp_mesh_dims,
+        **extension_kwargs,
     )
 
     assert shard_calls and shard_calls[-1][0] is model

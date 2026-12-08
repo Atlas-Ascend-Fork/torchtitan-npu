@@ -312,7 +312,7 @@ class DeepSeekV41VisionEncoder(Module):
         self.num_heads = config.num_heads
         self.rope_theta = config.rope_theta
         self.patch_embed = PatchEmbed.Config(patch_size=config.patch_size, dim=config.dim).build()
-        self.blocks = ModuleList(
+        self.layers = ModuleList(
             [
                 self.block_type.Config(
                     dim=config.dim,
@@ -347,7 +347,7 @@ class DeepSeekV41VisionEncoder(Module):
             rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope_from_positions(position // width, position % width, rope_dim, self.rope_theta)
             valid = torch.ones_like(position, dtype=torch.bool)
-            for block in self.blocks:
+            for block in self.layers:
                 x = block(x, cos.squeeze(0), sin.squeeze(0), valid)
             return self.aligner(self.norm(x), grids, patch_indices=patch_indices)
 
@@ -359,7 +359,7 @@ class DeepSeekV41VisionEncoder(Module):
             cos, sin = _vision_rope(height, width, rope_dim, self.rope_theta, x.device)
             cos, sin = cos.squeeze(0), sin.squeeze(0)
             valid = torch.ones(patch_count, dtype=torch.bool, device=x.device)
-            for block in self.blocks:
+            for block in self.layers:
                 x = block(x, cos, sin, valid)
             x = self.norm(x)
             return self.aligner(x.unsqueeze(0), grids).clone()
@@ -369,6 +369,6 @@ class DeepSeekV41VisionEncoder(Module):
         valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
         rope_dim = self.dim // self.num_heads // 2
         cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)
-        for block in self.blocks:
+        for block in self.layers:
             x = block(x, cos, sin, valid)
         return self.aligner(self.norm(x), grids)

@@ -52,6 +52,7 @@ from torch._dynamo.decorators import mark_unbacked
 from torch.utils._pytree import register_dataclass
 from torchtitan.experiments.graph_trainer.model import GraphTrainerModel
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
+from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.models.common.linear import Linear
 
 from torchtitan_npu.models.common.attention_metadata import GeometryAttentionMetadataMixin
@@ -308,9 +309,9 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         _apply_compile_v4_1(self, compile_config=model_compile)
 
     def _apply_fsdp(self, **kwargs):
-        from .parallelize import apply_deepseek_v4_1_fsdp
+        from .parallelize import fsdp_extension_kwargs
 
-        apply_deepseek_v4_1_fsdp(self, **kwargs)
+        return super()._apply_fsdp(**kwargs, **fsdp_extension_kwargs(self, **kwargs))
 
     @dataclass(kw_only=True, slots=True)
     class Config(Decoder.Config):
@@ -518,7 +519,9 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         return self.lm_head(main_hidden)
 
 
-class DeepSeekV41MultimodalModel(DeepSeekV41Model):
+class DeepSeekV41MultimodalModel(DeepSeekV41Model, MultimodalModel):
+    multimodal_encoder_fqns = ("vision_encoder",)
+
     """DeepSeek-V4.1 backbone with the vision tower wired in.
 
     Everything the text stack does is inherited; the multimodal half is the three
@@ -566,34 +569,6 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         )
         extra_kwargs.update(vision_inputs)
         return inputs, labels, extra_kwargs, loss_kwargs
-
-    def apply_activation_checkpointing_extensions(self, policy) -> None:
-        """Apply the shared AC policy to the V4.1 vision blocks.
-
-        ``_wrap_block`` is private because the pinned torchtitan exposes no public hook
-        for wrapping a block that is not part of a ``Decoder`` layer list.
-        """
-        for name, block in self.vision_encoder.blocks.named_children():
-            self.vision_encoder.blocks.register_module(
-                name,
-                policy._wrap_block(block, base_fqn=f"vision_encoder.blocks.{name}"),
-            )
-
-    def apply_fsdp_extensions(self, *, dp_mesh, dp_mesh_dims, training, parallelism, parallelism_context) -> None:
-        """FSDP-wrap the V4.1 vision tower before the shared decoder wrapper."""
-        from torchtitan.config import TORCH_DTYPE_MAP
-        from torchtitan.distributed.fsdp import apply_fsdp_to_multimodal_encoder
-
-        apply_fsdp_to_multimodal_encoder(
-            self.vision_encoder,
-            dp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-            reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-            pp_enabled=parallelism_context.pp_enabled,
-            cpu_offload=training.enable_cpu_offload,
-        )
 
     def _modality_inputs(
         self,

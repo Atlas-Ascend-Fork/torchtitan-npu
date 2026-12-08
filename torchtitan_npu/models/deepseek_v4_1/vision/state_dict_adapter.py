@@ -61,6 +61,8 @@ class DeepSeekV41VisionStateDictAdapter:
 
     @staticmethod
     def _to_local_key(key: str) -> str:
+        if key.startswith("vision.blocks."):
+            return "vision_encoder.layers." + key[len("vision.blocks.") :]
         if key.startswith("vision."):
             return "vision_encoder." + key[len("vision.") :]
         if key.startswith("aligner."):
@@ -71,8 +73,10 @@ class DeepSeekV41VisionStateDictAdapter:
 
     @staticmethod
     def _to_hf_key(key: str) -> str:
+        if key.startswith("vision_encoder.layers."):
+            return "vision.blocks." + key[len("vision_encoder.layers.") :]
         if key.startswith("vision_encoder.aligner."):
-            return "aligner." + key[len("vision_encoder.") :]
+            return key[len("vision_encoder.") :]
         if key.startswith("vision_encoder."):
             return "vision." + key[len("vision_encoder.") :]
         if key.startswith("image_marker_embeddings."):

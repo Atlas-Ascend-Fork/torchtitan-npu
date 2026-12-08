@@ -19,7 +19,7 @@ from torchtitan.config import (
     TORCH_DTYPE_MAP,
     TrainingConfig,
 )
-from torchtitan.distributed.fsdp import apply_fsdp_to_decoder, resolve_fsdp_mesh, resolve_sparse_fsdp_mesh
+from torchtitan.distributed.fsdp import resolve_fsdp_mesh, resolve_sparse_fsdp_mesh
 from torchtitan.experiments.graph_trainer.common_utils import (
     annotate_graph_trainer_model,
     apply_simple_fsdp,
@@ -38,7 +38,6 @@ from torchtitan_npu.models.common.compile_policy import configure_model_compile
 from torchtitan_npu.models.common.fsdp import disable_expert_replication_dims, make_param_dtype_override_fn
 
 from .engram.host import HostEngramTable
-from .model import DeepSeekV41MultimodalModel
 
 
 def validate_deepseek_v4_1_parallelism(
@@ -300,20 +299,15 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     )
 
 
-def apply_deepseek_v4_1_fsdp(model, *, parallelism_context, training, parallelism):
+def fsdp_extension_kwargs(model, *, parallelism_context, training, parallelism):
+    """Collect the per-model FSDP extras the decoder wrapper receives explicitly.
+
+    The decoder and multimodal-wrapper patches take ``ignored_params`` and
+    ``param_dtype_override_fn`` as keyword-only parameters (default ``None``);
+    this function is the model-side owner of those values.
+    """
     dp_mesh, dp_mesh_dims = resolve_fsdp_mesh(parallelism_context)
     edp_mesh, edp_mesh_dims = resolve_sparse_fsdp_mesh(parallelism_context)
-    # The vision tower is wrapped as one unit before the decoder wrapper sees it; a text
-    # stack has no such submodule and goes straight to the decoder wrapper.
-    if isinstance(model, DeepSeekV41MultimodalModel):
-        model.apply_fsdp_extensions(
-            dp_mesh=dp_mesh,
-            dp_mesh_dims=dp_mesh_dims,
-            training=training,
-            parallelism=parallelism,
-            parallelism_context=parallelism_context,
-        )
-
     if getattr(parallelism, "disable_expert_replication", False):
         edp_mesh_dims = disable_expert_replication_dims(
             model, edp_mesh, edp_mesh_dims, ep_degree=parallelism_context.ep
@@ -327,30 +321,14 @@ def apply_deepseek_v4_1_fsdp(model, *, parallelism_context, training, parallelis
     for module in model.modules():
         if hasattr(module, "frozen_packed_parameters"):
             ignored_params.update(module.frozen_packed_parameters())
-    apply_fsdp = apply_fsdp_to_decoder
-    if ignored_params:
-        from torchtitan_npu.extensions.torchtitan.distributed.fsdp import (
-            apply_fsdp_to_decoder as apply_fsdp_with_ignored_params,
-        )
-
-        apply_fsdp = partial(apply_fsdp_with_ignored_params, ignored_params=ignored_params)
     parameter_dtypes = {}
     for name, _ in model.named_parameters(remove_duplicate=False):
         clean = ".".join(part for part in name.split(".") if part != "_checkpoint_wrapped_module")
         if any(fnmatchcase(clean, pattern) for pattern in model.config.fp32_param_patterns):
             parameter_dtypes[name] = torch.float32
-    apply_fsdp(
-        model,
-        dp_mesh,
-        param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-        reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
-        pp_enabled=parallelism_context.pp_enabled,
-        cpu_offload=training.enable_cpu_offload,
-        reshard_after_forward_policy=parallelism.fsdp_reshard_after_forward,
-        ep_degree=parallelism_context.ep,
-        edp_mesh=edp_mesh,
-        dp_mesh_dims=dp_mesh_dims,
-        edp_mesh_dims=edp_mesh_dims,
-        symm_mem_scope=parallelism.fsdp_symm_mem_scope,
-        param_dtype_override_fn=make_param_dtype_override_fn(model, parameter_dtypes) if parameter_dtypes else None,
-    )
+    return {
+        "ignored_params": ignored_params or None,
+        "param_dtype_override_fn": (
+            make_param_dtype_override_fn(model, parameter_dtypes) if parameter_dtypes else None
+        ),
+    }
