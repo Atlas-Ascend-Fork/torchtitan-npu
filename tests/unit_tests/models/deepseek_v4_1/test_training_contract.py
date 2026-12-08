@@ -70,7 +70,7 @@ def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
     FullActivationRematConfig().apply(checkpointed)
 
     # Real image protocol without depending on the synthetic RNG fallback.
-    ids, types, feature_ids = build_image_token_layout([(3, 3)], span_start=2, vocab_size=64)
+    ids, types, feature_ids = build_image_token_layout([(1, 3, 3)], span_start=2, vocab_size=64)
     # The folded-token multimodal stack: one flat row of tokens, with the
     # modality fields describing that same row.
     tokens = torch.arange(128).remainder(32)
@@ -82,7 +82,7 @@ def test_full_ac_preserves_image_routing(monkeypatch, with_engram):
     inputs = dict(
         positions=torch.arange(128),
         pixel_values=torch.linspace(-1, 1, 9 * 588).reshape(1, 9, 588),
-        image_grid=torch.tensor([[3, 3]]),
+        image_grid=torch.tensor([[1, 3, 3]]),
         image_feature_indices=indices,
         token_types=token_types,
     )

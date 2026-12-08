@@ -66,13 +66,19 @@ def _vision_rope(n_h: int, n_w: int, rope_dim: int, theta: float, device):
 
 def _vision_rope_batch(grids: torch.Tensor, max_tokens: int, rope_dim: int, theta: float, device):
     """Build one 2D RoPE table per image instead of sharing the largest grid."""
-    tables = [_vision_rope(int(h), int(w), rope_dim, theta, device) for h, w in grids.tolist()]
+    tables = [
+        _vision_rope(int(h), int(w), rope_dim, theta, device) for _, h, w in grids.tolist()
+    ]
     cos = torch.ones((grids.shape[0], max_tokens, 1, rope_dim), device=device, dtype=torch.float32)
     sin = torch.zeros((grids.shape[0], max_tokens, 1, rope_dim), device=device, dtype=torch.float32)
-    for index, ((image_cos, image_sin), (height, width)) in enumerate(zip(tables, grids.tolist(), strict=True)):
-        tokens = min(int(height) * int(width), max_tokens)
-        cos[index, :tokens] = image_cos[0, :tokens]
-        sin[index, :tokens] = image_sin[0, :tokens]
+    for index, ((image_cos, image_sin), (num_frames, height, width)) in enumerate(
+        zip(tables, grids.tolist(), strict=True)
+    ):
+        num_frames, height, width = int(num_frames), int(height), int(width)
+        frame_tokens = height * width
+        tokens = min(num_frames * frame_tokens, max_tokens)
+        cos[index, :tokens] = image_cos[0, :frame_tokens].repeat(num_frames, 1, 1)[:tokens]
+        sin[index, :tokens] = image_sin[0, :frame_tokens].repeat(num_frames, 1, 1)[:tokens]
     return cos, sin
 
 
@@ -258,33 +264,58 @@ class ImageAligner(Module):
             features = patches.transpose(1, 2).flatten(1)
             return self.w2(F.gelu(self.w1(features)))
         if x.shape[0] == 1:
-            height, width = (int(value) for value in grids[0].tolist())
-            sample = x[0, : height * width].view(height, width, -1).permute(2, 0, 1)
-            sample = F.pad(sample, (0, -width % ratio, 0, -height % ratio))
-            sample = F.unfold(sample.unsqueeze(0), ratio, stride=ratio).squeeze(0).transpose(0, 1)
-            return self.w2(F.gelu(self.w1(sample))).unsqueeze(0)
+            num_frames, height, width = (int(value) for value in grids[0].tolist())
+            planes = x[0, : num_frames * height * width].view(num_frames, height, width, -1)
+            return self._unfold_frames(
+                planes, num_frames, height, width, always_pad=True, use_unfold=True
+            ).unsqueeze(0)
 
         outputs = []
         max_tokens = 0
         grid_values = grids.to(device="cpu").tolist()
-        for sample, (height, width) in zip(x, grid_values, strict=True):
-            height = int(height)
-            width = int(width)
-            sample = sample[: height * width].view(height, width, -1).permute(2, 0, 1)
-            pad_h = (-height) % ratio
-            pad_w = (-width) % ratio
-            if pad_h or pad_w:
-                sample = F.pad(sample, (0, pad_w, 0, pad_h))
-            out_h, out_w = sample.shape[-2] // ratio, sample.shape[-1] // ratio
-            sample = sample.view(sample.shape[0], out_h, ratio, out_w, ratio)
-            sample = sample.permute(1, 3, 0, 2, 4).reshape(out_h * out_w, -1)
-            sample = self.w2(F.gelu(self.w1(sample)))
-            outputs.append(sample)
-            max_tokens = max(max_tokens, sample.shape[0])
+        for sample, (num_frames, height, width) in zip(x, grid_values, strict=True):
+            num_frames, height, width = int(num_frames), int(height), int(width)
+            planes = sample[: num_frames * height * width].view(num_frames, height, width, -1)
+            rows = self._unfold_frames(planes, num_frames, height, width)
+            outputs.append(rows)
+            max_tokens = max(max_tokens, rows.shape[0])
         result = x.new_zeros((len(outputs), max_tokens, self.w2.out_features))
         for idx, sample in enumerate(outputs):
             result[idx, : sample.shape[0]] = sample
         return result
+
+    def _unfold_frames(
+        self,
+        planes: torch.Tensor,
+        num_frames: int,
+        height: int,
+        width: int,
+        *,
+        always_pad: bool = False,
+        use_unfold: bool = False,
+    ) -> torch.Tensor:
+        """Return frame-major aligned rows for one visual item ``(t, h, w)``.
+
+        The single-item path uses ``F.unfold`` while the batched path reshapes
+        explicitly; keeping the two algorithms separate preserves the exact
+        previous numerics for t=1.
+        """
+        ratio = self.downsample_ratio
+        rows = []
+        for frame in range(num_frames):
+            sample = planes[frame].view(height, width, -1).permute(2, 0, 1)
+            pad_h = (-height) % ratio
+            pad_w = (-width) % ratio
+            if always_pad or pad_h or pad_w:
+                sample = F.pad(sample, (0, pad_w, 0, pad_h))
+            if use_unfold:
+                sample = F.unfold(sample.unsqueeze(0), ratio, stride=ratio).squeeze(0).transpose(0, 1)
+            else:
+                out_h, out_w = sample.shape[-2] // ratio, sample.shape[-1] // ratio
+                sample = sample.view(sample.shape[0], out_h, ratio, out_w, ratio)
+                sample = sample.permute(1, 3, 0, 2, 4).reshape(out_h * out_w, -1)
+            rows.append(self.w2(F.gelu(self.w1(sample))))
+        return torch.cat(rows, dim=0)
 
 
 class DeepSeekV41VisionEncoder(Module):
@@ -343,7 +374,7 @@ class DeepSeekV41VisionEncoder(Module):
         if patch_indices is not None:
             x = self.patch_embed(patches.squeeze(0))
             position = torch.arange(x.shape[0], device=x.device)
-            width = grids[0, 1]
+            width = grids[0, 2]
             rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope_from_positions(position // width, position % width, rope_dim, self.rope_theta)
             valid = torch.ones_like(position, dtype=torch.bool)
@@ -352,12 +383,15 @@ class DeepSeekV41VisionEncoder(Module):
             return self.aligner(self.norm(x), grids, patch_indices=patch_indices)
 
         if patches.shape[0] == 1:
-            height, width = (int(value) for value in grids[0].tolist())
-            patch_count = height * width
+            num_frames, height, width = (int(value) for value in grids[0].tolist())
+            patch_count = num_frames * height * width
             x = self.patch_embed(patches[0, :patch_count])
             rope_dim = self.dim // self.num_heads // 2
             cos, sin = _vision_rope(height, width, rope_dim, self.rope_theta, x.device)
             cos, sin = cos.squeeze(0), sin.squeeze(0)
+            if num_frames > 1:
+                cos = cos.repeat(num_frames, 1, 1)
+                sin = sin.repeat(num_frames, 1, 1)
             valid = torch.ones(patch_count, dtype=torch.bool, device=x.device)
             for block in self.blocks:
                 x = block(x, cos, sin, valid)
@@ -365,7 +399,7 @@ class DeepSeekV41VisionEncoder(Module):
             return self.aligner(x.unsqueeze(0), grids).clone()
 
         x = self.patch_embed(patches)
-        num_patches = (grids[:, 0] * grids[:, 1]).to(torch.long)
+        num_patches = (grids[:, 0] * grids[:, 1] * grids[:, 2]).to(torch.long)
         valid = torch.arange(x.shape[1], device=x.device)[None, :] < num_patches[:, None]
         rope_dim = self.dim // self.num_heads // 2
         cos, sin = _vision_rope_batch(grids, x.shape[1], rope_dim, self.rope_theta, x.device)

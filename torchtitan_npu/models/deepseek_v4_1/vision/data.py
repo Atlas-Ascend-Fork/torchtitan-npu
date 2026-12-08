@@ -21,15 +21,15 @@ class VisionBatch:
     """Device-ready multimodal metadata shared by the vision and decoder paths."""
 
     patches: torch.Tensor
-    grid_hw: torch.Tensor
+    grid_thw: torch.Tensor
     patch_offsets: torch.Tensor
     image_feature_indices: torch.Tensor
     token_types: torch.Tensor
 
     def validate(self, *, num_tokens: int) -> None:
-        if self.grid_hw.ndim != 2 or self.grid_hw.shape[-1] != 2:
-            raise ValueError("grid_hw must have shape [num_images, 2]")
-        if self.patch_offsets.ndim != 1 or self.patch_offsets.numel() != self.grid_hw.shape[0] + 1:
+        if self.grid_thw.ndim != 2 or self.grid_thw.shape[-1] != 3:
+            raise ValueError("grid_thw must have shape [num_images, 3] (t, h, w)")
+        if self.patch_offsets.ndim != 1 or self.patch_offsets.numel() != self.grid_thw.shape[0] + 1:
             raise ValueError("patch_offsets must have one entry per image plus a sentinel")
         if self.image_feature_indices.shape != (num_tokens,):
             raise ValueError("image_feature_indices must have shape [tokens]")
@@ -42,7 +42,7 @@ def _downsampled_grid(height: int, width: int, ratio: int) -> tuple[int, int]:
 
 
 def build_image_token_layout(
-    grid_hw: Iterable[tuple[int, int]],
+    grid_thw: Iterable[tuple[int, int, int]],
     *,
     span_start: int,
     vocab_size: int,
@@ -50,9 +50,11 @@ def build_image_token_layout(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build ids, token types, and feature indices for one text sample.
 
-    Each image row is encoded as IMAGE tokens followed by one NEW_LINE token,
-    wrapped by START and END markers. All image protocol ids are legal
-    vocabulary ids; token_types carries their semantic role.
+    Each visual item is ``(t, h, w)``: ``t`` frames of ``h x w`` patches. Every
+    frame keeps the row layout (``out_w`` IMAGE tokens then one NEW_LINE per
+    row); the item is wrapped by START and END markers. Feature indices are
+    frame-major, which is the order the aligner emits. All image protocol ids
+    are legal vocabulary ids; token_types carries their semantic role.
     """
 
     image_token_id = vocab_size - 16
@@ -62,25 +64,29 @@ def build_image_token_layout(
     types: list[int] = []
     feature_indices: list[int] = []
     feature_base = 0
-    for height, width in grid_hw:
-        out_h, out_w = _downsampled_grid(int(height), int(width), downsample_ratio)
+    for num_frames, height, width in grid_thw:
+        num_frames, height, width = int(num_frames), int(height), int(width)
+        if num_frames < 1 or height < 1 or width < 1:
+            raise ValueError(f"grid_thw entries must be positive, got {(num_frames, height, width)}")
+        out_h, out_w = _downsampled_grid(height, width, downsample_ratio)
         ids.append(image_token_id)
         types.append(IMAGE_START)
         feature_indices.append(-1)
         feature = 0
-        for _ in range(out_h):
-            for _ in range(out_w):
+        for _frame in range(num_frames):
+            for _ in range(out_h):
+                for _ in range(out_w):
+                    ids.append(image_token_id)
+                    types.append(IMAGE)
+                    feature_indices.append(feature_base + feature)
+                    feature += 1
                 ids.append(image_token_id)
-                types.append(IMAGE)
-                feature_indices.append(feature_base + feature)
-                feature += 1
-            ids.append(image_token_id)
-            types.append(IMAGE_NEW_LINE)
-            feature_indices.append(-1)
+                types.append(IMAGE_NEW_LINE)
+                feature_indices.append(-1)
         ids.append(image_token_id)
         types.append(IMAGE_END)
         feature_indices.append(-1)
-        feature_base += out_h * out_w
+        feature_base += num_frames * out_h * out_w
     if span_start < 0:
         raise ValueError("span_start must be non-negative")
     prefix = [0] * span_start
@@ -103,26 +109,6 @@ def build_shifted_labels(input_ids: torch.Tensor, token_types: torch.Tensor) -> 
         labels[..., :-1] = input_ids[..., 1:]
         labels[..., :-1] = labels[..., :-1].masked_fill(token_types[..., 1:] >= 0, -100)
     return labels
-
-
-def scatter_image_features(
-    hidden: torch.Tensor,
-    visual_features: torch.Tensor,
-    image_feature_indices: torch.Tensor,
-) -> torch.Tensor:
-    """Differentiably write concatenated visual features into token embeddings."""
-    if hidden.ndim != 2 or image_feature_indices.shape != hidden.shape[:1]:
-        raise ValueError("hidden and image_feature_indices must describe [tokens, hidden]")
-    if visual_features.ndim != 2 or visual_features.shape[1] != hidden.shape[-1]:
-        raise ValueError("visual_features must have shape [features, hidden]")
-    positions = torch.nonzero(image_feature_indices >= 0, as_tuple=False).flatten()
-    if positions.numel() == 0:
-        return hidden + visual_features.sum() * 0
-    feature_ids = image_feature_indices.index_select(0, positions)
-    if int(feature_ids.max()) >= visual_features.shape[0]:
-        raise ValueError("image feature index exceeds visual feature count")
-    values = visual_features.index_select(0, feature_ids).to(hidden.dtype)
-    return hidden.index_copy(0, positions, values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,4 +209,4 @@ class ImagePatchProcessor:
             .permute(1, 3, 0, 2, 4)
             .reshape(grid_h * grid_w, 3 * self.patch_size * self.patch_size)
         )
-        return patches, torch.tensor([grid_h, grid_w], dtype=torch.long)
+        return patches, torch.tensor([1, grid_h, grid_w], dtype=torch.long)

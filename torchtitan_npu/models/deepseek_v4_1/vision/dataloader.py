@@ -40,7 +40,7 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
     if not caption:
         return None
     image_ids, _, _ = build_image_token_layout(
-        [(int(grid[0]), int(grid[1]))], span_start=0, vocab_size=tokenizer.get_vocab_size()
+        [tuple(int(value) for value in grid)], span_start=0, vocab_size=tokenizer.get_vocab_size()
     )
     ids = torch.tensor([tokenizer.bos_id, *image_ids.tolist(), *caption, tokenizer.eos_id], dtype=torch.long)
     labels = ids.clone()
@@ -90,7 +90,7 @@ class _V41Collator:
         feature_base = 0
         for start, (_, grid) in zip(starts, images, strict=True):
             _, image_types, feature_ids = build_image_token_layout(
-                [(int(grid[0]), int(grid[1]))], span_start=0, vocab_size=self.vocab_size
+                [tuple(int(value) for value in grid)], span_start=0, vocab_size=self.vocab_size
             )
             span = slice(start + 1, start + 1 + image_types.numel())
             types[span] = image_types

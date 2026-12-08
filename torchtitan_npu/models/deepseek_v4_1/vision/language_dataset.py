@@ -290,21 +290,25 @@ class DeepSeekV41VisionLanguageProcessor:
                 pixels, grid = self.processor.from_path(image_path)
             else:
                 raise ValueError("image source must be a local path, data URL, or decoded image")
-            grid_hw = (int(grid[0]), int(grid[1]))
+            grid_thw = (1, int(grid[0]), int(grid[1]))
             layout_ids, layout_types, layout_indices = build_image_token_layout(
-                [grid_hw],
+                [grid_thw],
                 span_start=0,
                 vocab_size=self.tokenizer.get_vocab_size(),
                 downsample_ratio=self.processor.downsample_ratio,
             )
             patches.append(pixels)
-            grids.append(grid_hw)
+            grids.append(grid_thw)
             ids.extend(layout_ids.tolist())
             types.extend(layout_types.tolist())
             indices.extend(index + feature_base if index >= 0 else -1 for index in layout_indices.tolist())
             target_mask.extend([False] * len(layout_ids))
             ratio = self.processor.downsample_ratio
-            feature_base += ((grid_hw[0] + ratio - 1) // ratio) * ((grid_hw[1] + ratio - 1) // ratio)
+            feature_base += (
+                grid_thw[0]
+                * ((grid_thw[1] + ratio - 1) // ratio)
+                * ((grid_thw[2] + ratio - 1) // ratio)
+            )
 
         cursor = 0
         for image_position, image_source in zip(image_positions, image_sources, strict=True):
@@ -325,9 +329,15 @@ class DeepSeekV41VisionLanguageProcessor:
         if len(ids) > self.seq_len:
             return None
         if not patches:
-            patch_dim = 3 * self.processor.patch_size**2
-            patches = [torch.zeros((1, patch_dim), dtype=torch.bfloat16)]
-            grids = [(1, 1)]
+            from torchtitan.models.common.multimodal import build_dummy_vision_inputs
+
+            dummy_pixels, dummy_grid = build_dummy_vision_inputs(
+                patch_dim=3 * self.processor.patch_size**2,
+                grid_thw=(1, 1, 1),
+                device=torch.device("cpu"),
+            )
+            patches = [dummy_pixels.to(torch.bfloat16)]
+            grids = [tuple(int(value) for value in dummy_grid[0].tolist())]
         pad = self.seq_len - len(ids)
         tokens = torch.tensor(ids + [self.tokenizer.eos_id] * pad, dtype=torch.long)
         token_types = torch.tensor(types + [TEXT] * pad, dtype=torch.long)
