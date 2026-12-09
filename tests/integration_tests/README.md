@@ -54,6 +54,7 @@ python -m tests.integration_tests.run_tests \
 
 以下为已注册 Suite 的用途，不表示所有用例均已完成 0.4.0 迁移。实际执行还受 runner 的迁移门禁和硬件条件限制：
 * **`models`**：DeepSeek-V4、DeepSeek-V4.1 多卡基础训练冒烟与 Loss 对齐校验；
+* **`a5`** 在四张 Ascend 950 上运行两步 DeepSeek-V4 Flash EP4/FSDP4 训练，检查每步的全局平均 loss 是否为有限值。运行命令为 `.ci/integration_test.sh --test_suite a5`。
 * **`deepseek_cp`**：V4 和 V4.1 BF16 双卡逐文档 CP 冒烟，只覆盖连续切分，各跑两步；单独运行；
 * **`deepseek_v4_checkpoint`**：DeepSeek-V4 分布式断点续训两阶段比对；
 * **`deepseek_v4_quantized`**：DeepSeek-V4 Block-FP8 量化（需 Ascend 950 芯片）；

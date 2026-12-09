@@ -4,9 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-# CI integration entrypoint. Runs only the model ST suite through the existing
-# `tests.integration_tests` runner; the pytest smoke phase lives in
-# `.ci/smoke_test.sh` and runs as its own CI job.
+# Run the selected integration suite. Pytest smoke runs in .ci/smoke_test.sh.
 set -euo pipefail
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/setup_torchtitan.sh"
@@ -16,7 +14,7 @@ _setup_npu_test_env
 INTEGRATION_TESTS_START="$(date +%s)"
 "${PYTHON_BIN}" -m tests.integration_tests.run_tests \
     "${OUTPUT_DIR}" \
-    --test_suite models \
+    --test_suite "${INTEGRATION_TEST_SUITE:-models}" \
     --exclude qwen3_5_debugmodel_1rank,qwen3_5_packed_sft_cp2 \
     --module "${MODULE}" \
     --config "${CONFIG}" \

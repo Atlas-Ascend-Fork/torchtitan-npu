@@ -9,10 +9,15 @@ import os
 
 from torchtitan.components.optim import EMA
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.config.transform import TokenDispatcherTransform, transform_model_config_
 
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
+from torchtitan_npu.patches.torchtitan.models.common.token_dispatcher import DeepEPTokenDispatcher
 from torchtitan_npu_recipes.tests.ci.deepseek_v4 import deepseek_v4_debugmodel_sft
-from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import (
+    deepseek_v4_debugmodel,
+    deepseek_v4_flash_43layers_16experts_eager_fp8,
+)
 
 
 def _integration_run(config):
@@ -22,6 +27,47 @@ def _integration_run(config):
     config.metrics.log_freq = 1
     config.metrics.save_tb_folder = f"tb_phase_{os.environ.get('TT_NPU_INTEGRATION_PHASE', '0')}"
     return config
+
+
+def dsv4_flash_a5_4p_ep4_eager():
+    seq_len = 512
+    config = deepseek_v4_flash_43layers_16experts_eager_fp8(
+        parallelism=ParallelismConfig(
+            data_parallel_shard_degree=4,
+            expert_parallel_degree=4,
+            fsdp_reshard_after_forward="always",
+        ),
+        hf_assets_path="tests/assets/deepseek_v3",
+        seq_len=seq_len,
+    )
+    config.training.num_tokens_per_microbatch_per_dp_rank = seq_len
+    config.training.num_tokens_per_train_step = 4 * seq_len
+    config.debug.seed = 42
+    transform_model_config_(
+        config.model,
+        [
+            TokenDispatcherTransform(
+                dispatcher=DeepEPTokenDispatcher,
+                num_max_tokens_per_rank=seq_len,
+                kwargs={"absorb_router_scores": True},
+            )
+        ],
+    )
+    # Match the A5 CPT fused operators. The V4-specific norm and RoPE entries
+    # exclude compressor subtrees, which the compressor override owns.
+    config.override.imports = [
+        "torchtitan_npu.override.deepseek_v4.common.rms_norm",
+        "torchtitan_npu.override.deepseek_v4.lightning_indexer.asc",
+        "torchtitan_npu.override.deepseek_v4.sparse_attn.asc",
+        "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
+        "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
+        "torchtitan_npu.override.deepseek_v4.common.rope",
+        "torchtitan_npu.override.deepseek_v4.compressor.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc",
+        "torchtitan_npu.override.common.swiglu_group.asc_shared_experts",
+        "torchtitan_npu.override.common.token_dispatcher.asc_deepep",
+    ]
+    return _integration_run(config)
 
 
 def dsv4_mxfp4_communication_fsdp2():

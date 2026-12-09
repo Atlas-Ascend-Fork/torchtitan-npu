@@ -198,6 +198,59 @@ stages:
           # Temporary: run the rebuilt CI image directly instead of the tag
           # revise-img returns, so this pipeline exercises the image itself.
           image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:arm64-ubuntu22.04-cann9.3.0.20261201-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src
+      PreSmoke_A5:
+        permissions:
+          repository: read
+          id-token: write
+        name: PreSmoke_A5
+        env:
+          NGPU: '4'
+        steps:
+          -
+            name: Checkout
+            identifier: process_checkout
+            uses: checkout
+            with:
+              ref: ${{ atomgit.event.pull_request.merge_commit_sha }}
+              allow-unsafe-pr-checkout: true
+          -
+            name: oidc_auth
+            uses: huaweicloud-oidc-auth
+            with:
+              audience: ${{ secrets.audience }}
+              agency_urn: ${{ secrets.agency_urn }}
+              provider_urn: ${{ secrets.provider_urn }}
+              region: cn-north-4
+              duration: 3600
+          -
+            name: download pr files
+            uses: obs-download
+            with:
+              endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
+              bucket: "ascend-ci"
+              key: |
+                ${{ env.obs_path }}/pr_filelist.txt
+                ${{ env.obs_path }}/pr_filelist_mod.txt
+                ${{ env.obs_path }}/update_file_detail.txt
+                ${{ env.obs_path }}/torchtitan-npu_smoke.sh
+              path: ${{ steps.process_checkout.outputs.path }}
+          -
+            name: integration executor
+            timeout-minutes: 20
+            run: |
+              set -e
+              export WORKSPACE="${{ steps.process_checkout.outputs.path }}"
+              export repo_name=${{env.repo_name}}
+              export obs_path=${{env.obs_path}}
+              export obs_smoke_path=${{ env.obs_smoke_path }}
+              export pr_id=${{ env.MERGE_ID }}
+              cd "${WORKSPACE}"
+              export PYTHONPATH="${PWD}/experiments/torchao-npu${PYTHONPATH:+:${PYTHONPATH}}"
+              .ci/integration_test.sh --test_suite a5
+        if: env.TARGET_BRANCH == 'master'
+        runs-on: ['self-hosted','npu=4','smoke=501']
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/ci_pub/torchtitan-npu-ci:x86_64-ubuntu22.04-cann9.3.0.20261201-a5-py3.12.16-torch2.15.0.cpu-torch_npu2.15.0.dev20261116-torchtitan0.4.0-ttnpu0.1.0-src-r2
     pre:
     - type: auto
     fail-fast: true

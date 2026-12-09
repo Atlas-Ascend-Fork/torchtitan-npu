@@ -26,3 +26,13 @@ TorchFT engine 的按需激活、唯一 owner 和顺序见[架构说明](docs/ar
 `requirements.txt` 声明 torchtitan 版本，`.ci/setup_torchtitan.sh` 从该版本推导对应 tag。更新版本时同步核对 patch 目标、接口和测试。
 
 完整 lint、测试分层和数值验证要求见[完整开发指南](.agents/AGENTS.md)及[测试规则](tests/AGENTS.md)。创建或更新 GitCode PR 使用 `.agents/skills/submit-pr/`；如果同时安装 `gitcode-pr`，以 `.agents/skills/submit-pr/` 的模板和流程为准。`gitcode-pipeline` 是已安装时的可选流水线 workflow。
+
+## 更新 GitCode PR 工作流
+
+单元测试和冒烟测试的调用顺序为 `.gitcode/workflows/*.yml` → `.gitcode/scripts/*.sh` → `.ci/*.sh`。例如，A3 冒烟作业运行从 OBS 下载的 `torchtitan-npu_smoke.sh`，该脚本再调用检出目录中的 `.ci/smoke_test.sh`。A3 和 A5 的集成测试作业则直接调用 `.ci/integration_test.sh`。[PR 工作流](.gitcode/workflows/PR-pipeline_torchtitan-npu.yml) · [冒烟脚本](.gitcode/scripts/torchtitan-npu_smoke.sh) · [单测脚本](.gitcode/scripts/torchtitan-npu_ut.sh)
+
+调整测试命令、参数或用例时，优先修改 `.ci/` 或 `tests/`。修改 `.gitcode/` 需要维护者批准。只有新增作业、调整触发条件或更换 runner 等涉及流水线编排的需求，才建议改这一层。
+
+对目标为 `master` 的 PR，`/compile` 从 `master` 读取 `.gitcode/` 配置，再检出 PR 的合并提交执行测试。因此，当前 PR 可以验证已有作业调用的 `.ci/` 脚本和测试代码。PR 中对 `.gitcode/` 的修改要等合入 `master` 后才会用于后续运行。在合入前重发 `/compile` 仍会使用原配置。
+
+变更 CI 工作流使用的容器镜像时，先阅读[镜像维护规则](.ci/dockerfile/AGENTS.md)，并同步对应的 Dockerfile，使其与构建该镜像时使用的文件一致。
