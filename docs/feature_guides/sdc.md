@@ -1,21 +1,20 @@
 # 静默数据损坏检测（SDC）
 
-> **0.4.0 配置迁移说明：** 下文保留历史实现说明与字段 CLI 示例，不能直接作为当前启动命令。训练工厂已迁至 `torchtitan_npu_recipes`；当前启动方式见[快速上手](../user-guides/quickstart.md)，专用配置与 golden 应按 [Python 配置组合指南](../developer_guides/python_recipes.md)定义工厂。功能支持以 0.4.0 升级计划为准。
+> **0.4.0 配置说明：** 训练配方已迁至 `torchtitan_npu_recipes`；当前启动方式见[快速上手](../user-guides/quickstart.md)，专用配置应按 [Python 配置组合指南](../developer_guides/python_recipes.md)在 Python 配方中设置。标准 `TrainerEx` 尚未在 0.4.0 开放模型 `compile`，已编译 NPU SDC 面向 `GraphTrainerEx`（含 `DeepSeekV41GraphTrainer`）。
 
 SDC（Silent Data Corruption，静默数据损坏）用于检测 Ascend NPU 训练中的 gradient、HCCL 和 matmul checksum 异常，
-仅支持 Eager 模式或使用 `torch.compile(backend="inductor")` 的 Compile 模式。该能力默认关闭，按需启用。
-Eager 模式通过 torch-npu 原生环境变量启用，Compile 模式通过 `--sdc.*` CLI 参数启用。
+支持 Eager 模式、0.4.0 `GraphTrainerEx` 整图编译路径，以及面向外部框架的 `compile.model`（`backend="inductor"`）编译校验接口。该能力默认关闭，按需启用。
+Eager 模式通过 torch-npu 原生环境变量启用；0.4.0 `GraphTrainerEx` 路径通过 Python 配方中的 `config.sdc`（`SDC.Config`）启用。
 
 本文说明通过 `config.sdc` 或 torch-npu 原生开关启用的 NPU SDC。
 上游重放一致性检查使用 `config.sdc_replayer`，通用用法与约束见[上游说明](https://github.com/pytorch/torchtitan/blob/dc3985ad4912f67f71d5a125f2fdf40144ec8354/torchtitan/observability/silent_data_corruption.md)。
-该入口与本文的 `config.sdc` 检测开关及 torch-npu 原生 SDC 开关互斥。
+该入口与本文的 `config.sdc` 检测开关及 torch-npu 原生 SDC 开关互斥（在标准 `TrainerEx` 与 `GraphTrainerEx` 上均生效）。
 本仓通过临时 patch 将重放摘要按位视为 `int64` 兼容 NPU 比较，并对稀疏 buffer/梯度先 `coalesce()` 再合并哈希 `indices` 与 `values`（上游已合入 `pytorch/torchtitan#6412`，待升级依赖后删除），不改其余重放流程；DeepSeek-V4.1 的 `HostEngramTable._pending_sparse_grad` 注册为 non-persistent buffer 后可自动参与重放恢复与摘要校验。
 
 ## 启动入口
 
-首先两种模式都需要通过 `torchrun -m torchtitan_npu.train` 启动训练。
-该入口会在上游配置加载前安装 NPU 配置转换，使标准配置构造 `TrainerEx`
-（torchtitan-npu 对上游 `Trainer` 的扩展类，`sdc` 配置节与 SDC 生命周期均挂在该类上）。
+所有模式均通过 `torchrun -m torchtitan_npu.train` 启动训练。
+该入口会在上游配置加载前安装 NPU 配置转换，使标准配置构造 `TrainerEx`、图训练配置构造 `GraphTrainerEx`（及其模型子类如 `DeepSeekV41GraphTrainer`），`sdc` 配置节与 SDC 生命周期均挂在对应扩展类上。
 如果使用 `torchrun -m torchtitan.train` 将会构造上游的原生 `Trainer`，不支持作为 NPU SDC 入口。
 
 `scripts/run_train.sh` 和 `scripts/run_train_multinodes.sh` 默认使用 `torchtitan_npu.train`。
@@ -27,8 +26,8 @@ Eager 模式由 torch-npu 原生控制：
 ```bash
 NPU_ASD_CONFIG='enable:true,with_checksum:false' \
 torchrun --nproc_per_node=8 -m torchtitan_npu.train \
-         --module torchtitan_npu_recipes.models.deepseek_v4 \
-         --config deepseek_v4_flash_43layers_16experts
+         --module torchtitan_npu_recipes.tests.models.deepseek_v4 \
+         --config deepseek_v4_flash_43layers_16experts_eager_bf16
 ```
 
 环境变量 `NPU_ASD_CONFIG` 和 `NPU_ASD_ENABLE` 在 Python 进程导入 torch-npu 前生效，可能安装
@@ -37,82 +36,101 @@ compiled gradient、checksum 或 typed HCCL 控制。
 
 这两个环境变量由 torch-npu 原生实现负责，具体参考 torch-npu 的相关文档。
 
-### Compile
+### GraphTrainer（0.4.0）与 `SDC.Config`
 
-编译模型使用 typed SDC 参数。
+0.4.0 中 `torchtitan_npu.train` 通过 Python 配方配置训练参数，不再提供扁平 `--sdc.*` CLI 参数。在 Python 配方中配置 `config.sdc`（示例基于 `DeepSeekV41GraphTrainer`）：
 
-```bash
-torchrun --nproc_per_node=8 -m torchtitan_npu.train \
-  --module torchtitan_npu_recipes.models.deepseek_v4 \
-  --config deepseek_v4_flash_43layers_16experts \
-  --sdc.gradient-enabled \
-  --sdc.with-checksum \
-  --sdc.hccl-mode 2 \
-  --compile.model.backend inductor
+```python
+from torchtitan_npu.extensions.components.sdc import SDC
+from torchtitan_npu_recipes.graph_trainer.deepseek_v4_1 import (
+    graph_trainer_deepseek_v4_1_flash_40layers_16experts_text,
+)
+
+
+def my_graph_sdc_recipe():
+    config = graph_trainer_deepseek_v4_1_flash_40layers_16experts_text()
+    # 仓内默认 GraphTrainer 配方使用 mutation-functionalization+npu_auto_overlap；
+    # 开启 checksum 需切回支持的基础 pass_pipeline（default 或 mutation-functionalization）。
+    config.compile.pass_pipeline = "mutation-functionalization"
+    config.sdc = SDC.Config(
+        gradient_enabled=True,
+        with_checksum=True,
+        hccl_mode=2,
+    )
+    return config
 ```
 
-typed SDC 参数说明如下：
+`SDC.Config` 字段说明如下：
 
-| CLI 参数 | 默认值 | 约束与作用 |
+| 字段 | 默认值 | 约束与作用 |
 | --- | ---: | --- |
-| `--sdc.gradient-enabled` | `false` | 启用 gradient detection。 |
-| `--sdc.with-checksum` | `false` | 启用 matmul checksum，依赖 gradient detection。 |
-| `--sdc.hccl-mode` | `0` | HCCL 检测模式，可取 `0`、`1`、`2`、`3`，`0` 表示关闭。 |
-| `--sdc.cooldown` | `5` | 异常检测冷却时间，单位为分钟，必须大于 `0`。 |
-| `--sdc.strikes-num` | `3` | 窗口内触发检测的异常次数，必须大于 `0`。 |
-| `--sdc.strikes-window` | `480` | 异常计数窗口，单位为分钟，必须大于 `0`。 |
-| `--sdc.checksum-cooldown` | `180` | checksum 冷却时间，单位为分钟，必须大于 `0`。 |
-| `--sdc.upper-thresh1` | `1000000` | native gradient 检测阈值，必须大于或等于 `3`。 |
-| `--sdc.upper-thresh2` | `100` | native gradient 检测阈值，必须大于或等于 `3`。 |
-| `--sdc.grad-sample-interval` | `3` | 每隔多少个候选参数选择一个检测目标，必须大于 `0`。 |
+| `gradient_enabled` | `False` | 启用 gradient detection。 |
+| `with_checksum` | `False` | 启用 matmul checksum，依赖 `gradient_enabled=True`。 |
+| `hccl_mode` | `0` | HCCL 检测模式，可取 `0`、`1`、`2`、`3`，`0` 表示关闭。 |
+| `cooldown` | `5` | 异常检测冷却时间，单位为分钟，必须大于 `0`。 |
+| `strikes_num` | `3` | 窗口内触发检测的异常次数，必须大于 `0`。 |
+| `strikes_window` | `480` | 异常计数窗口，单位为分钟，必须大于 `0`。 |
+| `checksum_cooldown` | `180` | checksum 冷却时间，单位为分钟，必须大于 `0`。 |
+| `upper_thresh1` | `1000000` | native gradient 检测阈值，必须大于或等于 `3`。 |
+| `upper_thresh2` | `100` | native gradient 检测阈值，必须大于或等于 `3`。 |
+| `grad_sample_interval` | `3` | 每隔多少个候选参数选择一个检测目标，必须大于 `0`。 |
 
 有效开启条件是 `gradient_enabled or hccl_mode != 0`。全部使用默认值时，SDC 不导入
 torch-npu，也不校验编译兼容性。任一 gradient tuning 参数偏离默认值时，必须启用
-`--sdc.gradient-enabled`；上述 7 个 tuning 参数都按整数解析，非法值直接报错。
+`gradient_enabled=True`；上述 7 个 tuning 参数都按整数校验，非法值直接报错。`SDC.__init__()` 与 `NPUGraphTrainingEngine.__init__()` 会重新校验 `SDC.Config`，防止构造后就地改写绕过约束。
 
 typed compiled SDC 开启时，允许未设置原生变量，或使用关闭配置
 `NPU_ASD_CONFIG=enable:false`、`NPU_ASD_ENABLE=0`。`NPU_ASD_CONFIG` 的 `enable`
 按原生语法解析，缺省为 `false`；仅检查开关，不重新校验其他原生调参。
 任一原生开关启用或取值非法均报错，不因另一个开关关闭而忽略它。
-CLI 指定非零 HCCL 模式时，在导入 torch-npu 后覆盖原生关闭值 `0`。
+配置非零 HCCL 模式时，在导入 torch-npu 后覆盖原生关闭值 `0`。
 这不支持导入时已启用 Eager 后再修改环境来切换模式。typed SDC 关闭时不会读取或修改
 这两个变量，原生 Eager SDC 仍完全由 torch-npu 管理。
 
 `SDC` 直接配置 torch-npu 原生 checker，并调用其 `_startup`、`_detect_grad` 和私有 HCCL
 状态接口，不增加 Adapter 或仅转发调用的管理层。本仓库不重实现检测算法；checksum
-pass/custom op 调用 `torch_npu.matmul_checksum`，把 native checksum 调用插入 compiled graph。
+pass/custom op 调用 `torch_npu.matmul_checksum`，把 native checksum 调用插入编译图。
 
 compiled SDC 要求：
 
-- `compile.model` 已配置，且 `compile.model.backend=inductor`。
-- `parallelism.pipeline_parallel_degree=1`，不支持流水线并行。
-- HCCL 检测在模型构建完成后一次性启用，覆盖此后的 forward、backward 和训练步骤间
-  collective，不覆盖 Trainer 构造期间的初始化通信。启用 HCCL SDC 可能带来额外性能损耗。
+- **`GraphTrainerEx`（含 `DeepSeekV41GraphTrainer`）**：
+  - 基础要求：`parallelism.pipeline_parallel_degree=1`；当运行环境支持 CUDA Graph（`cuda_graphs_supported()` 为真）时需设置 `training.disable_cuda_graphs=true`（Ascend NPU 上无需额外关闭）；梯度检测通过 `NPUGraphTrainingEngine.forward_backward()` 在整步完成后提交。
+  - 开启 `with_checksum=True` 时：通过 `GraphTrainerEx` 自身的 `sdc_checksum_graph_pass`（作用于 root FX graph，而非标准 Inductor `post_grad_custom_post_pass`）在终端 Inductor pass（`regional_inductor_pass` 或 `full_inductor_compilation_pass`）前插桩；要求单步仅含 1 个 schedule microbatch、`compile.enable_passes=true`、`compile.precompile_artifact_dir=""`、不禁用 `sdc_checksum_graph_pass`，且基础 `compile.pass_pipeline` 仅为 `default` 或 `mutation-functionalization`。
+- **非 `GraphTrainerEx` 外部框架路径（历史 `compile.model` 接口）**：
+  - 当前 0.4.0 基线中标准 `TrainerEx` 尚未开放模型 `compile`；外部框架直接调用 `SDC.Config.build()` 时，要求 `compile.model` 已配置且 `compile.model.backend="inductor"`。
+- **公共约束**：
+  - `parallelism.pipeline_parallel_degree=1`，不支持流水线并行。
+  - HCCL 检测在模型构建完成后一次性启用，覆盖此后的 forward、backward 和训练步骤间
+    collective，不覆盖 Trainer 构造期间的初始化通信。启用 HCCL SDC 可能带来额外性能损耗。
 
 ## 生命周期
 
-`TrainerEx` 按以下顺序编排 SDC：
+0.4.0 按以下顺序编排 SDC：
 
 ```text
-Trainer.__init__
--> distributed initialization and model wrapping
+TrainerEx.__init__ / GraphTrainerEx.__init__
+-> self._initialize_trainer(config)
+   -> apply_overrides(config.override, config)
+   -> [GraphTrainerEx] NPUGraphTrainingEngine.__init__:
+        validate config.sdc -> prepare_graph_compile_config(...) -> update config.compile.pass_pipeline
+   -> distributed initialization, model wrapping, and engine.initialize(...)
 -> config.sdc.build(
        trainer_config=config,
-       model_parts=self.model_parts,
+       model_parts=self.engine.model_parts,
        gradient_accumulation_steps=self.gradient_accumulation_steps,
    )
+   -> re-validate SDC.Config and sdc_replayer mutual exclusion
    -> inactive: return
    -> validate compile compatibility and native environment
    -> import torch-npu before setting the HCCL environment
-   -> configure HCCL, install checksum pass and initialize gradient checker
+   -> configure HCCL, conditionally install post-grad checksum pass (non-GraphTrainer only), and initialize gradient checker
 
-Trainer.forward_backward_step()
--> SDC.finalize_sdc_step()
+Step completion:
+-> [GraphTrainerEx] NPUGraphTrainingEngine.forward_backward() -> SDC.finalize_sdc_step()
+-> [Standard engine] TrainingEngineEx._non_pp_forward_backward_microbatch() -> SDC.finalize_sdc_step()
 ```
 
-模型和梯度累积步数是 SDC 构造参数，不再另设后置初始化接口。`torch.compile` 包装本身不捕获
-训练图，因此可在模型包装后、首次前向前安装 checksum pass；框架不能在构造 SDC 前提前执行
-训练图。
+模型和梯度累积步数是 SDC 构造参数，不再另设后置初始化接口。`GraphTrainerEx` 在 `NPUGraphTrainingEngine.__init__()` 中即完成 `compile.pass_pipeline` 改写，保证 `trainer.config`、`engine.config` 与日志配置一致；外部框架的 `torch.compile` 包装本身不捕获训练图，因此可在模型包装后、首次前向前安装 checksum pass，框架不能在构造 SDC 前提前执行训练图。
 
 HCCL native gate 读取并缓存 `NPU_ASD_ENABLE`。compiled SDC 在 torch-npu 导入完成后，
 把 typed `hccl_mode` 写入该变量，并将 module state 设为 `train`、call state 设为 `backward`。
@@ -121,16 +139,12 @@ HCCL native gate 读取并缓存 `NPU_ASD_ENABLE`。compiled SDC 在 torch-npu �
 接入时也必须保证设置开关前没有提前触发 native 检测路径。更改模式需要重启 worker。
 SDC 使用进程级 torch-npu 和 Inductor 状态，不提供运行期重配置或卸载接口。
 
-`with_checksum=True` 时，`SDC.__init__()` 安装进程级 Inductor post-grad pass，首次编译
-的训练图即包含由 `checker.checksum_enable` 控制的 checksum custom op。Gradient checker
-达到阈值后只打开 native gate，后续 step 直接在原图执行 checksum，不调用
-`torch.compiler.reset()`。
+`with_checksum=True` 时，`GraphTrainerEx` 跳过进程级 Inductor `post_grad_custom_post_pass`，改为在 GraphTrainer pass 流水线中通过 `sdc_checksum_graph_pass` 于终端 Inductor pass 前对 root FX graph 插桩；非 GraphTrainer 外部框架路径则在 `SDC.__init__()` 安装进程级 Inductor `post_grad_custom_post_pass`。两者都会在首次编译的训练图中插入受 `checker.checksum_enable` 控制的 checksum custom op；Gradient checker 达到阈值后只打开 native gate，后续 step 直接在原图执行 checksum，不调用 `torch.compiler.reset()`。
 
 checksum pass 对训练图中的 BF16/FP32 NPU `aten.mm.default`、`aten.matmul.default` 和
-`aten.bmm.default` 插入 checksum custom op。
+`aten.bmm.default` 插入 checksum custom op，并透传 `node.meta["custom"]["compile_with_inductor"]` 区域标记。
 
-`SDC.finalize_sdc_step()` 只在成功 step 后执行 gradient accumulation 边界提交。HCCL 状态不会在
-step 结束时恢复或切换；失败 step 的异常直接向上传播，不执行后处理。
+`SDC.finalize_sdc_step()` 只在成功执行后按 gradient accumulation 边界提交；`GraphTrainerEx` 在 `NPUGraphTrainingEngine.forward_backward()` 完成后调用，位于 `PagedStashRunner` 阻塞重试与 `_run_forward_backward` 捕获边界之外。HCCL 状态不会在 step 结束时恢复或切换；失败 step 的异常直接向上传播，不执行后处理。
 
 ## 模块职责
 
@@ -138,11 +152,12 @@ step 结束时恢复或切换；失败 step 的异常直接向上传播，不执
 | --- | --- |
 | `torchtitan_npu/extensions/torchtitan/trainer.py` | 编排标准 Trainer 与 SDC 生命周期。 |
 | `torchtitan_npu/extensions/components/sdc/sdc.py` | 一次完成配置校验、HCCL、checksum 和 gradient 初始化；在 accumulation 边界直接提交梯度。 |
-| `torchtitan_npu/extensions/compile/sdc_checksum.py`、`torchtitan_npu/ops/misc/sdc_checksum.py` | 安装 checksum pass 并注册 custom op。 |
+| `torchtitan_npu/extensions/compile/sdc_checksum.py`、`torchtitan_npu/ops/misc/sdc_checksum.py` | 提供 FX / post-grad checksum pass 并注册 custom op。 |
+| `torchtitan_npu/extensions/torchtitan/experiments/graph_trainer/graph_sdc.py`、`__init__.py` | 组合 GraphTrainer checksum pass 流水线并在 `NPUGraphTrainingEngine` 完成配置改写与梯度提交。 |
 
 ## 验证范围
 
-`tests/unit_tests/test_sdc.py` 覆盖配置校验、运行时初始化、梯度累积提交及 checksum 图插桩的 CPU 可观察契约。
+`tests/unit_tests/test_sdc.py` 覆盖配置校验、运行时初始化、梯度累积提交、checksum FX/Inductor 图插桩，以及 `GraphTrainerEx` / `NPUGraphTrainingEngine` 的 pass pipeline 选择、插桩顺序与生命周期 CPU 契约。
 
 `tests/smoke_tests/sdc/test_sdc_smoke.py` 在独立 NPU worker 中验证 Eager/Compile 控制、gradient/checksum/HCCL
-联动及 checksum 激活不触发重新编译，不替代 `tests/integration_tests` 中的完整模型训练验证。
+联动、checksum 激活不触发重新编译，以及 `GraphTrainer` `sdc_checksum_graph_pass` 在 `regional` 与 `full` 模式下的真实 NPU 执行与数值一致性，不替代 `tests/integration_tests` 中的完整模型训练验证。

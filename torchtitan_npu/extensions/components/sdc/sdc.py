@@ -14,13 +14,14 @@ import torch
 from torch import nn
 from torch.distributed.tensor import DTensor
 from torchtitan.config import Configurable
+from torchtitan.distributed.cuda_graph import cuda_graphs_supported
 from torchtitan.trainer import Trainer
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float32)
 
 
 class SDC(Configurable):
-    """Configure SDC once after the standard NPU Trainer has built its models."""
+    """Configure SDC once after its owning trainer has built its models."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
@@ -66,10 +67,16 @@ class SDC(Configurable):
         model_parts: list[nn.Module],
         gradient_accumulation_steps: int,
     ) -> None:
+        config.__post_init__()
         self._checker: Any = None
         self._targets: list[tuple[torch.Tensor, str]] = []
-        self._accumulation_steps = gradient_accumulation_steps
+        # NPUGraphTrainingEngine.forward_backward() runs once per optimizer step,
+        # unlike TrainingEngineEx._non_pp_forward_backward_microbatch() which runs
+        # per microbatch; submit on every GraphTrainer step even when outer GA > 1.
+        self._accumulation_steps = 1 if self._is_graph_trainer_config(trainer_config) else gradient_accumulation_steps
         self._microbatch = 0
+        if getattr(trainer_config, "sdc_replayer", None) is not None:
+            validate_sdc_replay_config(config)
         if not config.gradient_enabled and config.hccl_mode == 0:
             return
         self._validate_compiled_sdc_config(trainer_config)
@@ -93,8 +100,9 @@ class SDC(Configurable):
         checker.set_upper_thresh1(config.upper_thresh1)
         checker.set_upper_thresh2(config.upper_thresh2)
         checker.set_grad_sample_interval(config.grad_sample_interval)
-        if config.with_checksum:
+        if config.with_checksum and not self._is_graph_trainer_config(trainer_config):
             # Model compile wrappers exist, but the first training graph is still lazy.
+            # GraphTrainer inserts ``sdc_checksum_graph_pass`` via its own pass pipeline.
             from torchtitan_npu.extensions.compile.sdc_checksum import install_checksum_pass
 
             install_checksum_pass()
@@ -111,15 +119,26 @@ class SDC(Configurable):
         checker._startup()
 
     @staticmethod
+    def _is_graph_trainer_config(config: Trainer.Config) -> bool:
+        return bool(getattr(config, "_supports_graph_compile", False))
+
+    @staticmethod
     def _validate_compiled_sdc_config(config: Trainer.Config) -> None:
-        compile_config = getattr(config, "compile", None)
-        model_compile = getattr(compile_config, "model", None)
-        if model_compile is None:
-            raise ValueError(
-                "compiled SDC requires compile.model to be configured; use NPU_ASD_CONFIG/NPU_ASD_ENABLE for eager SDC"
-            )
-        if model_compile.backend != "inductor":
-            raise ValueError(f"compiled SDC requires compile.backend='inductor'; got {model_compile.backend!r}")
+        if SDC._is_graph_trainer_config(config):
+            if cuda_graphs_supported() and not config.training.disable_cuda_graphs:
+                raise ValueError("GraphTrainer compiled SDC requires training.disable_cuda_graphs=true")
+        else:
+            compile_config = getattr(config, "compile", None)
+            model_compile = getattr(compile_config, "model", None)
+            if model_compile is None:
+                raise ValueError(
+                    "compiled SDC requires compile.model to be configured; "
+                    "use NPU_ASD_CONFIG/NPU_ASD_ENABLE for eager SDC"
+                )
+            if model_compile.backend != "inductor":
+                raise ValueError(
+                    f"compiled SDC requires compile.model.backend='inductor'; got {model_compile.backend!r}"
+                )
         if int(config.parallelism.pipeline_parallel_degree) > 1:
             raise ValueError("compiled SDC does not support pipeline parallelism")
 

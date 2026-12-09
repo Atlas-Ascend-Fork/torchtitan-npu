@@ -160,6 +160,10 @@ def test_fp32_checksum_preserves_compiled_results_and_detects_output_faults() ->
     _run_worker("fp32-checksum-results")
 
 
+def test_graph_trainer_checksum_graph_pass_triggers_native_checksum() -> None:
+    _run_worker("graph-trainer-checksum-pass")
+
+
 # Worker setup
 
 
@@ -663,6 +667,105 @@ def _check_three_strikes_enable_checksum(torch: Any, torch_npu: Any, *, dtype: A
     assert all(dispatches)
 
 
+def _check_graph_trainer_checksum_pass(torch: Any, torch_npu: Any) -> None:
+    import torch._inductor.config as inductor_config
+    from torch._inductor.custom_graph_pass import get_custom_graph_passes
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+    from torchtitan.experiments.graph_trainer.passes import apply_graph_passes
+    from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
+
+    from torchtitan_npu.extensions.components.sdc import SDC
+    from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer.graph_sdc import (
+        prepare_graph_compile_config,
+    )
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    inductor_config.post_grad_custom_post_pass = None
+
+    # Use exact dyadic rationals on a V-ABFT-aligned shape (8x16 @ 16x16) so every
+    # BF16 output and row checksum is bit-exact and native V-ABFT (e_max=0.001) never
+    # false-positives on tiny random BF16 rounding noise.
+    weight_data = (torch.arange(256, dtype=torch.float32).reshape(16, 16) % 5 - 2).to(
+        device=device, dtype=torch.bfloat16
+    ) / 4
+    weight = torch.nn.Parameter(weight_data)
+    model = torch.nn.Module()
+    model.register_parameter("weight", weight)
+
+    compile_cfg = prepare_graph_compile_config(
+        True,
+        GraphTrainerCompileConfig(
+            memory_policy="none",
+            disable_passes=["joint_transformer_block_bucketing_reordering_pass"],
+        ),
+    )
+    sdc_cfg = SDC.Config(gradient_enabled=True, with_checksum=True)
+    graph_trainer_cfg = SimpleNamespace(
+        _supports_graph_compile=True,
+        compile=compile_cfg,
+        sdc=sdc_cfg,
+        model=SimpleNamespace(layers=()),
+        training=SimpleNamespace(disable_cuda_graphs=True),
+        parallelism=SimpleNamespace(pipeline_parallel_degree=1),
+    )
+    SDC(
+        sdc_cfg,
+        graph_trainer_cfg,
+        model_parts=[model],
+        gradient_accumulation_steps=1,
+    )
+    assert get_custom_graph_passes(inductor_config.post_grad_custom_post_pass) == ()
+
+    checker = torch_npu.asd.asd.matmul_check
+    checker.checksum_result = torch.tensor(False, device=device)
+    checksum_calls: list[tuple[int, bool]] = []
+    original_checksum = torch_npu.matmul_checksum
+
+    def tracked_checksum(left: Any, right: Any, output: Any) -> Any:
+        result = original_checksum(left, right, output)
+        checksum_calls.append((output.data_ptr(), bool(result)))
+        return result
+
+    torch_npu.matmul_checksum = tracked_checksum
+
+    sample_x = (torch.arange(128, dtype=torch.float32).reshape(8, 16) % 5 - 2).to(
+        device=device, dtype=torch.bfloat16
+    ) / 4
+    expected = torch.mm(sample_x, weight.detach())
+
+    for inductor_mode in ("regional", "full"):
+        mode_compile_cfg = prepare_graph_compile_config(
+            True,
+            GraphTrainerCompileConfig(
+                inductor_compilation=inductor_mode,
+                memory_policy="none",
+                disable_passes=["joint_transformer_block_bucketing_reordering_pass"],
+            ),
+        )
+        graph_trainer_cfg.compile = mode_compile_cfg
+        gm = make_fx(lambda x, w: torch.mm(x, w))(sample_x, weight.detach())
+        passes = PASS_PIPELINE_REGISTRY[mode_compile_cfg.pass_pipeline](
+            SimpleNamespace(gm=gm, state_fqns=()),
+            graph_trainer_cfg,
+            parallelism_context=None,
+        )
+        compiled_gm = apply_graph_passes(gm, (sample_x, weight.detach()), passes, compile_config=mode_compile_cfg)
+
+        for gate, expected_calls in ((False, 0), (True, 1)):
+            checker.checksum_enable = gate
+            checker.checksum_result.fill_(False)
+            checksum_calls.clear()
+            output = compiled_gm(sample_x, weight.detach())
+            torch.npu.synchronize()
+            torch.testing.assert_close(output, expected)
+            assert len(checksum_calls) == expected_calls
+            assert not bool(checker.checksum_result), (
+                f"unexpected checksum fault for inductor_mode={inductor_mode!r}, gate={gate}, calls={checksum_calls}"
+            )
+
+
 def _run_scenario(torch: Any, torch_npu: Any, scenario: str) -> None:
     if scenario.startswith("compiled-"):
         _check_compiled_controls(torch, torch_npu, scenario)
@@ -678,6 +781,8 @@ def _run_scenario(torch: Any, torch_npu: Any, scenario: str) -> None:
         _check_compiled_consumer_observes_checksum_output_mutation(torch, torch_npu)
     elif scenario == "fp32-checksum-results":
         _check_fp32_checksum_results(torch, torch_npu)
+    elif scenario == "graph-trainer-checksum-pass":
+        _check_graph_trainer_checksum_pass(torch, torch_npu)
     elif scenario == "real-bf16-gradient":
         _check_real_bf16_gradient(torch, torch_npu)
     elif scenario == "global-hccl-scope":

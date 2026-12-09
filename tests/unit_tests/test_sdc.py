@@ -5,6 +5,7 @@
 
 import os
 import sys
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
@@ -13,11 +14,23 @@ import torch
 import torch._inductor.config as inductor_config
 from torch._inductor.custom_graph_pass import get_custom_graph_passes
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.inductor_passes import (
+    full_inductor_compilation_pass,
+    regional_inductor_pass,
+)
+from torchtitan.experiments.graph_trainer.registry import PASS_PIPELINE_REGISTRY
+from torchtitan.experiments.graph_trainer.trainer import GraphTrainingEngine
 from torchtitan.training_engine import TrainingEngine
 
 from torchtitan_npu.config.configs import CompileConfig, ExtensionConfig, ModelCompileConfig
 from torchtitan_npu.extensions.compile import sdc_checksum
 from torchtitan_npu.extensions.components.sdc.sdc import SDC
+from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer import (
+    GraphTrainerEx,
+    NPUGraphTrainingEngine,
+    graph_sdc,
+)
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx, TrainingEngineEx
 
 
@@ -332,7 +345,7 @@ def test_sdc_build_finishes_runtime_initialization_in_one_call(monkeypatch) -> N
     ("trainer_options", "message"),
     [
         pytest.param({"compile_enabled": False}, r"requires compile.model to be configured", id="compile-disabled"),
-        pytest.param({"backend": "aot_eager"}, r"requires compile.backend='inductor'", id="non-inductor-backend"),
+        pytest.param({"backend": "aot_eager"}, r"requires compile.model.backend='inductor'", id="non-inductor-backend"),
         pytest.param({"pipeline_parallel_degree": 2}, r"does not support pipeline parallelism", id="pipeline-parallel"),
     ],
 )
@@ -491,3 +504,216 @@ def test_trainer_failed_backward_does_not_advance_gradient_accumulation(monkeypa
     assert len(checker.detected) == 1
     assert checker.detected[0][1] == "weight_backward"
     assert torch.equal(checker.detected[0][0], torch.ones(2, 2))
+
+
+# GraphTrainerEx 0.4.0 contract
+
+
+@pytest.mark.parametrize(
+    ("target", "shape"),
+    [
+        pytest.param(torch.ops.aten.mm.default, (2, 2), id="mm"),
+        pytest.param(torch.ops.aten.matmul.default, (2, 2), id="matmul"),
+        pytest.param(torch.ops.aten.bmm.default, (2, 2, 2), id="bmm"),
+    ],
+)
+def test_sdc_checksum_graph_pass_is_idempotent_and_preserves_regional_tag(
+    target: Any,
+    shape: tuple[int, ...],
+) -> None:
+    fake_mode = FakeTensorMode()
+    value = FakeTensor(fake_mode, torch.empty(shape, device="meta", dtype=torch.bfloat16), torch.device("npu"))
+    graph = torch.fx.Graph()
+    left = graph.placeholder("left")
+    right = graph.placeholder("right")
+    output = graph.call_function(target, args=(left, right))
+    graph.output(output)
+    for node in (left, right, output):
+        node.meta["val"] = value
+    output.meta["custom"] = {"compile_with_inductor": {"inductor_configs": {"epilogue_fusion": True}}}
+    gm = torch.fx.GraphModule({}, graph)
+
+    sdc_checksum.sdc_checksum_graph_pass(gm, ())
+    sdc_checksum.sdc_checksum_graph_pass(gm, ())
+
+    checks = [
+        node
+        for node in gm.graph.nodes
+        if node.op == "call_function" and node.target == torch.ops.torchtitan_npu.sdc_matmul_checksum.default
+    ]
+    assert len(checks) == 1
+    check = checks[0]
+    assert check.args == (left, right, output)
+    assert check.meta["val"] is None
+    assert check.meta["custom"]["compile_with_inductor"] == {"inductor_configs": {"epilogue_fusion": True}}
+    # Mutating the copied tag must not alias the producer node's metadata dict.
+    check.meta["custom"]["compile_with_inductor"]["inductor_configs"]["epilogue_fusion"] = False
+    assert output.meta["custom"]["compile_with_inductor"]["inductor_configs"]["epilogue_fusion"] is True
+
+
+def test_graph_sdc_pipeline_selection_and_insertion() -> None:
+    with pytest.raises(ValueError, match=r"requires sdc.with_checksum=true"):
+        graph_sdc.prepare_graph_compile_config(
+            False, GraphTrainerCompileConfig(pass_pipeline=graph_sdc.CHECKSUM_GRAPH_PASS_PIPELINE)
+        )
+    with pytest.raises(ValueError, match=r"requires compile.enable_passes=true"):
+        graph_sdc.prepare_graph_compile_config(True, GraphTrainerCompileConfig(enable_passes=False))
+    with pytest.raises(ValueError, match=r"does not support precompiled graph artifacts"):
+        graph_sdc.prepare_graph_compile_config(True, GraphTrainerCompileConfig(precompile_artifact_dir="/tmp/graph"))
+    with pytest.raises(ValueError, match=r"cannot disable sdc_checksum_graph_pass"):
+        graph_sdc.prepare_graph_compile_config(
+            True, GraphTrainerCompileConfig(disable_passes=["sdc_checksum_graph_pass"])
+        )
+    with pytest.raises(ValueError, match=r"supports only GraphTrainer pass pipelines"):
+        graph_sdc.prepare_graph_compile_config(True, GraphTrainerCompileConfig(pass_pipeline="npu_auto_overlap"))
+
+    default_selected = graph_sdc.prepare_graph_compile_config(True, GraphTrainerCompileConfig(pass_pipeline="default"))
+    assert default_selected.pass_pipeline == graph_sdc.CHECKSUM_GRAPH_PASS_PIPELINE
+    mutation_selected = graph_sdc.prepare_graph_compile_config(
+        True, GraphTrainerCompileConfig(pass_pipeline=graph_sdc.MUTATION_FUNCTIONALIZATION_PIPELINE)
+    )
+    assert mutation_selected.pass_pipeline == graph_sdc._MUTATION_CHECKSUM_GRAPH_PASS_PIPELINE
+    assert mutation_selected.pass_pipeline == "mutation-functionalization+npu_sdc_checksum"
+
+    for base_pipeline, inductor_mode, terminal_pass in (
+        ("default", "regional", regional_inductor_pass),
+        ("default", "full", full_inductor_compilation_pass),
+        (graph_sdc.MUTATION_FUNCTIONALIZATION_PIPELINE, "regional", regional_inductor_pass),
+    ):
+        compile_cfg = graph_sdc.prepare_graph_compile_config(
+            True,
+            GraphTrainerCompileConfig(pass_pipeline=base_pipeline, inductor_compilation=inductor_mode),
+        )
+        cfg = SimpleNamespace(
+            compile=compile_cfg,
+            sdc=SDC.Config(gradient_enabled=True, with_checksum=True),
+            model=SimpleNamespace(layers=()),
+            training=SimpleNamespace(disable_cuda_graphs=True),
+            parallelism=SimpleNamespace(pipeline_parallel_degree=1),
+        )
+        passes = PASS_PIPELINE_REGISTRY[compile_cfg.pass_pipeline](
+            SimpleNamespace(state_fqns=()), cfg, parallelism_context=None
+        )
+        targets = [p.func if isinstance(p, partial) else p for p in passes]
+        checksum_idx = targets.index(sdc_checksum.sdc_checksum_graph_pass)
+        assert targets[checksum_idx + 1] is terminal_pass
+
+    with pytest.raises(ValueError, match=r"requires sdc.with_checksum=true"):
+        PASS_PIPELINE_REGISTRY[graph_sdc.CHECKSUM_GRAPH_PASS_PIPELINE](
+            SimpleNamespace(state_fqns=()),
+            SimpleNamespace(compile=default_selected, sdc=SDC.Config()),
+            parallelism_context=None,
+        )
+    with pytest.raises(ValueError, match=r"returned no terminal Inductor pass"):
+        graph_sdc._insert_checksum_pass([lambda gm, _inputs: gm], base_pipeline="custom")
+
+
+def test_npu_graph_training_engine_sdc_lifecycle_and_validation(monkeypatch) -> None:
+    assert GraphTrainerEx.Config._supports_graph_compile is True
+    assert TrainerEx.Config._supports_graph_compile is False
+
+    checker, _ = _install_torch_npu(monkeypatch, selected=[True])
+    monkeypatch.setattr(inductor_config, "post_grad_custom_post_pass", None)
+    model = torch.nn.Module()
+    model.register_parameter("weight", torch.nn.Parameter(torch.ones(2, 2)))
+
+    def _make_graph_cfg(
+        *,
+        sdc_cfg: SDC.Config | None = None,
+        disable_cuda_graphs: bool = True,
+        sdc_replayer: object | None = None,
+        pass_pipeline: str = "default",
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            _supports_graph_compile=True,
+            compile=GraphTrainerCompileConfig(pass_pipeline=pass_pipeline),
+            sdc=sdc_cfg if sdc_cfg is not None else SDC.Config(),
+            sdc_replayer=sdc_replayer,
+            training=SimpleNamespace(disable_cuda_graphs=disable_cuda_graphs),
+            parallelism=SimpleNamespace(pipeline_parallel_degree=1),
+        )
+
+    seen_configs: list[object] = []
+
+    def fake_graph_engine_init(engine_self: NPUGraphTrainingEngine, cfg: Any, **_kwargs: Any) -> None:
+        seen_configs.append(cfg)
+        engine_self.config = cfg
+
+    monkeypatch.setattr(GraphTrainingEngine, "__init__", fake_graph_engine_init)
+
+    mutated_sdc = SDC.Config()
+    mutated_sdc.with_checksum = True
+    with pytest.raises(ValueError, match=r"requires --sdc.gradient-enabled=true"):
+        NPUGraphTrainingEngine(
+            cast("GraphTrainerEx.Config", _make_graph_cfg(sdc_cfg=mutated_sdc)),
+            model_config=SimpleNamespace(),
+            max_num_documents=None,
+            output_dir="",
+        )
+    assert seen_configs == []
+
+    graph_cfg = _make_graph_cfg(
+        sdc_cfg=SDC.Config(gradient_enabled=True, with_checksum=True),
+        disable_cuda_graphs=False,
+    )
+    engine = NPUGraphTrainingEngine(
+        cast("GraphTrainerEx.Config", graph_cfg),
+        model_config=SimpleNamespace(),
+        max_num_documents=None,
+        output_dir="",
+    )
+    assert seen_configs == [graph_cfg]
+    assert engine.config is graph_cfg
+    assert graph_cfg.compile.pass_pipeline == graph_sdc.CHECKSUM_GRAPH_PASS_PIPELINE
+
+    with pytest.raises(ValueError, match=r"requires --sdc.gradient-enabled=true"):
+        mutated_sdc.build(trainer_config=graph_cfg, model_parts=[model], gradient_accumulation_steps=1)
+    with monkeypatch.context() as cuda_monkeypatch:
+        cuda_monkeypatch.setattr("torchtitan_npu.extensions.components.sdc.sdc.cuda_graphs_supported", lambda: True)
+        with pytest.raises(ValueError, match=r"requires training.disable_cuda_graphs=true"):
+            SDC.Config(gradient_enabled=True).build(
+                trainer_config=_make_graph_cfg(disable_cuda_graphs=False),
+                model_parts=[model],
+                gradient_accumulation_steps=1,
+            )
+    with pytest.raises(ValueError, match=r"SDC replay cannot be combined"):
+        SDC.Config(gradient_enabled=True).build(
+            trainer_config=_make_graph_cfg(sdc_replayer=object()),
+            model_parts=[model],
+            gradient_accumulation_steps=1,
+        )
+
+    # Ascend NPU reports cuda_graphs_supported() == False, so disable_cuda_graphs=False is accepted.
+    # Outer gradient_accumulation_steps > 1 (e.g. Document CP + GA) must still submit every step
+    # because NPUGraphTrainingEngine.forward_backward() executes once per optimizer step.
+    monkeypatch.setattr("torchtitan_npu.extensions.components.sdc.sdc.cuda_graphs_supported", lambda: False)
+    sdc = SDC.Config(gradient_enabled=True, with_checksum=True).build(
+        trainer_config=graph_cfg,
+        model_parts=[model],
+        gradient_accumulation_steps=3,
+    )
+    assert get_custom_graph_passes(inductor_config.post_grad_custom_post_pass) == ()
+
+    engine._sdc = sdc
+    expected_grad = torch.full((2, 2), 3.0)
+    outcomes = iter(["fail", "ok", "ok"])
+
+    def fake_forward_backward(_engine_self: TrainingEngine, *_args: Any, **_kwargs: Any) -> str:
+        if next(outcomes) == "fail":
+            raise RuntimeError("graph step failed")
+        model.weight.grad = expected_grad.clone()
+        return "step-result"
+
+    monkeypatch.setattr(TrainingEngine, "forward_backward", fake_forward_backward)
+
+    with pytest.raises(RuntimeError, match="graph step failed"):
+        engine.forward_backward()
+    assert checker.detected == []
+
+    assert engine.forward_backward() == "step-result"
+    assert len(checker.detected) == 1
+    assert checker.detected[0][1] == "weight_backward"
+    assert torch.equal(checker.detected[0][0], expected_grad)
+
+    assert engine.forward_backward() == "step-result"
+    assert len(checker.detected) == 2

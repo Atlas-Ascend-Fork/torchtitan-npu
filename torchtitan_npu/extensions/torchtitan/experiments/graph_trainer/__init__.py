@@ -12,7 +12,7 @@
 import copy
 import logging
 from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.distributed as dist
@@ -29,6 +29,7 @@ from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import graph_tr
 from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx, TrainingEngineEx
 from . import auto_overlap
+from .graph_sdc import apply_graph_sdc_compile_config
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,11 @@ def _apply_auto_overlap_runtime_context_patch(config) -> None:
 
 class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
     """Keep GraphTrainingEngine ownership when adding NPU trainer features."""
+
+    def __init__(self, config: "GraphTrainerEx.Config", *args: Any, **kwargs: Any) -> None:
+        # Must run after apply_overrides and before GraphTrainingEngine captures config.
+        apply_graph_sdc_compile_config(config)
+        super().__init__(cast("GraphTrainer.Config", config), *args, **kwargs)
 
     def _initialize_forward_backward(self) -> None:
         config = self.config
@@ -75,6 +81,16 @@ class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
                 self.config = config
         else:
             super()._initialize_forward_backward()
+
+    def forward_backward(self, *args: Any, **kwargs: Any):
+        # GraphTrainingEngine routes PP=1 execution through GraphRuntime instead of
+        # TrainingEngine._non_pp_forward_backward_microbatch. Finalize SDC after
+        # forward_backward completes so PagedStashRunner blocking retries and
+        # _run_forward_backward capture boundaries never submit partial gradients.
+        result = super().forward_backward(*args, **kwargs)
+        if self._sdc is not None:
+            self._sdc.finalize_sdc_step()
+        return result
 
     def _pp_forward_backward_microbatch_group(
         self,
