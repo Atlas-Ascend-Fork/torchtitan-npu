@@ -40,9 +40,17 @@ class CheckpointExtensions:
     SHA-256 hash of every file in the checkpoint directory.  On load,
     the manifest is verified before any weight is materialised; a hash
     mismatch raises ``CheckpointManifestError`` and the load is rejected.
-    If the manifest is absent (e.g. the checkpoint was saved without
-    this option), the load proceeds silently. Only rank 0 performs
-    the file I/O; the verdict is broadcast to all ranks.
+    A missing manifest raises ``FileNotFoundError`` with guidance to set
+    ``verify_hash_manifest=False`` when loading a checkpoint without a
+    manifest. Verification is not silently skipped. An existing pending
+    marker raises ``CheckpointManifestError`` because manifest creation
+    did not complete.
+
+    In distributed runs, only rank 0 performs manifest I/O and verification.
+    Verification results and exceptions are not broadcast to other ranks.
+    If rank 0 raises, other ranks may enter DCP loading; their termination
+    relies on launcher failure handling or communication errors/timeouts,
+    rather than a synchronized verification failure on every rank.
     """
 
 
