@@ -328,7 +328,7 @@ extension `CheckpointManager`（`torchtitan_npu/extensions/torchtitan/components
 | `sparse_attn.asc` | `DSV4InnerAttention.Config` | `AscCompressedSparseInnerAttention.Config` | SWA、CSA 和 HCA 的 SMLA 前向与 SMLAG 反向。CSA 使用外层传入的 TopK |
 | `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | CANN LI 选分与 SLIKG 反向，通过 `topk_scores.grad` 接收 teacher |
 | `lightning_indexer.pypto` | `InnerIndexer.Config`（精确匹配） | `PyPTOInnerIndexer.Config` | PyPTO 的 LI 与 SLIKG，需要与 CANN 匹配的 `pypto` runtime |
-| `lightning_indexer.pypto_pro` | `InnerIndexer.Config`（精确匹配） | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 的 LI 与 SLIKG，依赖 `pypto_pro` runtime；预处理时按几何校验 query/key 的累计边界与有效长度，每个文档均须紧凑 |
+| `lightning_indexer.pypto_pro` | `InnerIndexer.Config`（精确匹配） | `PyPTOProInnerIndexer.Config` | PyPTO-Pro 的 LI 与 SLIKG，需要支持原生混合 SIMT 启动与新版 VF API 的 `pypto_pro` 运行时。使用 `pypto==0.2.1` 旧 ABI 的环境需升级运行时。预处理时按几何校验 query/key 的累计边界与有效长度，每个文档均须紧凑 |
 | `compressor.asc` | `Compressor.Config`（含 CP 子类） | `AscCompressor.Config` | 按 upstream 组件契约使用 CANN 压缩；`fused_norm` / `fused_rope` / `fused_pooling` 可分别关闭 |
 | `mhc.asc_hc_pre` | `HcPre.Config` | `AscHcPre.Config` | A3/A5 均使用融合算子 `cann_ops_transformer.mhc_pre_sinkhorn` |
 | `mhc.tilelang_hc_pre` | `HcPre.Config` | `TilelangHcPre.Config` | 使用外部 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` |
