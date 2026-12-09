@@ -166,7 +166,7 @@ native 入口会将比较脚本生成的输出目录、步数、序列长度、s
 
 - `--steps` / `--seq-len`：统一控制两侧步数和序列长度。
 - `--baseline-options` / `--test-options`：分别追加训练参数。
-- `--baseline-env` / `--test-env`：分别注入 `KEY=VALUE[,...]` 环境变量，可重复指定。
+- `--baseline-env` / `--test-env`：分别注入 `KEY=VALUE[,...]` 环境变量，可重复指定。逗号后的字段没有等号时接续上一个值，例如 `--baseline-env 'ASCEND_RT_VISIBLE_DEVICES=0,1'`。同名变量以最后一次为准。
 - `--runner` 设置两侧默认入口。指定 Git ref 时，相对路径使用对应 ref 中的脚本；绝对路径让两侧共用同一份脚本。绝对路径入口同样须沿用对应 worktree 的工作目录，运行前会打印相同告警。
 - `--baseline-runner` / `--test-runner` 分别覆盖单侧入口，相对路径始终以当前工作区根目录为基准（不受 ref 影响），绝对路径直接使用指定文件。
 - `--ngpus` 统一覆盖卡数，`--baseline-ngpus` / `--test-ngpus` 分别覆盖且优先。省略卡数参数时沿用环境变量和各自 runner 的设置；入口脚本需支持 `NGPU="${NGPU:-8}"` 形式接收卡数。

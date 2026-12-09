@@ -118,7 +118,8 @@ native 侧由本工具的训练入口构造 DCP checkpointer，不修改模型 r
   --no-cleanup-after-test 保留全部产物。
   失败时也按此开关清理；中断或异常时先终止并等待训练进程组退出。
 - --baseline-env / --test-env：为 baseline/test 训练注入额外的
-  KEY=VALUE[,...] 环境变量（可重复）；seed checkpoint 使用 baseline 的环境。
+  KEY=VALUE[,...] 环境变量（可重复）；逗号后没有等号的字段接续上一个值，
+  如 ASCEND_RT_VISIBLE_DEVICES=0,1。后出现的同名变量生效；seed checkpoint 使用 baseline 的环境。
 """
 
 from __future__ import annotations
@@ -743,15 +744,20 @@ def write_report(
 
 
 def _parse_env(spec: str) -> dict[str, str]:
-    """Parse a ``KEY=VALUE[,KEY=VALUE...]`` env spec into a dict."""
+    """Parse assignments, treating comma-delimited fields without '=' as value continuations."""
     env: dict[str, str] = {}
+    current_key = None
     for item in spec.split(","):
         if not item:
             continue
         key, sep, value = item.partition("=")
-        if not sep or not key:
+        if sep and key:
+            env[key] = value
+            current_key = key
+        elif not sep and current_key is not None:
+            env[current_key] += "," + item
+        else:
             raise argparse.ArgumentTypeError(f"invalid env spec {item!r}; expected KEY=VALUE")
-        env[key] = value
     return env
 
 
@@ -858,14 +864,14 @@ def parse_args() -> argparse.Namespace:
         type=_parse_env,
         action="append",
         default=[],
-        help="extra KEY=VALUE[,...] environment for the baseline run (repeatable)",
+        help="extra KEY=VALUE[,...] environment for the baseline run (repeatable; VALUE can contain commas)",
     )
     parser.add_argument(
         "--test-env",
         type=_parse_env,
         action="append",
         default=[],
-        help="extra KEY=VALUE[,...] environment for the test run (repeatable)",
+        help="extra KEY=VALUE[,...] environment for the test run (repeatable; VALUE can contain commas)",
     )
     parser.add_argument(
         "--no-seed-checkpoint",

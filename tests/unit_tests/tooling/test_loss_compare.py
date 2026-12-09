@@ -5,6 +5,7 @@
 
 """Exercise the comparison CLI with local Git refs and recorded CPU metrics."""
 
+import argparse
 import json
 import os
 import shlex
@@ -136,7 +137,7 @@ def _write_metric_runner(repo, name, value, *, ngpus=None):
     runner = repo / name
     environment = f'export NGPU="${{NGPU:-{ngpus}}}"\n' if ngpus is not None else ""
     runner.write_text(
-        f'#!/bin/bash\n{environment}echo runner-name={name}\n'
+        f"#!/bin/bash\n{environment}echo runner-name={name}\n"
         f'exec {shlex.quote(sys.executable)} emit_metrics.py --value={value} "$@"\n'
     )
     runner.chmod(0o755)
@@ -192,6 +193,64 @@ print('selected-api=' + API)
     for side, api in (("baseline", "legacy"), ("test", "native")):
         assert f"selected-api={api}" in (output / side / "training.log").read_text()
         assert report["runtime_options"][side]["config_api"] == api
+
+
+@pytest.mark.parametrize(
+    ("spec", "expected"),
+    [
+        ("A=0,1", {"A": "0,1"}),
+        ("A=0,1,B=c", {"A": "0,1", "B": "c"}),
+        ("A=a=b,B=c", {"A": "a=b", "B": "c"}),
+        ("A=", {"A": ""}),
+    ],
+)
+def test_parse_env_assignments(spec, expected):
+    assert loss_compare._parse_env(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["NO_EQUALS", "=value"])
+def test_parse_env_rejects_missing_key_or_equals(spec):
+    with pytest.raises(argparse.ArgumentTypeError):
+        loss_compare._parse_env(spec)
+
+
+def test_parse_env_preserves_backslash_before_separator():
+    assert loss_compare._parse_env(r"A=C:\,B=2") == {"A": "C:\\", "B": "2"}
+
+
+def test_loss_compare_passes_comma_values_to_each_runner(tmp_path, runner_repo):
+    repo, _ = runner_repo
+    for name in ("base.sh", "test.sh"):
+        runner = _write_metric_runner(repo, name, 1)
+        text = runner.read_text()
+        runner.write_text(
+            text.replace(
+                "echo runner-name=", 'echo "visible=$ASCEND_RT_VISIBLE_DEVICES extra=$EXTRA"\necho runner-name='
+            )
+        )
+    output = tmp_path / "comparison"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(CLI),
+            "--baseline-runner=base.sh",
+            "--test-runner=test.sh",
+            "--steps=2",
+            "--output-dir",
+            str(output),
+            "--baseline-env=EXTRA=old",
+            "--baseline-env=ASCEND_RT_VISIBLE_DEVICES=0,1,EXTRA=base",
+            "--test-env=ASCEND_RT_VISIBLE_DEVICES=2,3,EXTRA=old",
+            "--test-env=EXTRA=test",
+        ],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        timeout=40,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "visible=0,1 extra=base" in (output / "baseline" / "training.log").read_text()
+    assert "visible=2,3 extra=test" in (output / "test" / "training.log").read_text()
 
 
 @pytest.mark.parametrize(
