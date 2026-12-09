@@ -13,6 +13,7 @@ alignment, so a compressor group never straddles a document edge."""
 import copy
 from dataclasses import dataclass, replace
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
 import grain.python as grain
@@ -22,6 +23,7 @@ from PIL import Image
 from torchtitan.components.data import GrainDataLoader, HuggingFaceStreamingSource
 from torchtitan.components.data.collators import Collator
 from torchtitan.components.data.dataset import SampleProcessor
+from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
 from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS, MMSamplePackingConfig
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 
@@ -38,12 +40,16 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
     caption = tokenizer.encode(sample["txt"], add_bos=False, add_eos=False)
     if not caption:
         return None
-    image_ids, _, _ = build_image_token_layout(
+    image_ids, image_types, _ = build_image_token_layout(
         [tuple(int(value) for value in grid)], span_start=0, vocab_size=tokenizer.get_vocab_size()
     )
     ids = torch.tensor([tokenizer.bos_id, *image_ids.tolist(), *caption, tokenizer.eos_id], dtype=torch.long)
-    labels = ids.clone()
-    labels[: 1 + image_ids.numel()] = -100
+    token_types = [TEXT] + image_types.tolist() + [TEXT] * (len(caption) + 1)
+    # Upstream collators concatenate labels as stored, so each document carries
+    # its own next-token shift and never supervises the next document's BOS.
+    labels = torch.full((ids.numel(),), -100, dtype=torch.long)
+    labels[:-1] = ids[1:]
+    labels[:-1] = labels[:-1].masked_fill(torch.tensor(token_types[1:], dtype=torch.long) >= 0, -100)
     # One document is one segment here, so the whole sample is padded at once.  The
     # pad stays inside its own document (positions continue; the next BOS still
     # resets) and is unsupervised, so it only rounds the document up to a whole
@@ -54,65 +60,57 @@ def _process_mm_sample(sample, tokenizer, *, per_doc_alignment: int = 1, **kwarg
         padding_mask[-padding:] = True
     ids = torch.nn.functional.pad(ids, (0, padding))
     labels = torch.nn.functional.pad(labels, (0, padding), value=-100)
+    token_types.extend([TEXT] * padding)
     return {
         "input_ids": ids,
         "labels": labels,
         "positions": torch.arange(ids.numel()),
         "padding_mask": padding_mask,
+        "token_types": torch.tensor(token_types, dtype=torch.long),
         # The upstream packer preserves this ordered list for every document.
         "pixel_values": [(patches, grid)],
     }
 
 
-@dataclass
-class _V41Collator:
-    seq_len: int
-    vocab_size: int
+class _V41Collator(MultiModalCollator):
+    def __init__(self, *, context):
+        self._num_tokens_per_microbatch = context.num_tokens_per_microbatch
+        self._max_context_length = getattr(context, "max_context_length", context.num_tokens_per_microbatch)
+        self._num_mtp_layers = 0
+        self.max_images_per_microbatch = 128
+        # Inputs are pre-patchified, so the upstream image counters use unit sizes.
+        self.patch_size = 1
+        self.temporal_patch_size = 1
+        self.spatial_merge_size = 1
+        self.tokenizer = SimpleNamespace(pad_id=0, TOKEN_FIELDS=())
+        self.build_mrope_positions = False
+        self.patch_order = None
+        self.waveform_pad_multiple = None
+        self.audio_input_channels = None
+        self.token_fields = ("token_types",)
+        self.token_field_pad_values = {"token_types": TEXT}
 
-    def __call__(self, batch) -> tuple[dict[str, Any], torch.Tensor]:
-        # The current model uses one document-packed stream per DP rank.
-        (sample,) = batch
-        ids, labels, positions = (sample[k] for k in ("input_ids", "labels", "positions"))
-        sample_padding_mask = sample.get("padding_mask", torch.zeros_like(ids, dtype=torch.bool))
-        images = sample.get("pixel_values") or []
-        real_length = sample.get("packed_length", ids.numel())
-        sample_padding_mask = sample_padding_mask.clone()
-        if real_length < ids.numel():
-            sample_padding_mask[real_length:] = True
-        # Grain zero-fills the packed row tail. Reconstruct one padding segment
-        # from its segment IDs rather than treating every zero as a document.
-        positions = positions.clone()
-        positions[real_length:] = torch.arange(ids.numel() - real_length)
-        starts = (positions[:real_length] == 0).nonzero().flatten().tolist()
-        types = torch.full_like(ids, TEXT)
-        for start_position, (_, grid) in zip(starts, images, strict=True):
-            _, image_types, _ = build_image_token_layout(
-                [tuple(int(value) for value in grid)], span_start=0, vocab_size=self.vocab_size
-            )
-            span = slice(start_position + 1, start_position + 1 + image_types.numel())
-            types[span] = image_types
-        pad = self.seq_len - ids.numel()
-        tokens = torch.nn.functional.pad(ids, (0, pad))
-        token_types = torch.nn.functional.pad(types, (0, pad), value=TEXT)
-        padding_mask = torch.nn.functional.pad(sample_padding_mask, (0, pad), value=True)
-        # BOS labels are already masked, so shifting a pack never supervises
-        # EOS -> the next document's BOS. Padding is a separate document.
-        targets = torch.nn.functional.pad(labels[1:], (0, pad + 1), value=-100)
-        positions = torch.cat((positions, torch.arange(ids.numel() - real_length, self.seq_len - real_length)))
-        if images:
-            pixel_values = torch.cat([patches for patches, _ in images], dim=0)
-            image_grid = torch.stack([grid for _, grid in images])
-        else:
-            pixel_values = None
-            image_grid = None
-        return {
-            "input": tokens,
-            "positions": positions,
-            "padding_mask": padding_mask,
-            "token_types": token_types,
-            "pixel_values": pixel_values,
-            "image_grid": image_grid,
-        }, targets
+    def collate_images(self, all_images):
+        patches = torch.cat([patches for patches, _ in all_images], dim=0)
+        grid = torch.stack([grid for _, grid in all_images])
+        return patches, grid
+
+    def __call__(self, rows):
+        microbatch = super().__call__(rows)
+        model_kwargs = dict(microbatch.model_kwargs)
+        model_kwargs["image_grid"] = model_kwargs.pop("grid_thw")
+        model_kwargs.pop("special_tokens", None)
+        for key in (
+            "pixel_values_videos",
+            "grid_thw_videos",
+            "waveforms",
+            "waveform_lengths",
+            "waveform_padded_lengths",
+        ):
+            if model_kwargs.get(key) is None:
+                model_kwargs.pop(key, None)
+        microbatch.model_kwargs = model_kwargs
+        return microbatch
 
 
 class _GrainV41Collator(Collator):
@@ -122,65 +120,15 @@ class _GrainV41Collator(Collator):
 
     def __init__(self, config: Config, *, context):
         del config
-        self.collate = _V41Collator(context.num_tokens_per_microbatch, context.tokenizer.get_vocab_size())
+        self.collate = _V41Collator(context=context)
 
     def __call__(self, rows):
-        inputs, labels = self.collate(rows)
-        padding_mask = inputs.pop("padding_mask")
-        return TokenizedTrainingMicrobatch(
-            input=inputs.pop("input"),
-            labels=labels,
-            positions=inputs.pop("positions"),
-            padding_mask=padding_mask,
-            loss_token_counts=(labels != -100).sum(),
-            # Upstream keeps routing counts one-dimensional (one entry per routing objective);
-            # ``aux_loss_denominators[0]`` in the model indexes that vector.
-            routing_token_counts=(~padding_mask).sum().reshape(1),
-            model_kwargs=inputs,
-        )
+        return self.collate(rows)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class _V41PackingConfig(MMSamplePackingConfig):
-    def build(self, *, context, dataset_iteration_policy):
-        dataset = self.dataset.build(context=context, dataset_iteration_policy=dataset_iteration_policy)
-        dataset = dataset.filter(lambda sample: len(sample["input_ids"]) <= context.max_context_length)
-        dataset = dataset.map(_packing_input)
-        if isinstance(dataset, grain.MapDataset):
-            dataset = dataset.to_iter_dataset(read_options=context.read_options)
-        dataset = grain.experimental.FirstFitPackIterDataset(
-            dataset,
-            length_struct=dict.fromkeys(
-                ("input_ids", "labels", "positions", "padding_mask"),
-                context.num_tokens_per_microbatch,
-            ),
-            padding_struct={
-                "input_ids": 0,
-                "labels": -100,
-                "positions": 0,
-                "padding_mask": True,
-            },
-            num_packing_bins=self.num_packing_bins,
-            meta_features=("labels", "positions", "padding_mask", "pixel_values"),
-            seed=dataset_iteration_policy.seed,
-            shuffle_bins=dataset_iteration_policy.shuffle,
-        )
-        return dataset.map(_packed_sample)
-
-
-def _packing_input(sample):
-    return {
-        **{key: np.asarray(sample[key]) for key in ("input_ids", "labels", "positions", "padding_mask")},
-        "pixel_values": sample["pixel_values"],
-    }
-
-
-def _packed_sample(sample):
-    return {
-        **{key: torch.from_numpy(sample[key]) for key in ("input_ids", "labels", "positions", "padding_mask")},
-        "pixel_values": [image for images in sample["pixel_values"] for image in images],
-        "packed_length": int(np.count_nonzero(sample["input_ids_segment_ids"])),
-    }
+    extra_meta_features = {"padding_mask": True, "token_types": TEXT}
 
 
 class CaptionProcessor(SampleProcessor):

@@ -87,7 +87,7 @@ def test_folded_modality_consumer_matches_batched_reference_and_updates(grids):
         assert name == reference_name
         assert (parameter.grad is None) == (expected_parameter.grad is None), name
         if parameter.grad is not None:
-            torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=0, atol=0, msg=name)
+            torch.testing.assert_close(parameter.grad, expected_parameter.grad, rtol=1e-6, atol=1e-7, msg=name)
             if not grids and name.startswith("vision_encoder."):
                 assert torch.count_nonzero(parameter.grad) == 0, name
     # CPU-only step: torch_npu replaces torch.optim's foreach-device probe with

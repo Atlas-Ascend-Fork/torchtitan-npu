@@ -37,6 +37,7 @@ if not hasattr(_pipelining, "PipelineStageInfo"):
 import torchtitan.config  # noqa: F401
 
 from .components import metrics, optimizer  # noqa: F401
+from .components.data import multimodal as _multimodal_data  # noqa: F401
 import torchtitan_npu.patches.torchtitan.distributed.checkpoint.filesystem  # noqa: F401
 
 from . import observability  # noqa: F401

@@ -158,7 +158,12 @@ def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gra
     vision_linears = [module for module in model.vision_encoder.modules() if isinstance(module, Linear)]
     assert vision_linears
     assert all(not module.inplace_wgrad_accum for module in vision_linears)
+    from torchtitan_npu.models.deepseek_v4_1.vision.data import TEXT, build_image_token_layout
+
     tokens = torch.arange(128) % 64
+    _, image_types, _ = build_image_token_layout([(1, 3, 3)], span_start=0, vocab_size=64)
+    token_types = torch.full((128,), TEXT, dtype=torch.long)
+    token_types[: image_types.numel()] = image_types
     patches = torch.linspace(-1, 1, 9 * 588).reshape(1, 9, 588).requires_grad_()
     collator = _GrainV41Collator.Config().build(
         context=SimpleNamespace(num_tokens_per_microbatch=128, tokenizer=SimpleNamespace(get_vocab_size=lambda: 64))
@@ -169,6 +174,7 @@ def test_multimodal_graph_preprocessing_preserves_v040_loss_kwargs_and_image_gra
                 "input_ids": tokens,
                 "labels": tokens.clone(),
                 "positions": torch.arange(128),
+                "token_types": token_types,
                 "pixel_values": [(patches.squeeze(0), torch.tensor([1, 3, 3]))],
             }
         ]
