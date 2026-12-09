@@ -85,11 +85,35 @@
                   </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepSeek-V4.1 LoRA</a>
     <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#a3-64k">A3 单机 64K 快速启动</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#10">使用自己的数据验证 10 步</a>
+    </li>
+        </ul>
+    </li>
     <li class="toctree-l2"><a class="reference internal" href="#_1">训练</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#_2">基本运行方法</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#ascend-a3-64k-packed-lora">Ascend A3 单机 64K Packed LoRA 运行方法</a>
+        <ul>
+    <li class="toctree-l4"><a class="reference internal" href="#_3">优化配方</a>
+    </li>
+    <li class="toctree-l4"><a class="reference internal" href="#_4">专家副本布局</a>
+    </li>
+        </ul>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#64k">64K 优化记录与方法</a>
+        <ul>
+    <li class="toctree-l4"><a class="reference internal" href="#_5">测量方法</a>
+    </li>
+    <li class="toctree-l4"><a class="reference internal" href="#_6">测量结果</a>
+    </li>
+        </ul>
+    </li>
+        </ul>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#checkpoint">Checkpoint 与导出</a>
-    </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_2">验证命令</a>
     </li>
     </ul>
                   </li>
@@ -162,51 +186,217 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="deepseek-v41-lora">DeepSeek-V4.1 LoRA</h1>
-<p>V4.1 复用 dense、batched 和 routed-expert LoRA 实现。LoRA 冻结基座权重和 Engram 表，保留 Engram 查表路径。Muon 使用逐头布局和独立的 gate/up 专家因子，AdamW 处理其余匹配的参数。</p>
+<p>本指南介绍 4K LoRA 训练、8 卡纯文本示例和 A3 单机 64K Packed LoRA，并说明如何恢复训练、导出和合并 PEFT 适配器。</p>
+<h2 id="a3-64k">A3 单机 64K 快速启动</h2>
+<p>准备好<a href="#ascend-a3-单机-64k-packed-lora-运行方法">运行环境与输入</a>后，从仓库根目录执行。确认第二条命令输出 16，将第三条命令中的四个路径换成实际路径。</p>
+<pre><code class="language-sh">npu-smi info
+python -c 'import torch, torch_npu; print(torch.npu.device_count())'
+
+HF_ASSETS_PATH=/path/to/v41-flash-hf \
+TRAIN_DATA_FILES=/path/to/train.jsonl \
+EXPERT_PLACEMENT_PATH=/path/to/placement.json \
+CKPT_SAVE_LOAD_PATH=/path/to/run/checkpoint \
+TORCHTITAN_NPU_MX_CPU_DEQUANT=1 \
+TORCHTITAN_NPU_PACKED_EXPERT_DECODER=triton \
+STEPS=1 NGPU=16 \
+MODULE=torchtitan_npu_recipes.models.deepseek_v4_1_packed_64k \
+CONFIG=five_replicas \
+bash scripts/run_train.sh
+</code></pre>
+<p>日志显示第 1 步完成，即已完成一次优化器更新。</p>
+<h3 id="10">使用自己的数据验证 10 步</h3>
+<pre><code class="language-sh">HF_ASSETS_PATH=/path/to/v41-flash-hf \
+TRAIN_DATA_FILES=/path/to/train.jsonl \
+EXPERT_PLACEMENT_PATH=/path/to/placement-40x16x5.json \
+CKPT_SAVE_LOAD_PATH=/path/to/empty-checkpoint-dir \
+TORCHTITAN_NPU_MX_CPU_DEQUANT=1 \
+TORCHTITAN_NPU_PACKED_EXPERT_DECODER=triton \
+STEPS=10 NGPU=16 \
+MODULE=torchtitan_npu_recipes.models.deepseek_v4_1_packed_64k \
+CONFIG=five_replicas \
+bash scripts/run_train.sh
+</code></pre>
+<p>从仓库根目录运行。替换示例路径，使用含 <code>text</code> 字段的训练 JSONL、按训练数据调优的 <a href="#专家副本布局">40 层专家布局</a>（每层每个 EP rank 填 5 个有效槽位）和空的 checkpoint 目录。</p>
+<p>启用过多副本槽位可能导致 NPU 显存不足（OOM）。显存不足时，可将部分槽位设为 <code>-1</code>，减少有效副本数并保留每行 5 项。</p>
 <h2 id="_1">训练</h2>
-<p>公开配方 <code>deepseek_v4_1_flash_lora_4k_a3</code> 默认使用 128 卡、4K 上下文、eager 执行和 Muon。运行前，在 <code>torchtitan_npu_recipes/models/deepseek_v4_1.py</code> 中找到该函数，在返回配置前按实际数据和存储设置 checkpoint 路径，并让基座权重、tokenizer 和 Engram token map 与模型匹配。以下为 150 步、每 50 步保存一次的配置示例。</p>
+<h3 id="_2">基本运行方法</h3>
+<ul>
+<li><strong>默认配方</strong> <code>deepseek_v4_1_flash_lora_4k_a3</code> 使用 128 卡、4K、eager 和 Muon。LoRA rank 16、alpha 32，专家 rank 16。</li>
+<li><strong>模型</strong> 复用 dense、batched 和 routed-expert LoRA。冻结基座和 Engram 表，保留查表。Muon 使用逐头布局和独立的专家 gate/up 因子，AdamW 处理其余匹配参数。</li>
+<li><strong>训练与保存</strong> 在 <code>torchtitan_npu_recipes/models/deepseek_v4_1.py</code> 的配方函数中设置路径，确保基座、tokenizer 和 Engram 映射匹配。下例训练 150 步，每 50 步保存一次。</li>
+</ul>
 <pre><code class="language-python">config.training.steps = 150
 config.checkpointer.initial_load_path = &quot;/path/to/v41-hf-base&quot;
 config.checkpointer.folder = &quot;/path/to/run/checkpoint&quot;
 config.checkpointer.interval = 50
 </code></pre>
-<p>将 <code>NODE_IPS</code> 设为训练节点的地址列表。以下命令以每节点 8 卡启动训练。</p>
+<p>将 <code>NODE_IPS</code> 设为节点地址列表，每节点启动 8 个进程。</p>
 <pre><code class="language-sh">HF_ASSETS_PATH=/path/to/tokenizer \
 NODE_IPS=&quot;${NODE_IPS}&quot; NGPU=8 \
 MODULE=torchtitan_npu_recipes.models.deepseek_v4_1 \
 CONFIG=deepseek_v4_1_flash_lora_4k_a3 \
 bash scripts/run_train_multinodes.sh
 </code></pre>
-<p>切换为 AdamW 时，在 Python 配方中设置 <code>config.optim.optimizer.optimizers = [AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-6)]</code>。LoRA 默认 rank 为 16、alpha 为 32，专家 rank 为 16。</p>
-<p>8 卡纯文本配方使用 <code>MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1</code> 和 <code>CONFIG=deepseek_v4_1_flash_40layers_16experts_text_lora</code>。模型内存需求取决于具体模型配置和并行策略。</p>
-<p>从 native DCP 基座初始化时，在 Python 配方中设置 <code>config.checkpointer.initial_load_in_hf = False</code>。恢复训练 checkpoint 时，保持 checkpoint 路径、EP 度数、Engram 表结构、tokenizer 映射和 LoRA 配置一致，并在启动命令末尾追加 <code>--resume-step 50</code> 指定恢复点。</p>
-<p>当 LoRA 权重为 BF16 且需要保留 FP32 AdamW 主权重时，先按上文选择 AdamW，再将
-<code>torchtitan_npu.override.common.fp32_master_adamw.novaswap</code> 加入 <code>config.override.imports</code>。
-该 eager 路径按配方的参数匹配规则构建 AdamW。主权重及一、二阶矩默认驻留 CPU；
-每次只把待更新参数的状态搬到计算设备，完成更新后写回。
-恢复训练需要含 FP32 主权重、矩和步数的 AdamW checkpoint。</p>
+<ul>
+<li><strong>8 卡纯文本</strong> 使用 <code>MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1</code> 和 <code>CONFIG=deepseek_v4_1_flash_40layers_16experts_text_lora</code>。显存需求取决于模型与并行配置。</li>
+<li><strong>AdamW</strong> 在 4K 配方返回配置前，用纯 AdamW 容器替换默认优化器：<code>config.optim.optimizer = OptimizerConfig(optimizers=[AdamW.Config(pattern=r".*", lr=1e-5, eps=1e-6)])</code>。</li>
+<li><strong>BF16 LoRA 与 FP32 AdamW</strong> 先按上一步设置纯 AdamW 容器，再将 <code>torchtitan_npu.override.common.fp32_master_adamw.novaswap</code> 加入 <code>config.override.imports</code>。eager 路径沿用参数匹配规则，CPU 保存主权重和一、二阶矩，按桶传输状态，在设备上逐个更新桶内参数。续训 checkpoint 须包含主权重、矩和步数。</li>
+<li><strong>DCP</strong> 从 native DCP 基座初始化时设置 <code>config.checkpointer.initial_load_in_hf = False</code>。续训时追加 <code>--resume-step 50</code>，保持原 checkpoint 路径、EP 度数、Engram 结构、tokenizer 映射及 LoRA 配置。</li>
+</ul>
+<h3 id="ascend-a3-64k-packed-lora">Ascend A3 单机 64K Packed LoRA 运行方法</h3>
+<p>按<a href="../../user-guides/installation/">安装指南</a>准备 A3 环境和仓内 TorchAO-NPU。CANN 安装在自定义位置时设置 <code>ASCEND_SET_ENV_PATH</code>。</p>
+<table>
+<thead>
+<tr>
+<th>环境变量</th>
+<th>输入</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>HF_ASSETS_PATH</code></td>
+<td>匹配的 V4.1 Flash HF 基座、tokenizer 和模型资产，含冻结的 MXFP4 专家权重。</td>
+</tr>
+<tr>
+<td><code>TRAIN_DATA_FILES</code></td>
+<td>含 <code>text</code> 字段的 JSON/JSONL。内置加载器负责分词与文档对齐，数据须足够填充一次更新。</td>
+</tr>
+<tr>
+<td><code>EXPERT_PLACEMENT_PATH</code></td>
+<td>专家布局 JSON。首次运行可用<a href="#专家副本布局">单层示例</a>，测速使用按数据调优的布局。</td>
+</tr>
+<tr>
+<td><code>CKPT_SAVE_LOAD_PATH</code></td>
+<td>新训练指定空目录，续训指定 checkpoint 的父目录。</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>步数</strong> <code>STEPS</code> 为目标总步数，未设置时默认为 1041。快速启动使用 <code>STEPS=1</code>。</li>
+<li><strong>保存</strong> 默认 <code>load_only=True</code>。在自定义配方中调用 <code>owner(load_only=False)</code> 或 <code>five_replicas(load_only=False)</code> 并设置保存间隔。两者均要求固定 HF 基座并保持 <code>config.checkpointer.periodic_save_adapter_only = True</code>。</li>
+<li><strong>续训</strong> <code>--resume-step N</code> 需要含 <code>.metadata</code> 和训练状态的 <code>step-N</code> DCP，且基座、数据和并行配置须与保存时一致。默认在末步导出 PEFT：即使 <code>interval=1</code>，单步训练生成的 <code>step-1</code> 也不能用于续训。若需从末步续训，将 <code>config.checkpointer.last_save_in_peft</code> 和 <code>config.checkpointer.last_save_model_only</code> 均设为 <code>False</code>。旧格式实测见<a href="#测量方法">测量方法</a>。</li>
+</ul>
+<h4 id="_3">优化配方</h4>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>设置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>拓扑</td>
+<td>16 个逻辑 NPU，DP 分片 2 / 复制 1，CP 8，EP 16，TP 1，PP 1。FSDP 前向后重新分片。</td>
+</tr>
+<tr>
+<td>模型</td>
+<td>40 层 Flash 纯文本，384 个 routed experts。BF16 eager，冻结专家 MXFP4，LoRA rank 64 / alpha 128。</td>
+</tr>
+<tr>
+<td>更新</td>
+<td>每个 DP rank 每个 microbatch 65,536 token，梯度累积 4 次，全局 batch 8，每次更新 524,288 token。</td>
+</tr>
+<tr>
+<td>专家分发</td>
+<td>A3 all-to-all，每个 EP rank 拥有 24 个专家；启用副本的层在每个 rank 另设 5 个副本槽位。<code>min_transfer=512</code>，<code>max_active=26</code>。</td>
+</tr>
+<tr>
+<td>注意力</td>
+<td>逐文档 CP，CSA query 分块 128，滑动窗口仅处理有效 query 行。</td>
+</tr>
+<tr>
+<td>激活与优化器</td>
+<td>FullAC、CPU 激活卸载、NovaSwap FP32 AdamW。固定学习率 <code>1e-7</code>，无学习率预热。</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>计算时解码</strong> <code>TORCHTITAN_NPU_PACKED_EXPERT_DECODER=triton</code> 选择 NPU Triton，默认 <code>eager</code>。<a href="../../torchtitan_npu/extensions/experiment/moe_offload/packed_dequant.py">解码实现</a></li>
+<li><strong>加载时解码</strong> <code>TORCHTITAN_NPU_MX_CPU_DEQUANT=1</code> 在 CPU 上解码 MX 权重。<a href="../../torchtitan_npu/extensions/mx_storage_reader/mx_dequant_backend.py">加载实现</a></li>
+<li><strong>配方差异</strong> <code>five_replicas</code> 在 <code>owner</code> 上启用专家副本，沿用并行、注意力、卸载和优化器设置。<a href="../../torchtitan_npu_recipes/models/deepseek_v4_1_packed_64k.py">配方源码</a></li>
+</ul>
+<h4 id="_4">专家副本布局</h4>
+<ul>
+<li><strong>层</strong> JSON 按模型顺序含 40 项。每层填 <code>[]</code> 表示仅用 owner，启用副本的层填 16 行 × 5 槽。</li>
+<li><strong>槽</strong> 按 EP rank 排行。填远端专家 ID（0–383），空槽填 <code>-1</code>。同一行的有效 ID 不重复。所有 rank 读同一文件，至少启用一个副本。</li>
+<li><strong>启动检查</strong> 下例只在最后一层复制前一个 rank 的首个专家。将生成的 <code>placement-smoke.json</code> 用作 <code>EXPERT_PLACEMENT_PATH</code>。实际分流取决于 microbatch 负载。</li>
+</ul>
+<pre><code class="language-sh">python3 - &lt;&lt;'PY'
+import json
+from pathlib import Path
+
+ep_size = 16
+experts_per_rank = 384 // ep_size
+placement = [[] for _ in range(40)]
+placement[-1] = [
+    [((rank - 1) % ep_size) * experts_per_rank, -1, -1, -1, -1]
+    for rank in range(ep_size)
+]
+Path('placement-smoke.json').write_text(json.dumps(placement) + '\n', encoding='utf-8')
+PY
+</code></pre>
+<p><strong>布局调优</strong> 用代表性样本统计每层专家 token 数，将高负载 owner 的热点专家复制到空闲 rank。固定输入序列比较 <code>owner</code> 与 <code>five_replicas</code>，记录最慢 rank 的更新时间和峰值保留显存。</p>
+<h3 id="64k">64K 优化记录与方法</h3>
+<ul>
+<li><strong>专家负载</strong> 每个 microbatch 按 token 数把热点专家的部分计算分给副本。A3 all-to-all 分发与合并，LoRA 梯度经可微 all-to-all 返回 owner 更新。</li>
+<li><strong>专家权重</strong> 基座和副本缓存使用 MXFP4 与 E8M0 scale。启用副本路由的层在分发后选出有 token 的专家槽位，仅解码这些槽位的权重，再执行 BF16 grouped GEMM。<code>owner</code> 配方和 <code>five_replicas</code> 中布局为 <code>[]</code> 的层会解码整个本地专家分片。</li>
+<li><strong>64K 激活</strong> 文档按压缩粒度对齐，注意力分块处理。FullAC 在反向重算，NovaSwap 将选定的层边界激活卸载到 CPU，并在反向前预取。<a href="../activation_offload/">激活卸载</a></li>
+<li><strong>AdamW 状态</strong> CPU 保存 FP32 主权重和一、二阶矩。NovaSwap 按桶将状态从 CPU 传到设备，逐个更新桶内参数，再将该桶状态传回 CPU。一个桶可以包含多个参数的状态，复制前校验字节数。</li>
+</ul>
+<h4 id="_5">测量方法</h4>
+<ul>
+<li><strong>环境</strong> DeepSeek-V4.1 Flash，使用上表的 16 NPU / 64K 配置。TorchTitan 0.4.0、PyTorch <code>2.15.0+cpu</code>、torch-npu <code>2.15.0.dev20261105</code>、CANN 9.2.0、Triton Ascend 3.2.1。</li>
+<li><strong>输入</strong> 从旧格式第 1030 步以 <code>deepseek_v4_1_flash_text_lora_legacy_packed</code> 恢复。固定 HF 基座、checkpoint、样本顺序和布局，恢复原始数据游标。</li>
+<li><strong>计时</strong> 第 1031–1032 步预热。第 1033–1041 步逐步取 16 个 rank 中最慢的完整更新时间，再对 9 步取均值。显存取同一窗口所有 rank 的峰值。</li>
+</ul>
+<h4 id="_6">测量结果</h4>
+<table>
+<thead>
+<tr>
+<th>配置</th>
+<th style="text-align: right;">平均秒/更新</th>
+<th style="text-align: right;">最大保留显存/NPU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Owner-only 基线</td>
+<td style="text-align: right;">263.759</td>
+<td style="text-align: right;">59.15 GiB</td>
+</tr>
+<tr>
+<td>五个副本槽位</td>
+<td style="text-align: right;">173.594</td>
+<td style="text-align: right;">50.46 GiB</td>
+</tr>
+<tr>
+<td>五个副本槽位 + NovaSwap</td>
+<td style="text-align: right;">156.263</td>
+<td style="text-align: right;">50.38 GiB</td>
+</tr>
+</tbody>
+</table>
+<p>表中数据来自不同开发阶段的 A3 实测。当前公开配方 <code>owner</code> 和 <code>five_replicas</code> 均启用 NovaSwap。</p>
 <h2 id="checkpoint">Checkpoint 与导出</h2>
-<p>初始化加载基座时保留新建的 adapter。公开配方的周期 checkpoint 默认保存 adapter、持久化模型 buffer 和训练状态。恢复时先加载 <code>initial_load_path</code> 指定的固定基座，再恢复这些状态。将 <code>config.checkpointer.periodic_save_adapter_only</code> 设为 <code>False</code> 可将基座和 Engram 分片一并写入周期 DCP。用于恢复训练的 checkpoint 必须包含 adapter。</p>
-<p>PEFT 最终导出保存 <code>adapter_model.safetensors</code> 和 <code>adapter_config.json</code>，Engram 权重保留在基座中。若配方包含可训练的非 LoRA 参数，例如 24 专家多模态测试配方的视觉参数，将 <code>config.checkpointer.last_save_in_peft</code> 和 <code>config.checkpointer.last_save_model_only</code> 均设为 <code>False</code>，最后一步会保存可续训的 native DCP。普通全模型 HF 导出无法保留 LoRA adapter，LoRA checkpointer 会拒绝 <code>last_save_in_hf</code>。</p>
-<p>将 adapter 合并到浮点 V4.1 HF 基座：</p>
+<ul>
+<li><strong>保存</strong> 初始化固定 HF 基座时保留新建 adapter。周期 DCP 默认保存 adapter、持久化模型 buffer 和训练状态。普通 4K LoRA 配方可设置 <code>config.checkpointer.periodic_save_adapter_only = False</code>，同时保存基座和 Engram 分片。A3 64K packed 配方要求此项为 <code>True</code>。</li>
+<li><strong>恢复</strong> 先加载 <code>initial_load_path</code> 指定的基座，再恢复含 adapter 的 checkpoint。旧格式 DCP 的加载器须恢复 <code>cursor</code>、<code>order_hash</code> 和 <code>dp_world_size</code>。</li>
+<li><strong>文档对齐</strong> 自定义加载器按 <code>document_alignment(model.compress_ratios, parallelism)</code> 对齐每篇文档。旧格式续训配方 <code>deepseek_v4_1_flash_text_lora_legacy_packed</code> 优先读取处理器的 <code>per_doc_alignment</code>；若处理器没有该属性，可通过该配方专用的 <code>dataloader_document_alignment</code> 指定对齐粒度。</li>
+<li><strong>PEFT 导出</strong> 保存 <code>adapter_model.safetensors</code> 和 <code>adapter_config.json</code>，Engram 保留在基座。LoRA checkpointer 不支持全模型 <code>last_save_in_hf</code>。</li>
+<li><strong>可训练的非 LoRA 参数</strong> 如 24 专家多模态配方的视觉参数，将 <code>config.checkpointer.last_save_in_peft</code> 和 <code>config.checkpointer.last_save_model_only</code> 均设为 <code>False</code>，末步保存可续训的 native DCP。</li>
+</ul>
+<p>将 adapter 合并到浮点 V4.1 HF 基座。</p>
 <pre><code class="language-sh">python -m scripts.lora.merge_adapter \
   --base-model /path/to/v41-floating-point-base \
   --adapter /path/to/run/checkpoint/step-150 \
   --output /path/to/v41-merged
 </code></pre>
-<p>共享合并工具保留基座 dtype、分片索引及配套文件，包括 Engram 映射和模型配置；Engram 权重不参与增量合并。输出目录必须不存在，且不能位于任一输入目录内。量化 checkpoint 需要先通过对应后端解码为普通 FP16/BF16/FP32 逻辑权重。</p>
-<p>参数量化 LoRA 可组合已有 TorchAO-NPU recipe：adapter 保持浮点，基座保持冻结。block-FP8 专项测试适用于支持该格式的硬件和运行时；A3 上的 BF16 验证不作为 block-FP8 的执行验证。</p>
-<h2 id="_2">验证命令</h2>
-<pre><code class="language-sh">python -m pytest -q tests/unit_tests/models/deepseek_v4_1/test_v41_lora.py
-python -m tests.integration_tests.run_tests /tmp/v41-lora-training \
-  --test_suite deepseek_v4_1 --ngpu 2
-python -m tests.integration_tests.run_tests /tmp/v41-lora-resume \
-  --test_suite deepseek_v4_1_checkpoint --ngpu 2
-</code></pre>
-<p>默认 <code>models</code> suite 包含纯文本和带图像输入的短程 AdamW 训练及 PEFT 导出。与 DeepSeek-V4 一致，分布式 checkpoint 恢复保留在独立 suite 中，因为 A3 CI 运行时在分布式 checkpoint planning 阶段存在 <code>libscatter_aicpu_kernel.so</code> 加载问题。checkpoint suite 对 AdamW 的 adapter-only DCP 和 Muon 的完整 DCP，分别比较连续训练第 1–4 步与从第 2 步恢复后的第 3–4 步，检查 adapter 更新、基座和 routing bias 冻结、Engram 无稀疏梯度、优化器状态恢复、PEFT 张量以及恢复前后 loss 和梯度范数一致性。独立的 <code>deepseek_v4_1_quantized</code> suite 对 block-FP8 应用同样的恢复检查。</p>
-<p>Packed LoRA 从固定的 HF 基座读取冻结权重，周期性 DCP 仅保存适配器和训练状态。
-恢复旧格式 DCP 时，数据加载器须提供与原训练一致的 <code>cursor</code>、<code>order_hash</code>、<code>dp_world_size</code>。
-自定义加载器须按 <code>document_alignment(model.compress_ratios, parallelism)</code> 对齐每篇文档。预先分词的自定义加载器通过 <code>dataloader_document_alignment</code> 声明此对齐粒度。</p>
+<ul>
+<li><strong>输出</strong> 指定两个输入目录之外的新目录。保留基座 dtype、分片索引、Engram 映射和模型配置，Engram 权重不参与增量合并。</li>
+<li><strong>量化</strong> 合并前用对应后端解码为 FP16/BF16/FP32。训练可组合 TorchAO-NPU 配方，adapter 保持浮点，基座冻结。block-FP8 需在支持的硬件与运行时单独验证。</li>
+</ul>
+<p>测试入口见<a href="../../tests/integration_tests/README.md">集成测试指南</a>和 <a href="../../tests/unit_tests/models/deepseek_v4_1/test_v41_lora.py">V4.1 LoRA CPU 单元测试</a>。</p>
               
             </div>
           </div><footer>

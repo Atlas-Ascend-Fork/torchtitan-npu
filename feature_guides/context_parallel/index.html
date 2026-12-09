@@ -83,6 +83,10 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_3">双卡集成用例</a>
     </li>
+    <li class="toctree-l2"><a class="reference internal" href="#graphtrainer">GraphTrainer 双卡集成用例</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#graphtrainer_1">GraphTrainer 四卡集成用例</a>
+    </li>
     </ul>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
@@ -164,7 +168,7 @@
                 <h1 id="deepseek-v4">DeepSeek-V4 系列上下文并行</h1>
 <p>DeepSeek-V4 和 V4.1 的 BF16 文本配方支持逐文档上下文并行，拓扑使用 <code>TP=PP=1</code>。配方需同时启用对应模型的 AscendC <code>sparse_attn.asc</code> 和 <code>lightning_indexer.asc</code>，保证 teacher 的生产端和消费端配套。</p>
 <h2 id="_1">配置</h2>
-<p>在 Python recipe 中设置 <code>ParallelismConfig.context_parallel_degree</code> 和 <code>context_parallel_load_balancer</code>。默认使用逐文档连续切分。设置 <code>DocumentCPLoadBalancer.Config(head_tail=True)</code> 后，每个 rank 持有每篇文档的首尾配对片段。该配置来自 <code>torchtitan_npu.override.deepseek_v4.cp_metadata</code>。</p>
+<p>在 Python recipe 中将 <code>ParallelismConfig.context_parallel_degree</code> 设为大于 1，<code>context_parallel_load_balancer=None</code> 使用逐文档连续切分。设置 <code>DocumentCPLoadBalancer.Config(head_tail=True)</code> 后，每个 rank 持有每篇文档的首尾配对片段。该配置来自 <code>torchtitan_npu.override.deepseek_v4.cp_metadata</code>。</p>
 <table>
 <thead>
 <tr>
@@ -209,6 +213,14 @@
 </tbody>
 </table>
 <p>V4.1 的 1M 配方使用 <code>FullActivationRematConfig</code>。配方选择和启动参数见 <a href="../../developer_guides/python_recipes/">Python 配置指南</a>。</p>
+<p>GraphTrainer 使用上述 CP 参数，需在图配置转换前完成并行配置和逐文档 CP 模型转换。配置入口及默认优化项见 <a href="../deepseek_v4_graph_trainer/#配置入口">V4 配置入口</a> 和 <a href="../deepseek_v4_1_graph_trainer/#三种图执行模式">V4.1 图执行模式</a>。</p>
+<p>V4.1 公共文本 GraphTrainer recipe 保留参考后端；传入 CP2 并行配置后，还需显式追加配套的融合实现：</p>
+<pre><code class="language-python">config.override.imports += [
+    &quot;torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc&quot;,
+    &quot;torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc&quot;,
+]
+</code></pre>
+<p>以上默认参数对应 Flash 规格；自定义模型宽度时，需为融合 override 传入匹配的几何参数。</p>
 <h2 id="_2">切分与通信</h2>
 <p><code>DeepSeekContextParallelTransform</code> 在构造训练配置时替换 <code>Compressor</code>、<code>inner_attention</code> 和 <code>inner_indexer</code>。<code>shard_tensors</code> 按同一置换切分输入、标签、位置和 padding mask。V4 的 MTP 深度输入和 V4.1 的 Engram 前序 token 使用同一置换。</p>
 <ul>
@@ -223,6 +235,17 @@
   --test_suite deepseek_cp --ngpu 2 --no-parallel
 </code></pre>
 <p>精度验证需要固定初始权重、输入和全局有效 token 计数。比较方法见 <a href="../../developer_guides/numerical_alignment/">数值对齐指南</a>。</p>
+<h2 id="graphtrainer">GraphTrainer 双卡集成用例</h2>
+<p>GraphTrainer 的 <code>dsv4_graph_cp2_chunk</code> 用例使用双卡 CP2/GA1 连续切分，执行三步。关闭优化 passes、重计算策略和 EP overlap，<code>check_loss=False</code> 仅检查训练完成。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/dsv4-graph-cp2 \
+  --test_suite deepseek_cp --test_name dsv4_graph_cp2_chunk --ngpu 2 --no-parallel
+</code></pre>
+<h2 id="graphtrainer_1">GraphTrainer 四卡集成用例</h2>
+<p>V4.1 的 <code>dsv41_graph_cp2_engram_ga2</code> 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes、重计算、EP overlap 和 Auto Overlap。执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建；<code>check_loss=False</code> 仅作功能检查。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/dsv41-graph-cp \
+  --test_suite deepseek_v4_1_graph_cp \
+  --test_name dsv41_graph_cp2_engram_ga2 --ngpu 4 --no-parallel
+</code></pre>
               
             </div>
           </div><footer>

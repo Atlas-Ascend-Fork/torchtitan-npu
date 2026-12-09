@@ -272,9 +272,10 @@ bash scripts/run_train.sh
 <li><strong>文本与单图多模态</strong>：保留跨层稀疏注意力和 Lightning Indexer 训练逻辑，多模态路径支持视觉编码、图像特征对齐和图像 token 路由。</li>
 <li><strong>MoE 通信重叠</strong>：支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap；多模态的图像 mask 与 token 一起切分。</li>
 <li><strong>Torch Host Engram</strong>：与 FSDP2 一样默认开启，CPU 表使用独立 SparseAdam，稠密参数使用 Muon / AdamW。候选图校准与正式训练的稀疏梯度状态隔离。</li>
+<li><strong>CANN Host Engram</strong>：Ascend 950 通过 <code>override.imports</code> 选择 <code>torchtitan_npu.override.deepseek_v4_1.engram.host_offload</code>（FP32 查表）或 <code>torchtitan_npu.override.deepseek_v4_1.engram.host_offload_mxfp8</code>（MXFP8 数据与 E8M0 scale）。使用支持训练和 Host 存储注册的 <code>cann_ops_transformer</code>，设置 EP 大于 1，并使 <code>num_max_tokens_per_rank</code> 覆盖单卡最大 token 数乘每 token 的哈希行数。联合图调用 Fetch 和 FetchGrad。MXFP8 前向将查表结果解量化为 BF16，反向以 FP32 累积稀疏梯度。SparseAdam 更新 CPU 上的 FP32 主权重后，MXFP8 路径重新量化本步更新的行。</li>
 </ul>
 <p>调试配置默认将每个 hash head 的目标表行数缩为 <code>100000</code>，可通过 <code>TORCHTITAN_ENGRAM_TABLE_ROWS</code> 调整。该设置保留 N-gram、head 数、embedding width 和 tokenizer compression 规则；完整表及优化器状态需要另行评估主机内存。</p>
-<p>配置入口见 <a href="../../torchtitan_npu_recipes/graph_trainer/deepseek_v4_1.py">GraphTrainer recipe</a>。通信重叠原理见 <a href="../graph_trainer_ep_overlap/">EP overlap</a> 和 <a href="../graph_trainer_auto_overlap/">Auto Overlap</a>。</p>
+<p>配置入口见 <a href="../../torchtitan_npu_recipes/graph_trainer/deepseek_v4_1.py">GraphTrainer recipe</a>。CP 配置与集成用例见 <a href="../context_parallel/#配置">上下文并行</a>。通信重叠原理见 <a href="../graph_trainer_ep_overlap/">EP overlap</a> 和 <a href="../graph_trainer_auto_overlap/">Auto Overlap</a>。</p>
 <h2 id="_3">支持范围与限制</h2>
 <table>
 <thead>
@@ -286,11 +287,11 @@ bash scripts/run_train.sh
 <tbody>
 <tr>
 <td>并行拓扑</td>
-<td>当前仅验证 <code>FSDP = EP</code>、<code>TP = CP = PP = 1</code>。<code>CP</code> 场景未适配。</td>
+<td>BF16 纯文本支持逐文档 CP，要求 <code>TP = PP = 1</code>；多模态仍要求 <code>CP = 1</code>。A3 八卡 <code>FSDP = EP</code> 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。</td>
 </tr>
 <tr>
 <td>梯度累积</td>
-<td>默认只使用一个 microbatch，TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合使用。</td>
+<td>默认每步一个 microbatch。<code>CP&gt;1</code> 的逐文档路径保留外层实际梯度累积，图内每次回放一个 microbatch；此回退仅用于该 CP 路径，上游原生多 microbatch 图仍不支持与 EP overlap 或自定义 pass pipeline 组合。</td>
 </tr>
 <tr>
 <td>多模态</td>
@@ -298,10 +299,11 @@ bash scripts/run_train.sh
 </tr>
 <tr>
 <td>Host Engram</td>
-<td>默认开启原生 Torch Host lookup，CPU 表使用 SparseAdam；暂不支持 ElasticBuffer 后端，发布规模表及图路径 checkpoint 保存恢复尚未验证。</td>
+<td>默认使用 Torch Host lookup。Ascend 950 可显式选择 CANN EngramFetch 和 EngramFetchGrad，支持 FP32 与 MXFP8 查表，CPU 主权重使用 SparseAdam。发布规模表及图路径 checkpoint 保存和恢复尚未验证。</td>
 </tr>
 </tbody>
 </table>
+<p>使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖默认 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。</p>
 <p>当前已验证 A3 八卡裁层模型的短步功能；A5 FP8、完整模型精度和长期稳定性仍需分别验收。</p>
 <h2 id="_4">相关文档</h2>
 <ul>

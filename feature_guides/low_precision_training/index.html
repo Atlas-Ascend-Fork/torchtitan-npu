@@ -137,6 +137,8 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#moe-mxfp8">MoE 专家激活 MXFP8 通信</a>
         <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#standard-alltoall">Standard AllToAll 启用方式</a>
+    </li>
     <li class="toctree-l3"><a class="reference internal" href="#deepep">DeepEP 启用方式</a>
     </li>
         </ul>
@@ -442,7 +444,15 @@ attention 等 dense 权重仍使用 FP8。专家在 <code>[E, N, K]</code> 布�
 <p>该功能基于 FSDP2，当前不支持 FSDP1 低精度通信。<code>EFSDP=1</code> 时不发生 all-gather；开启该开关后，post-all-gather 仍会按
 <code>fsdp-prequantize-dtype</code> 量化反分片权重，使单卡与多卡路径保存相同的权重格式。</p>
 <h2 id="moe-mxfp8">MoE 专家激活 MXFP8 通信</h2>
-<p>Python 字段 <code>config.extension.quantization.all_to_all_quant_format</code> 控制 EP token 通信的量化格式，默认 <code>None</code>，关闭通信量化。通信后端由模型 recipe 选择。当前 <code>mxfp8</code> 适用于 CANN DeepEP，Standard AllToAll 暂未接入。</p>
+<p>Python 字段 <code>config.extension.quantization.all_to_all_quant_format</code> 控制 EP token 通信的量化格式，默认 <code>None</code>，关闭通信量化。通信后端由模型 recipe 选择。<code>mxfp8</code> 支持 Standard AllToAll 和 CANN DeepEP。</p>
+<h3 id="standard-alltoall">Standard AllToAll 启用方式</h3>
+<p>使用已选择 Standard AllToAll 的 eager recipe，将 expert parallel degree 设为大于 1，并设置：</p>
+<pre><code class="language-python">config.extension.quantization.enable_quantized_training = True
+config.extension.quantization.recipe = &quot;all_block_fp8&quot;
+config.extension.quantization.all_to_all_quant_format = &quot;mxfp8&quot;
+</code></pre>
+<p>需要单独安装支持 MXFP8 all-to-all 的 <code>torchao_npu</code>，并使用支持 Block MX grouped matmul 的 NPU 和 CANN/HCCL 环境。<code>w13</code>、<code>w2</code> 须使用相同的 E4M3 激活量化配置。converter 自动选择标准后端的 MXFP8 dispatcher，已有的 <code>asc</code> override 可保留。EP=1 时仍走本地路由。</p>
+<p>Dispatch 前向和 combine 反向使用 HCCL 传输 E4M3 数据与 E8M0 scale，专家计算可直接复用收到的量化张量。Combine 前向、dispatch 反向和 router score 交换保持原精度。</p>
 <h3 id="deepep">DeepEP 启用方式</h3>
 <p>例如，基于已选择 DeepEP 和 <code>all_block_fp8</code> 的 DeepSeek-V4 A5 recipe，只设置通信开关。</p>
 <pre><code class="language-python">from torchtitan_npu_recipes.models.deepseek_v4 import deepseek_v4_flash_cpt_4k_a5
@@ -519,7 +529,7 @@ def deepseek_v4_flash_cpt_4k_a5_mxfp8():
 <tr>
 <td><code>all-to-all-quant-format</code></td>
 <td><code>None</code></td>
-<td>EP token 通信量化格式；<code>mxfp8</code> 仅支持 CANN DeepEP，需 <code>enable-quantized-training</code> 与 Block MX 专家配置</td>
+<td>EP token 通信量化格式；<code>mxfp8</code> 支持 Standard AllToAll 和 CANN DeepEP，需 <code>enable-quantized-training</code> 与 Block MX 专家配置</td>
 </tr>
 <tr>
 <td><code>kv-norm-quantization.format</code></td>

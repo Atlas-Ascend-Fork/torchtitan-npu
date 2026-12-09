@@ -180,7 +180,7 @@
                 <h1 id="deepseek-v4-graphtrainer">DeepSeek-V4 GraphTrainer 编译路径适配</h1>
 <p>GraphTrainer 使用 <code>minimal_fx_tracer</code> 将前向、loss 和反向捕获为联合 FX 图，再通过 graph pass 优化。本仓提供配套 TorchTitan v0.4.0 的 DeepSeek-V4（DSV4）A3 和 A5 GraphTrainer recipe。</p>
 <h2 id="_1">启动训练</h2>
-<p>TorchTitan v0.4.0 的配置基类存在实例布局冲突，当前无法启动以下三个 DeepSeek-V4 GraphTrainer 配方。表中列出各配方的定义和默认训练步数。</p>
+<p>下表列出 DeepSeek-V4 GraphTrainer 配方的定义和默认训练步数。</p>
 <table>
 <thead>
 <tr>
@@ -220,7 +220,8 @@
 <p>NPU recipe 通过 <code>disable_passes=["cudagraph_pass"]</code> 禁用 CUDA Graph capture。</p>
 <h2 id="_2">本仓实现</h2>
 <h3 id="_3">配置入口</h3>
-<p>图训练 recipe 复用对应的 Flash 配置，经 <code>to_graph_trainer_config</code> 转换后返回 <code>GraphTrainerEx.Config</code>，模型配置使用 <code>GraphTrainerDeepSeekV4Model.Config</code>。三个示例均选择 <code>mutation-functionalization+npu_auto_overlap</code>。A5 八卡示例默认使用 <code>dsv4-mhc-moe-save</code> 选重策略，其余两个使用 <code>full</code>。</p>
+<p>图训练 recipe 复用对应的 Flash 配置，经 <code>to_graph_trainer_config</code> 转换后返回 <code>GraphTrainerEx.Config</code>。CP=1 时，模型配置使用 <code>GraphTrainerDeepSeekV4Model.Config</code>。三个示例均选择 <code>mutation-functionalization+npu_auto_overlap</code>。A5 八卡示例默认使用 <code>dsv4-mhc-moe-save</code> 选重策略，其余两个使用 <code>full</code>。</p>
+<p>CP&gt;1 时，模型先经 <code>configure_context_parallel</code> 转换，再由 <code>_to_graph_config</code> 选择 <code>GraphTrainerV4DocumentCPModel.Config</code>。该分支默认 <code>enable_passes=False</code>、<code>memory_policy="none"</code>，关闭 EP overlap 和 CUDA Graph capture。文档边界、窗口索引和交换 split 作为动态运行时输入，训练图可跨文档布局复用；静态输入结构变化仍会重新构图。</p>
 <h3 id="_4">模型变体</h3>
 <p><code>GraphTrainerDeepSeekV4Model</code>（<code>model.py</code>）继承 eager 模型，仅在 <code>init_states</code> 外包一层 <code>disable_active_parametrization()</code>：懒初始化 parametrization（如 RoPE 频率缓冲）必须在 FX tracer 记录图之前物化，否则录制到的图不完整。</p>
 <h3 id="_5">并行化</h3>
@@ -253,8 +254,8 @@
 <td>使用 SimpleFSDP 和 EP，TP 受 microbatch token 对齐约束</td>
 </tr>
 <tr>
-<td>Context Parallel</td>
-<td>不支持（DSV4 稀疏注意力编译路径未适配 CP）</td>
+<td>V4 GraphTrainer CP</td>
+<td>BF16 逐文档 CP，要求 TP=PP=1；整网验证范围为连续切分布局</td>
 </tr>
 <tr>
 <td>EP overlap</td>
@@ -262,6 +263,7 @@
 </tr>
 </tbody>
 </table>
+<p>CP1/CP2 的 A3 整网精度对比使用 GA1，并显式开启全量 passes、<code>memory_policy="full"</code> 和 EP overlap，与 CP recipe 的默认配置不同。GA2 已完成关闭 passes、EP1 的小模型 NPU 100 步对比：loss、grad_norm 标量数值通过，部分完整梯度仍超差；未验证 A3 整网默认 passes 与 EP overlap 下的 GA2。</p>
 <h2 id="_7">相关文档</h2>
 <ul>
 <li>上游 GraphTrainer 说明与 EP overlap 用法：<a href="https://github.com/pytorch/torchtitan/blob/main/torchtitan/experiments/graph_trainer/README.md"><code>torchtitan/experiments/graph_trainer/README.md</code></a></li>
