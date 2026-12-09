@@ -11,4 +11,9 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONNOUSERSITE=1
 export CXXFLAGS="${CXXFLAGS:-} -std=c++20"
 export PYTHONPATH="${PWD}${PYTHONPATH:+:${PYTHONPATH}}"
 
-exec "${PYTHON_BIN:-python3.12}" -m pytest -v --tb=short tests/unit_tests
+export PYTHON_BIN="${PYTHON_BIN:-python3.12}"
+
+result=0
+"${PYTHON_BIN}" -m pytest -v --tb=short tests/unit_tests || result=1
+bash experiments/torchao-npu/scripts/run_tests.sh cpu || result=1
+exit "${result}"
