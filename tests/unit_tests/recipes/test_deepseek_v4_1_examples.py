@@ -126,6 +126,9 @@ def test_graph_recipe_preserves_model_owner_selects_pipeline_and_applies_overrid
     # CPU recipe validation exercises factories and conflict detection, not
     # the CANN JIT loader; device execution belongs to NPU smoke/ST.
     example_environment.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    # The CPU mock registers the legacy nine-argument mHC operator, so the
+    # premix factory's schema probe is stubbed here as well.
+    example_environment.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
 
     name = f"graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_{'a5' if a5 else 'a3'}" + ("_multimodal" if multimodal else "")
     config = ConfigLoader().load(["--module", _GRAPH_MODULE, "--config", name])

@@ -19,7 +19,7 @@ from torchtitan_npu.override.common.rope import (
 from torchtitan_npu.override.common.swiglu_group import AscSwiGLU
 from torchtitan_npu.override.common.token_dispatcher import AscDeepEPTokenDispatcher
 from torchtitan_npu.override.deepseek_v4_1.lightning_indexer.ascendc import AscInnerIndexer
-from torchtitan_npu.override.deepseek_v4_1.mhc import AscV41HcPre
+from torchtitan_npu.override.deepseek_v4_1.mhc import AscV41HcPrePremix
 from torchtitan_npu.override.deepseek_v4_1.sparse_attn.ascendc import AscV41SparseAttention
 
 
@@ -85,6 +85,9 @@ def test_rope_entries_are_mutually_exclusive(recipe_config):
 def test_a5_recipe_selects_the_full_fused_stack(recipe_config, monkeypatch):
     """Apply the shipped A5 eager overrides without loading CANN SwiGLU kernels."""
     monkeypatch.setattr("torchtitan_npu.override.common.swiglu_group._ensure_cann_ops_loaded", lambda: None)
+    # The CPU mock registers the legacy nine-argument operator; the premix
+    # factory's schema probe is covered by its own tests and on hardware.
+    monkeypatch.setattr("torchtitan_npu.override.deepseek_v4_1.mhc._require_premix_operator", lambda: None)
     trainer = recipe_config("deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8")
     assert trainer.extension.quantization.enable_quantized_training
     assert trainer.extension.quantization.recipe == "all_block_fp8"
@@ -103,7 +106,8 @@ def test_a5_recipe_selects_the_full_fused_stack(recipe_config, monkeypatch):
     assert type(attention.inner_attention) is AscV41SparseAttention.Config
     assert attention.inner_attention.compress_ratio == attention.compress_ratio
     assert type(attention.indexer.inner_indexer) is AscInnerIndexer.Config
-    assert type(layer.hc_attn_pre) is AscV41HcPre.Config
+    assert type(layer.hc_attn_pre) is AscV41HcPrePremix.Config
+    assert type(layer.hc_ffn_pre) is AscV41HcPrePremix.Config
 
 
 def test_reference_recipe_keeps_the_unfused_multimodal_stack(recipe_config):

@@ -22,6 +22,19 @@ from torchtitan_npu.models.deepseek_v4_1.mhc import HcPost, HcPre
 
 MHC_POST_OVERRIDE = "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_post"
 MHC_SINKHORN_OVERRIDE = "torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn"
+MHC_PREMIX_OVERRIDE = "torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_premix"
+
+
+def _has_premix_backward_v2() -> bool:
+    """Whether this CANN build registers the premix v2 backward.
+
+    The rejection test below exercises the *missing-operator* shape, which only
+    exists on the CPU mock (``conftest`` never fakes
+    ``mhc_pre_sinkhorn_backward_v2``).  A real CANN build legitimately provides
+    it, so the guard must not raise there.
+    """
+    namespace = getattr(torch.ops, "cann_ops_transformer", None)
+    return namespace is not None and getattr(namespace, "mhc_pre_sinkhorn_backward_v2", None) is not None
 
 
 @pytest.fixture(autouse=True)
@@ -153,3 +166,108 @@ class TestMHcAdapters:
         (pre.sum() + post.sum() + comb.sum()).backward()
         (ref_pre.sum() + ref_post.sum() + ref_comb.sum()).backward()
         torch.testing.assert_close(mixes.grad, ref_mixes.grad, rtol=1e-5, atol=1e-7)
+
+    def test_premix_override_applies_when_the_operator_is_available(self, monkeypatch):
+        """The A5 recipe's default entry replaces both HcPre nodes."""
+        from torchtitan_npu.override.deepseek_v4_1 import mhc as fused
+        from torchtitan_npu.override.deepseek_v4_1.mhc import AscV41HcPrePremix
+
+        # The CPU mock carries the legacy nine-argument operator; the factory's
+        # own rejection paths are exercised by the test below.
+        monkeypatch.setattr(fused, "_require_premix_operator", lambda: None)
+
+        cfg = build_model_config("deepseek_v4_1_debugmodel")
+        apply_overrides(OverrideConfig(imports=[MHC_PREMIX_OVERRIDE]), cfg)
+
+        for layer in cfg.layers[:6]:
+            assert isinstance(layer.hc_attn_pre, AscV41HcPrePremix.Config)
+            assert isinstance(layer.hc_ffn_pre, AscV41HcPrePremix.Config)
+
+    @pytest.mark.cpu
+    @pytest.mark.skipif(
+        _has_premix_backward_v2(),
+        reason="CPU-only: simulates a CANN build without "
+        "mhc_pre_sinkhorn_backward_v2, which a real CANN build registers",
+    )
+    def test_premix_override_rejects_older_cann_builds(self, monkeypatch):
+        """A nine-argument schema or a missing v2 backward fails at build time."""
+        from torchtitan_npu.override.deepseek_v4_1 import mhc as fused
+
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: frozenset({"x", "phi"}))
+        cfg = build_model_config("deepseek_v4_1_debugmodel")
+        with pytest.raises(RuntimeError, match="use mhc.asc_sinkhorn"):
+            apply_overrides(OverrideConfig(imports=[MHC_PREMIX_OVERRIDE]), cfg)
+
+        # The unified forward advertises ``pre_mix`` but the v2 backward is absent
+        # on the CPU mock, which is the other rejected build shape.
+        monkeypatch.undo()
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: frozenset({"x", "pre_mix"}))
+        cfg = build_model_config("deepseek_v4_1_debugmodel")
+        with pytest.raises(RuntimeError, match="use mhc.asc_sinkhorn"):
+            apply_overrides(OverrideConfig(imports=[MHC_PREMIX_OVERRIDE]), cfg)
+
+    def test_premix_adapter_probes_hf32_once_at_construction(self, monkeypatch):
+        """``torch.compile`` cannot read the schema per call, so probe at build time."""
+        from torchtitan_npu.override.deepseek_v4_1 import mhc as fused
+
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: frozenset({"x", "pre_mix", "enable_hf32"}))
+        assert fused.AscV41HcPrePremix.Config(dim=8).build()._accepts_hf32 is True
+
+        # The shipped schema leaves HF32 to the dispatch: stay silent.
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: frozenset({"x", "pre_mix"}))
+        assert fused.AscV41HcPrePremix.Config(dim=8).build()._accepts_hf32 is False
+
+        # An unreadable schema must not turn into an unexpected keyword argument.
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: None)
+        assert fused.AscV41HcPrePremix.Config(dim=8).build()._accepts_hf32 is False
+
+    @pytest.mark.parametrize("accepts_hf32", [False, True])
+    def test_premix_adapter_feeds_the_kernel_in_one_call(self, monkeypatch, accepts_hf32):
+        """The fused entry replaces forward outright: mix in, collapse out."""
+        import torch as torch_mod
+
+        from torchtitan_npu.override.deepseek_v4_1 import mhc as fused
+
+        arguments = frozenset({"x", "pre_mix", "enable_hf32"}) if accepts_hf32 else frozenset({"x", "pre_mix"})
+        monkeypatch.setattr(fused, "schema_arguments", lambda op: arguments)
+        monkeypatch.setattr(fused, "allow_hf32", lambda: True)
+
+        reference = HcPre.Config(dim=8).build()
+        with torch.no_grad():
+            for parameter in reference.parameters():
+                torch.nn.init.trunc_normal_(parameter, std=0.02)
+        module = fused.AscV41HcPrePremix.Config(dim=8).build()
+        module.load_state_dict(reference.state_dict())
+
+        tokens, dim, n = 5, 8, module.hc_mult
+        x = torch.randn(tokens, n, dim, dtype=torch.bfloat16)
+        pre_mix = torch.full((tokens, n), 0.25, dtype=torch.float32)
+        # Deliberately different from ``pre_mix`` so a swapped return order shows.
+        kernel_pre = 0.75
+        seen = {}
+
+        def premix_op(x, phi, alpha, bias, hc_mult, num_iters, hc_eps, norm_eps, out_flag, premix, **hf32_kwargs):
+            seen["premix"] = premix
+            seen["out_flag"] = out_flag
+            seen["hf32_kwargs"] = hf32_kwargs
+            pre = torch.full((tokens, n), kernel_pre, dtype=torch.float32)
+            post = torch.ones(tokens, n, dtype=torch.float32)
+            comb = torch.full((tokens, n, n), 1.0 / n, dtype=torch.float32)
+            hin = torch.sum(pre.unsqueeze(-1) * x.float(), dim=-2).to(x.dtype)
+            empty = torch.empty(0)
+            return (hin, post, comb.reshape(tokens, n * n), pre, empty, empty, empty, empty)
+
+        monkeypatch.setattr(torch_mod.ops.cann_ops_transformer, "mhc_pre_sinkhorn", premix_op)
+
+        y, pre, post, comb = module(x, pre_mix)
+
+        assert seen["premix"] is pre_mix
+        assert seen["out_flag"] is True
+        # ``enable_hf32`` is only passed when the installed schema declares it.
+        assert seen["hf32_kwargs"] == ({"enable_hf32": True} if accepts_hf32 else {})
+        # The exported ``pre`` must be the kernel's ``h_pre``, not the input mix.
+        torch.testing.assert_close(pre, torch.full((tokens, n), kernel_pre), rtol=0, atol=0)
+        torch.testing.assert_close(pre_mix, torch.full((tokens, n), 0.25), rtol=0, atol=0)
+        expected_y = torch.sum(torch.full((tokens, n), kernel_pre).unsqueeze(-1) * x.float(), dim=-2).to(x.dtype)
+        torch.testing.assert_close(y, expected_y, rtol=0, atol=0)
+        assert comb.shape == (tokens, n, n)

@@ -287,7 +287,7 @@ def _flash_overrides(
             ]
         )
     if a5 and not qat:
-        result.append("torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn")
+        result.append("torchtitan_npu.override.deepseek_v4_1.mhc.asc_hc_premix")
     dispatcher = "asc_deepep" if moe_comm_backend == "deepep" else "asc"
     result.append(f"torchtitan_npu.override.common.token_dispatcher.{dispatcher}")
     return result

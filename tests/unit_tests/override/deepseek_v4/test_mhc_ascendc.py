@@ -68,7 +68,7 @@ def cpu_mhc(request, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(torch.ops.cann_ops_transformer, "mhc_pre_sinkhorn", op)
             patch.setattr(torch.ops.cann_ops_transformer, "mhc_pre_sinkhorn_backward", backward, raising=False)
-            patch.setattr(ascendc.torch_npu.npu, "aclnn", aclnn)
+            patch.setattr(mhc_ops.torch_npu.npu, "aclnn", aclnn)
             yield SimpleNamespace(
                 op=op,
                 supports_hf32=supports_hf32,

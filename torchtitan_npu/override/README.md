@@ -428,6 +428,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `sparse_attn.asc` | `CompressedSparseInnerAttention2.Config`（精确匹配） | `AscV41SparseAttention.Config` | AscendC attention 前后向；`topk_scores` 作为教师边。该 config 按**自己的 `compress_ratio`** 预计算 attention 与 indexer 的 metadata（每个几何每 microbatch 一次，全层共享同一份 entry），因此没有单独的 metadata 入口；kernel geometry 是该 config 自己的必需字段，由 override 参数一次写入，默认值为 V4.1-Flash 形状。本入口不声明任何量化：量化 selector 的 metadata 属于量化后的 attention backend，它替换本节点并自建 entry（见下文），本入口在那条路径上不生效 |
 | `lightning_indexer.asc` | `InnerIndexer.Config`（精确匹配） | `AscInnerIndexer.Config` | 融合 LI 选分与 SLIKG 反向；它的两条 AI_CPU metadata 由 `sparse_attn.asc` 的几何一并预计算，随同一份 map entry 下发 |
 | `mhc.asc_sinkhorn` | `HcPre.Config`（精确匹配） | `AscV41HcPre.Config` | 仅融合 Sinkhorn，保留调用方的 pre mix |
+| `mhc.asc_hc_premix` | `HcPre.Config`（精确匹配） | `AscV41HcPrePremix.Config` | 单趟完成系数推导、Sinkhorn 与压流：前向走统一算子的 `pre_mix` 路径，反向走 `mhc_pre_sinkhorn_backward_v2` 取回 `gradPremix`。**约束**：`hc_mult=4`、`sinkhorn_iters=20`，`c` 需 128 对齐且取值 [1, 100000]；工厂在 build 前校验算子可用性。与 `mhc.asc_sinkhorn` 同 target，互斥 |
 | `mhc.asc_hc_post` | `HcPost.Config`（精确匹配） | `AscV41HcPost.Config` | `cann_ops_transformer.ops.mhc_post` |
 | `tilelang.tilelang_hc_pre` | `HcPre.Config`（精确匹配） | `TilelangV41HcPre.Config` | 单趟 mHC pre，由 TileKernels Split/Apply 与 `torch_npu.npu_mhc_sinkhorn` 完成 |
 | `tilelang.tilelang_hc_post` | `HcPost.Config`（精确匹配） | `TilelangV41HcPost.Config` | 由外部 TileKernels `mhc_post` 算子完成 mHC post；与 `mhc.asc_hc_post` 同 target，互斥 |
@@ -442,9 +443,12 @@ torchtitan_npu.override.deepseek_v4_1.lightning_indexer.asc
 torchtitan_npu.override.deepseek_v4_1.mhc.asc_sinkhorn
 ```
 
+`mhc.asc_hc_premix` 是 A5 非 QAT 配方的默认 pre 入口；`mhc.asc_sinkhorn` 保留作回退。
+
 `deepseek_v4_1/` 没有 `__init__.py`：导入该 package 不注册任何 V4.1 override，每个入口
-只在 `override.imports` 按完整 `module.function` 列名导入时注册。`mhc` 下的两个入口
-只替换单个阶段，`HcPost` 的 kernel 调用因此要求显式的 `[B, T, D]` 流；`engram` 下的
+只在 `override.imports` 按完整 `module.function` 列名导入时注册。`mhc` 下的
+`asc_sinkhorn` 只替换 Sinkhorn 阶段，`asc_hc_premix` 直接替换整段 pre 前向；
+`HcPost` 的 kernel 调用因此要求显式的 `[B, T, D]` 流；`engram` 下的
 `host_offload` / `host_offload_mxfp8` 两个入口要求 `num_max_tokens_per_rank`，取值需覆盖
 该次运行的最大 batch，`shard_over_efsdp` 只置分片开关、不要求该参数。启用方式见
 [V4.1 独立训练基线](../../torchtitan_npu_recipes/README.md)。
