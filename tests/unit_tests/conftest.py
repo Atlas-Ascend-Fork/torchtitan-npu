@@ -234,6 +234,20 @@ def _fake_cann_ops():
         setattr(ct, fn_name, _make(fn_name))
 
     ct.ops = types.ModuleType("cann_ops_transformer.ops")
+
+    def _mega_moe_forward(x, topk_ids, topk_weights, l1_weights, l2_weights, buffer, **kwargs):
+        return torch.empty_like(x), x.new_empty((len(l1_weights),), dtype=torch.int32)
+
+    ct.mega_moe_module = types.ModuleType("cann_ops_transformer.ops.mc2.mega_moe")
+    ct.mega_moe_module.get_symm_buffer_for_mega_moe = lambda *args, **kwargs: None
+    ct.mega_moe_module.mega_moe = _mega_moe_forward
+    # The MegaMoE op module imports this submodule at module level and the
+    # override's context init calls its two functions.
+    ct.mc2_module = types.ModuleType("cann_ops_transformer.ops.mc2")
+    ct.mc2_module.__path__ = []
+    ct.mc2_module.mega_moe = ct.mega_moe_module
+    ct.ops.mc2 = ct.mc2_module
+
     for fn_name in _FAKE_FUNCTIONS:
         setattr(ct.ops, fn_name, _make(fn_name))
 
@@ -269,6 +283,8 @@ def install():
     recorder = _fake_cann_ops()
     sys.modules["cann_ops_transformer"] = recorder
     sys.modules["cann_ops_transformer.ops"] = recorder.ops
+    sys.modules["cann_ops_transformer.ops.mc2"] = recorder.mc2_module
+    sys.modules["cann_ops_transformer.ops.mc2.mega_moe"] = recorder.mega_moe_module
     sys.modules["cann_ops_transformer.ops.inplace_partial_rotary_mul"] = recorder.inplace_partial_rotary_mul_module
     sys.modules["cann_ops_transformer.ops.mhc_post_backward"] = recorder.mhc_post_backward_module
     ns = torch.ops.cann_ops_transformer

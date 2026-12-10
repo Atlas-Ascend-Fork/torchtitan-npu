@@ -15,6 +15,7 @@ from torchtitan.models.common.moe import RoutedExperts
 from torchtitan_npu.config import OptimizerConfig
 from torchtitan_npu.config.configs import KVNormQuantizationConfig
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+from torchtitan_npu.models.common.moe import dispatcher_capacity
 from torchtitan_npu.models.deepseek_v4 import build_model_config
 from torchtitan_npu.models.deepseek_v4.model import DeepSeekV4Model
 from torchtitan_npu_recipes.models.deepseek_v4 import _A5_PREQUANTIZE_FQNS, _dsv4_optimizer_config, _trainer_config
@@ -130,6 +131,39 @@ def deepseek_v4_flash_43layers_16experts_eager_bf16(
         "torchtitan_npu.override.common.rope.asc_complex",
         "torchtitan_npu.override.common.token_dispatcher.asc",
     ]
+    return config
+
+
+def deepseek_v4_flash_43layers_16experts_mega_moe_bf16(
+    *,
+    num_mtp_layers: int = 0,
+    parallelism: ParallelismConfig | None = None,
+    seq_len: int = 4096,
+    hf_assets_path: str = "/path/to/DeepSeekV4_tokenizer",
+    data_files: str = "tests/assets/c4_test/data.json",
+    per_doc_alignment: int = 128,
+) -> TrainerEx.Config:
+    """Build the 8-rank A3 Flash eager BF16 recipe with fused MegaMoE experts."""
+    config = deepseek_v4_flash_43layers_16experts_eager_bf16(
+        num_mtp_layers=num_mtp_layers,
+        parallelism=parallelism,
+        seq_len=seq_len,
+        hf_assets_path=hf_assets_path,
+        data_files=data_files,
+        per_doc_alignment=per_doc_alignment,
+    )
+    capacity = dispatcher_capacity(
+        num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+        parallelism=config.parallelism,
+    )
+    # MegaMoE replaces the token dispatcher and the expert FFN with one fused op,
+    # so its override entry substitutes ``token_dispatcher.asc``; the two claim
+    # nested config nodes and the override loader rejects enabling them together.
+    dispatcher_override = "torchtitan_npu.override.common.token_dispatcher.asc"
+    config.override.imports = [entry for entry in config.override.imports if entry != dispatcher_override]
+    config.override.imports.append(
+        ("torchtitan_npu.override.common.mega_moe.asc", {"num_max_tokens_per_rank": capacity})
+    )
     return config
 
 

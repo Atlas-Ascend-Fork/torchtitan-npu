@@ -94,6 +94,25 @@ def test_a5_eight_rank_multimodal_qat_recipe(example_environment):
 
 
 @pytest.mark.cpu
+def test_mega_moe_text_recipe_swaps_the_dispatcher_override_for_the_fused_op(example_environment):
+    """MegaMoE does its own dispatch, so its entry replaces the dispatcher override."""
+    config = ConfigLoader().load(
+        [
+            "--module",
+            "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
+            "--config",
+            "deepseek_v4_1_flash_40layers_16experts_text_mega_moe",
+        ]
+    )
+
+    assert (
+        "torchtitan_npu.override.common.mega_moe.asc",
+        {"num_max_tokens_per_rank": 2048},
+    ) in config.override.imports
+    assert "torchtitan_npu.override.common.token_dispatcher.asc" not in config.override.imports
+
+
+@pytest.mark.cpu
 def test_long_context_recipe_uses_document_cp_and_full_recomputation():
     from torchtitan.distributed.activation_remat import FullActivationRematConfig
     from torchtitan.models.common.attention.cp_attention import CPInnerAttention

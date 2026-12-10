@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Precision + compile worker for ``torchtitan_npu::npu_mega_moe`` on Atlas A3.
+"""Precision + compile worker for ``torchtitan_npu::npu_mega_moe``.
 
 Launched by ``test_mega_moe.py`` through ``torch.distributed.run`` with
 ``--nproc_per_node=EP``. Every rank builds the same global stock-layout weights,
@@ -38,7 +38,7 @@ import torch_npu
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_REPO_ROOT))
 
-from torchtitan_npu.ops.ascendc.mega_moe import (  # noqa: E402
+from torchtitan_npu.override.common.mega_moe import (  # noqa: E402
     destroy_mega_moe_context,
     init_mega_moe_context,
 )

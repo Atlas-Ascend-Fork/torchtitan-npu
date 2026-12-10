@@ -10,7 +10,7 @@ the stock weight layouts on EP ranks, compares the forward and every routed and
 shared gradient with a float64 dense reference, and checks that a
 ``torch.compile`` run of the same call matches the eager run.
 
-The worker needs A3. Deterministic execution is enabled before HCCL is created
+Deterministic execution is enabled before HCCL is created
 (``HCCL_DETERMINISTIC``, ``CLOSE_MATMUL_K_SHIFT``) and the worker requires a
 bit-identical repeated forward+backward.
 """

@@ -214,25 +214,33 @@ def test_fake_output_shapes(mega_moe):
     assert counts_single.shape == (1,)
 
 
-def test_platform_probe_does_not_cache_failure(mega_moe, monkeypatch):
-    """A probe without a device must not stick; a later successful probe is cached."""
-    import torch_npu
+def test_non_positive_clamp_raises(mega_moe, monkeypatch):
+    """A non-positive clamp is not a no-op; require None or a positive limit."""
+    captured = {}
 
-    monkeypatch.setattr(mega_moe, "_KFC_PLATFORM", None)
-    probes = []
+    def fake_vendor(x, topk_ids, topk_weights, l1_weights, l2_weights, buffer, **kwargs):
+        captured["clamp"] = kwargs["activation_clamp"]
+        return torch.empty_like(x), x.new_empty((len(l1_weights),), dtype=torch.int32)
 
-    def fake_get_device_name(*args, **kwargs):
-        probes.append(1)
-        if len(probes) == 1:
-            raise RuntimeError("no device selected yet")
-        return "Ascend910B"
+    monkeypatch.setattr(mega_moe._vendor_mega_moe, "mega_moe", fake_vendor)
+    handle = _placeholder_handle(mega_moe)
+    args = (
+        torch.empty(2, 4),
+        torch.zeros(2, 1, dtype=torch.int32),
+        torch.rand(2, 1),
+        torch.empty(2, 2, 6, 4),
+        torch.empty(2, 4, 6),
+        handle,
+        None,
+        None,
+        "swiglu",
+    )
 
-    monkeypatch.setattr(torch_npu.npu, "get_device_name", fake_get_device_name)
-
-    assert mega_moe._detect_kfc_platform() is False
-    assert mega_moe._detect_kfc_platform() is True
-    assert mega_moe._detect_kfc_platform() is True
-    assert len(probes) == 2
+    for clamp in (0.0, -1.0):
+        with pytest.raises(ValueError, match="positive activation_clamp"):
+            mega_moe._npu_mega_moe_impl(*args, clamp)
+    mega_moe._npu_mega_moe_impl(*args, 10.0)
+    assert captured["clamp"] == 10.0
 
 
 @pytest.mark.parametrize("kfc", [True, False])
@@ -256,7 +264,7 @@ def test_forward_weight_orientation_follows_platform(mega_moe, monkeypatch, kfc)
         captured["shared_l2"] = kwargs["shared_l2_weights"]
         return torch.empty_like(x), x.new_empty((num_experts,), dtype=torch.int32)
 
-    monkeypatch.setattr(mega_moe, "_detect_kfc_platform", lambda: kfc)
+    monkeypatch.setattr(mega_moe, "is_ascend910", lambda: kfc)
     monkeypatch.setattr(mega_moe._vendor_mega_moe, "mega_moe", fake_vendor)
 
     mega_moe._npu_mega_moe_impl(
@@ -300,6 +308,59 @@ def test_unsupported_activation_raises(mega_moe):
             None,
             None,
             "gelu",
+            None,
+        )
+
+
+def test_routed_weight_dimension_mismatch_raises(mega_moe):
+    """Routed l1/l2 must describe the same FFN dimensions."""
+    handle = _placeholder_handle(mega_moe)
+    x = torch.empty(2, 4)
+    topk_ids = torch.zeros(2, 1, dtype=torch.int32)
+    topk_weights = torch.rand(2, 1)
+
+    with pytest.raises(ValueError, match="Routed l1/l2 weights must have compatible dimensions"):
+        mega_moe._npu_mega_moe_impl(
+            x,
+            topk_ids,
+            topk_weights,
+            torch.empty(2, 2, 6, 4),  # (E, 2, F, D)
+            torch.empty(2, 4, 12),  # (E, D, F) with F=12 != routed 6
+            handle,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("shared_l1_shape", "shared_l2_shape", "message"),
+    [
+        ((2, 6, 8), (8, 6), "routed l1"),  # model dim differs: 8 vs routed 4
+        ((2, 12, 4), (4, 12), "routed l1"),  # intermediate differs: 12 vs routed 6
+        ((2, 6, 4), (4, 12), "routed l2"),  # l2 intermediate differs: 12 vs routed 6
+    ],
+    ids=["model", "intermediate", "shared-l2"],
+)
+def test_shared_expert_dimension_mismatch_raises(mega_moe, shared_l1_shape, shared_l2_shape, message):
+    """Shared l1/l2 must be shape-compatible with the routed weights."""
+    handle = _placeholder_handle(mega_moe)
+    x = torch.empty(2, 4)
+    topk_ids = torch.zeros(2, 1, dtype=torch.int32)
+    topk_weights = torch.rand(2, 1)
+
+    with pytest.raises(ValueError, match=f"Shared and {message} weights must have compatible dimensions"):
+        mega_moe._npu_mega_moe_impl(
+            x,
+            topk_ids,
+            topk_weights,
+            torch.empty(2, 2, 6, 4),  # (E, 2, F, D)
+            torch.empty(2, 4, 6),  # (E, D, F)
+            handle,
+            torch.empty(shared_l1_shape),
+            torch.empty(shared_l2_shape),
+            None,
             None,
         )
 
@@ -418,164 +479,6 @@ def test_opcheck_schema_fake_autograd(mega_moe, monkeypatch):
         test_utils=["test_schema", "test_faketensor", "test_autograd_registration"],
     )
     assert set(results.values()) == {"SUCCESS"}
-
-
-def test_init_requires_ep_group(mega_moe):
-    with pytest.raises(ValueError, match="EP process group"):
-        mega_moe.init_mega_moe_context(
-            None,
-            num_experts=2,
-            num_topk=1,
-            hidden=4,
-            intermediate_hidden=2,
-            num_max_tokens_per_rank=8,
-        )
-
-
-def test_init_rejects_single_rank_ep_group(mega_moe, monkeypatch):
-    """The vendor rejects EP=1, so init refuses a one-rank group."""
-    _patch_init_environment(mega_moe, monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
-    monkeypatch.setattr(mega_moe.dist, "get_process_group_ranks", lambda group: [0])
-
-    with pytest.raises(ValueError, match="at least 2 ranks"):
-        _init_context(mega_moe)
-
-
-def test_init_rejects_experts_not_divisible_by_ep_size(mega_moe, monkeypatch):
-    """The backward splits routing counts by EP size; reject a bad count up front."""
-    _patch_init_environment(mega_moe, monkeypatch, kfc=False, vendor_factory=lambda *args, **kwargs: "unused")
-
-    with pytest.raises(ValueError, match="divisible by the EP group size"):
-        mega_moe.init_mega_moe_context(
-            _FakeEpProcessGroup(),
-            num_experts=7,
-            num_topk=2,
-            hidden=16,
-            intermediate_hidden=8,
-            num_max_tokens_per_rank=32,
-        )
-
-
-class _FakeHcclBackend:
-    def get_hccl_comm_name(self, rank: int) -> str:
-        return f"fake-comm-{rank}"
-
-
-class _FakeEpProcessGroup:
-    group_name = "fake-ep"
-
-    def _get_backend(self, device):
-        return _FakeHcclBackend()
-
-
-def _patch_init_environment(mega_moe, monkeypatch, *, kfc: bool, vendor_factory):
-    """Fake distributed init and vendor buffer creation for ``init_mega_moe_context``."""
-    monkeypatch.setattr(mega_moe, "_CONTEXT", None)
-    monkeypatch.setattr(mega_moe.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(mega_moe.dist, "get_rank", lambda group=None: 0)
-    monkeypatch.setattr(mega_moe.dist, "get_process_group_ranks", lambda group: [0, 1])
-    monkeypatch.setattr(mega_moe, "_detect_kfc_platform", lambda: kfc)
-    monkeypatch.setattr(mega_moe, "_hccl_buffer_size_mb", lambda **kwargs: 200)
-    created_groups = []
-    destroyed_groups = []
-
-    def fake_new_group(**kwargs):
-        group = _FakeEpProcessGroup()
-        created_groups.append((group, kwargs))
-        return group
-
-    monkeypatch.setattr(mega_moe.dist, "new_group", fake_new_group)
-    monkeypatch.setattr(mega_moe.dist, "destroy_process_group", destroyed_groups.append)
-    monkeypatch.setattr(mega_moe._vendor_mega_moe, "get_symm_buffer_for_mega_moe", vendor_factory)
-    return created_groups, destroyed_groups
-
-
-def _init_context(mega_moe):
-    return mega_moe.init_mega_moe_context(
-        _FakeEpProcessGroup(),
-        num_experts=8,
-        num_topk=2,
-        hidden=16,
-        intermediate_hidden=8,
-        num_max_tokens_per_rank=32,
-    )
-
-
-def test_init_mega_moe_context_creates_kfc_buffer_and_rejects_repeat(mega_moe, monkeypatch):
-    vendor_calls = []
-
-    def vendor_factory(group, **kwargs):
-        vendor_calls.append(kwargs)
-        return "fake-symm-buffer"
-
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega_moe, monkeypatch, kfc=True, vendor_factory=vendor_factory
-    )
-
-    handle = _init_context(mega_moe)
-    assert handle.sym_buffer == "fake-symm-buffer"
-    assert isinstance(handle.ep_group, _FakeEpProcessGroup)
-    assert len(created_groups) == 1
-    _, group_kwargs = created_groups[0]
-    # A2/A3 (KFC) borrow the HCCL communicator buffer, so the dedicated group
-    # carries the explicit window size.
-    assert group_kwargs["pg_options"].hccl_config == {"hccl_buffer_size": 200}
-    assert vendor_calls[0]["num_experts"] == 8
-    assert mega_moe.mega_moe_context_initialized()
-
-    with pytest.raises(RuntimeError, match="already initialized"):
-        _init_context(mega_moe)
-    assert not destroyed_groups
-
-
-def test_destroy_mega_moe_context_releases_buffer_and_group(mega_moe, monkeypatch):
-    destroyed = []
-
-    class _FakeBuffer:
-        def destroy(self):
-            destroyed.append(1)
-
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega_moe, monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: _FakeBuffer()
-    )
-
-    _init_context(mega_moe)
-    assert mega_moe.mega_moe_context_initialized()
-
-    mega_moe.destroy_mega_moe_context()
-    assert destroyed == [1]
-    assert len(destroyed_groups) == 1
-    assert not mega_moe.mega_moe_context_initialized()
-
-    # Idempotent: the buffer and group are not released twice.
-    mega_moe.destroy_mega_moe_context()
-    assert destroyed == [1]
-    assert len(destroyed_groups) == 1
-
-
-def test_init_mega_moe_context_non_kfc_skips_buffer_options(mega_moe, monkeypatch):
-    created_groups, _ = _patch_init_environment(
-        mega_moe, monkeypatch, kfc=False, vendor_factory=lambda group, **kwargs: "fake-symm-buffer"
-    )
-
-    _init_context(mega_moe)
-    _, group_kwargs = created_groups[0]
-    assert "pg_options" not in group_kwargs
-
-
-def test_init_mega_moe_context_destroys_group_on_failure(mega_moe, monkeypatch):
-    def vendor_factory(group, **kwargs):
-        raise RuntimeError("vendor buffer failure")
-
-    created_groups, destroyed_groups = _patch_init_environment(
-        mega_moe, monkeypatch, kfc=True, vendor_factory=vendor_factory
-    )
-
-    with pytest.raises(RuntimeError, match="vendor buffer failure"):
-        _init_context(mega_moe)
-    assert len(destroyed_groups) == 1
-    assert destroyed_groups[0] is created_groups[0][0]
-    assert not mega_moe.mega_moe_context_initialized()
 
 
 @pytest.mark.parametrize("clamp", [0.0, 10.0])

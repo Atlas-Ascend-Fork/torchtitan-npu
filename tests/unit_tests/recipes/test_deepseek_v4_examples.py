@@ -48,6 +48,7 @@ def _load(name, *, recipe_module=None):
         "deepseek_v4_flash_43layers_16experts_eager_bf16",
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
+        "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
         "deepseek_v4_flash_1p_2k",
     }:
         return ConfigLoader().load(["--module", "torchtitan_npu_recipes.tests.models.deepseek_v4", "--config", name])
@@ -65,6 +66,7 @@ def test_reduced_dsv4_recipe_surface_contains_only_verified_entries():
         "deepseek_v4_flash_43layers_16experts_eager_fp8",
         "deepseek_v4_flash_43layers_16experts_eager_fp8_qat",
         "deepseek_v4_flash_43layers_16experts_local_compile_bf16_a5",
+        "deepseek_v4_flash_43layers_16experts_mega_moe_bf16",
         "deepseek_v4_flash_1p_2k",
     }
 
@@ -137,6 +139,17 @@ def test_eager_fp8_recipe_ep1_keeps_base_dispatcher_without_deepep_override():
         assert not isinstance(dispatcher, DeepEPTokenDispatcher.Config)
     assert "torchtitan_npu.override.common.token_dispatcher.asc" in config.override.imports
     assert "torchtitan_npu.override.common.token_dispatcher.asc_deepep" not in config.override.imports
+
+
+def test_mega_moe_recipe_swaps_the_dispatcher_override_for_the_fused_op():
+    """MegaMoE does its own dispatch, so its entry replaces the dispatcher override."""
+    config = _load("deepseek_v4_flash_43layers_16experts_mega_moe_bf16")
+
+    assert (
+        "torchtitan_npu.override.common.mega_moe.asc",
+        {"num_max_tokens_per_rank": 4096},
+    ) in config.override.imports
+    assert "torchtitan_npu.override.common.token_dispatcher.asc" not in config.override.imports
 
 
 def test_eager_fp8_qat_recipe_only_adds_mxfp4_qat():

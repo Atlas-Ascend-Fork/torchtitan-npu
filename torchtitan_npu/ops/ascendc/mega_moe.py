@@ -5,13 +5,7 @@
 
 """MegaMoE (A16W16) custom op with an analytic backward."""
 
-__all__ = [
-    "MegaMoeSymmBufferHandle",
-    "destroy_mega_moe_context",
-    "get_mega_moe_context",
-    "init_mega_moe_context",
-    "mega_moe_context_initialized",
-]
+__all__ = ["MegaMoeSymmBufferHandle"]
 
 from dataclasses import dataclass
 from typing import Any
@@ -28,6 +22,8 @@ from torch._library.opaque_object import (
     register_custom_class,  # pyrefly: ignore [missing-module-attribute]
 )
 from torch.distributed._functional_collectives import all_to_all_single as _functional_all_to_all_single
+
+from torchtitan_npu.patches.torch_npu.device import is_ascend910
 
 from .moe_re_routing import npu_moe_re_routing
 from .moe_token_unpermute import npu_moe_token_unpermute
@@ -70,188 +66,6 @@ register_custom_class(
 )
 
 
-_CONTEXT: MegaMoeSymmBufferHandle | None = None
-
-# ``None`` until a probe succeeds. A failed probe must not be cached: early
-# calls may run before device selection, and the platform cannot change later.
-_KFC_PLATFORM: bool | None = None
-
-
-def _detect_kfc_platform() -> bool:
-    """Whether the device uses the MegaMoE KFC backend (``Ascend910*``); ``False`` on a host without a device.
-
-    The platform does not change during a run, so a successful probe is cached:
-    the forward queries it on every fused op call. A probe that fails because
-    no device is ready yet returns ``False`` without caching, so a later call
-    after device selection still detects the real platform.
-    """
-    global _KFC_PLATFORM
-    if _KFC_PLATFORM is None:
-        try:
-            _KFC_PLATFORM = "Ascend910" in torch_npu.npu.get_device_name()
-        except (AttributeError, TypeError, RuntimeError):
-            return False
-    return _KFC_PLATFORM
-
-
-def _hccl_buffer_size_mb(
-    *,
-    ep_world_size: int,
-    num_experts: int,
-    num_topk: int,
-    hidden: int,
-    intermediate_hidden: int,
-    num_max_tokens_per_rank: int,
-    max_recv_token_num: int,
-) -> int:
-    """Required CCL window in megabytes for the A16W16 path."""
-    from cann_ops_transformer.ops.mc2.mega_moe.mega_moe import _get_mega_moe_ccl_buffer_size
-
-    required_mb = _get_mega_moe_ccl_buffer_size(
-        ep_world_size=ep_world_size,
-        moe_expert_num=num_experts,
-        num_max_tokens_per_rank=num_max_tokens_per_rank,
-        num_topk=num_topk,
-        hidden=hidden,
-        intermediate_hidden=intermediate_hidden,
-        max_recv_token_num=max_recv_token_num,
-        dispatch_quant_mode=0,
-        dispatch_quant_out_dtype=None,
-        combine_quant_mode=0,
-        comm_alg="",
-        combine_comm_mode=0,
-        topk_weights_type=0,
-        server_num=0,
-    )
-    return max(int(required_mb), 1)
-
-
-def init_mega_moe_context(
-    ep_group,
-    *,
-    num_experts: int,
-    num_topk: int,
-    hidden: int,
-    intermediate_hidden: int,
-    num_max_tokens_per_rank: int,
-    max_recv_token_num: int = 0,
-) -> MegaMoeSymmBufferHandle:
-    """Create the process-wide handle: dedicated HCCL group, ``SymmBuffer`` and ``ep_group``.
-
-    The vendor allows a single ``get_symm_buffer_for_mega_moe`` call per process,
-    so a second call raises; use :func:`get_mega_moe_context` afterwards and
-    :func:`destroy_mega_moe_context` to release it.
-    """
-    global _CONTEXT
-
-    # ``None`` would silently resolve to the world group below.
-    if ep_group is None:
-        raise ValueError("init_mega_moe_context requires an EP process group; got None.")
-
-    if not dist.is_initialized():
-        raise RuntimeError("init_mega_moe_context requires torch.distributed to be initialized")
-
-    if _CONTEXT is not None:
-        raise RuntimeError(
-            "npu_mega_moe context is already initialized in this process; "
-            "call get_mega_moe_context() instead of init_mega_moe_context()"
-        )
-
-    # Warm the EP communicator so the first backward does not initialize HCCL
-    # inside the autograd engine. Done before any MegaMoE resource exists, so a
-    # failure here leaves nothing half-built.
-    ep_group._get_backend(torch.device("npu")).get_hccl_comm_name(dist.get_rank(ep_group))
-
-    ranks = tuple(dist.get_process_group_ranks(ep_group))
-    # The fused kernel rejects EP=1 (A3 accepts {2, 4, 8, ...}; A5 requires >= 2).
-    if len(ranks) < 2:
-        raise ValueError(f"MegaMoE requires an EP group with at least 2 ranks, got {len(ranks)}.")
-    # Every rank owns one contiguous slice of the experts; the backward splits
-    # routing counts into ``(ep_size, num_local_experts)`` and would fail in a
-    # deep ``view`` if the counts do not divide evenly.
-    if num_experts % len(ranks) != 0:
-        raise ValueError(f"num_experts ({num_experts}) must be divisible by the EP group size ({len(ranks)}).")
-
-    group_kwargs: dict[str, Any] = {
-        "ranks": list(ranks),
-        "backend": "hccl",
-        "group_desc": "asc_mega_moe",
-        "use_local_synchronization": True,
-    }
-    # A2/A3 use the KFC backend, which borrows HCCL's communicator buffer, so
-    # the group needs an explicit size; other products allocate their own window.
-    if _detect_kfc_platform():
-        options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
-        options.hccl_config = {
-            "hccl_buffer_size": _hccl_buffer_size_mb(
-                ep_world_size=len(ranks),
-                num_experts=num_experts,
-                num_topk=num_topk,
-                hidden=hidden,
-                intermediate_hidden=intermediate_hidden,
-                num_max_tokens_per_rank=num_max_tokens_per_rank,
-                max_recv_token_num=max_recv_token_num,
-            )
-        }
-        group_kwargs["pg_options"] = options
-    mega_group: Any = dist.new_group(**group_kwargs)
-    try:
-        # SymmBuffer reads the comm name with init_comm=False, so materialize it here.
-        mega_group._get_backend(torch.device("npu")).get_hccl_comm_name(dist.get_rank(mega_group))
-        sym_buffer = _vendor_mega_moe.get_symm_buffer_for_mega_moe(
-            mega_group,
-            num_experts=num_experts,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            num_topk=num_topk,
-            hidden=hidden,
-            intermediate_hidden=intermediate_hidden,
-            max_recv_token_num=max_recv_token_num,
-            dispatch_quant_mode=0,
-            dispatch_quant_out_dtype=None,
-        )
-    except BaseException:
-        # No buffer depends on ``mega_group`` yet; release its communicator so a
-        # retry in this process can create a fresh one.
-        dist.destroy_process_group(mega_group)
-        raise
-
-    _CONTEXT = MegaMoeSymmBufferHandle(sym_buffer=sym_buffer, ep_group=ep_group, mega_group=mega_group)
-    return _CONTEXT
-
-
-def mega_moe_context_initialized() -> bool:
-    """Whether this process already created the singleton MegaMoE handle."""
-    return _CONTEXT is not None
-
-
-def destroy_mega_moe_context() -> None:
-    """Release the process-wide handle: the vendor ``SymmBuffer`` and its dedicated HCCL group.
-
-    Idempotent. The caller's EP group passed to :func:`init_mega_moe_context` is
-    not touched. Whether the vendor allows re-initialization afterwards depends
-    on it releasing its communicator context in ``SymmBuffer.destroy()``.
-    """
-    global _CONTEXT
-    if _CONTEXT is None:
-        return
-    handle = _CONTEXT
-    _CONTEXT = None
-    try:
-        handle.sym_buffer.destroy()
-    finally:
-        dist.destroy_process_group(handle.mega_group)
-
-
-def get_mega_moe_context() -> MegaMoeSymmBufferHandle:
-    """Return the handle injected at wiring time, or raise if wiring has not run."""
-    if _CONTEXT is None:
-        raise RuntimeError(
-            "npu_mega_moe context is not initialized; call init_mega_moe_context() "
-            "from the model wiring hook before the first forward"
-        )
-    return _CONTEXT
-
-
 def _expert_weight_list(weights: torch.Tensor, name: str) -> list[torch.Tensor]:
     """Convert a 2D single-expert or 3D stacked weight tensor to the vendor's list."""
     if weights.dim() == 2:
@@ -267,7 +81,7 @@ def _validate_stock_weight_forms(
     shared_l1_weights: torch.Tensor | None,
     shared_l2_weights: torch.Tensor | None,
 ) -> None:
-    """Reject mixed stacked/single forms before the backward assumes one of them."""
+    """Reject mixed stacked/single forms and incompatible routed/shared shapes."""
     routed_stacked = l1_weights.dim() == 4 and l1_weights.size(1) == 2 and l2_weights.dim() == 3
     routed_single = l1_weights.dim() == 3 and l1_weights.size(0) == 2 and l2_weights.dim() == 2
     routed_form_ok = (routed_stacked and l1_weights.size(0) == l2_weights.size(0)) or routed_single
@@ -275,6 +89,11 @@ def _validate_stock_weight_forms(
         raise ValueError(
             "Routed weights must be both stacked (E, 2, F, D)/(E, D, F) with the same E, or both "
             f"one expert (2, F, D)/(D, F); got {tuple(l1_weights.shape)} and {tuple(l2_weights.shape)}."
+        )
+    if l2_weights.size(-1) != l1_weights.size(-2) or l2_weights.size(-2) != l1_weights.size(-1):
+        raise ValueError(
+            "Routed l1/l2 weights must have compatible dimensions; "
+            f"got {tuple(l1_weights.shape)} and {tuple(l2_weights.shape)}."
         )
 
     if shared_l1_weights is None and shared_l2_weights is None:
@@ -290,6 +109,16 @@ def _validate_stock_weight_forms(
             "Shared weights must be both one expert (2, F, D)/(D, F) or both stacked "
             f"(S, 2, F, D)/(S, D, F) with the same S; got {tuple(shared_l1_weights.shape)} and "
             f"{tuple(shared_l2_weights.shape)}."
+        )
+    if shared_l1_weights.size(-1) != l1_weights.size(-1) or shared_l1_weights.size(-2) != l1_weights.size(-2):
+        raise ValueError(
+            "Shared and routed l1 weights must have compatible dimensions; "
+            f"got {tuple(shared_l1_weights.shape)} and {tuple(l1_weights.shape)}."
+        )
+    if shared_l2_weights.size(-1) != l2_weights.size(-1) or shared_l2_weights.size(-2) != l2_weights.size(-2):
+        raise ValueError(
+            "Shared and routed l2 weights must have compatible dimensions; "
+            f"got {tuple(shared_l2_weights.shape)} and {tuple(l2_weights.shape)}."
         )
 
 
@@ -322,12 +151,16 @@ def _npu_mega_moe_impl(
         activation = "swiglu"
     if activation != "swiglu":
         raise ValueError(f"npu_mega_moe currently supports activation='swiglu' only, got {activation!r}")
+    if activation_clamp is not None and activation_clamp <= 0.0:
+        raise ValueError(
+            f"npu_mega_moe requires a positive activation_clamp (or None for no clamp); got {activation_clamp}."
+        )
     _validate_stock_weight_forms(l1_weights, l2_weights, shared_l1_weights, shared_l2_weights)
     # The gate/up projection axis flattens the same way on every platform; the
     # down weights keep their stock shape.
     l1_gate_up = l1_weights.flatten(-3, -2)
     shared_l1_gate_up = None if shared_l1_weights is None else shared_l1_weights.flatten(-3, -2)
-    if _detect_kfc_platform():
+    if is_ascend910():
         # A2/A3 take the contiguous vendor ``(..., in, out)`` orientation; other
         # platforms consume the stock orientation directly.
         l1_gate_up = l1_gate_up.transpose(-1, -2).contiguous()

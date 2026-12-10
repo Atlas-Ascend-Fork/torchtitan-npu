@@ -73,6 +73,8 @@ torchtitan_npu/override/
 ├── a3_workaround.py
 ├── common/
 │   ├── __init__.py
+│   ├── fp32_master_adamw.py
+│   ├── mega_moe.py
 │   ├── optimizer.py
 │   ├── rms_norm.py
 │   ├── rope.py
@@ -267,6 +269,7 @@ config.checkpointer.extensions.verify_hash_manifest = True
 | `rope.asc_half_rotation` | `HalfRotation.Config`（精确匹配） | `AscHalfRotation.Config` | 使用 half 模式的 `torch_npu.npu_rotary_mul` 处理 external half-width cos/sin 表（拼接为整宽后一次旋转）；V4.1 视觉侧 RoPE 使用 |
 | `token_dispatcher.asc` | `AllToAllTokenDispatcher.Config` | `AscAllToAllTokenDispatcher.Config` | 使用 `torch_npu.npu_moe_token_permute` `npu_moe_token_unpermute` 融合 MoE dispatch/combine |
 | `token_dispatcher.asc_deepep` | `DeepEPTokenDispatcher.Config` | `AscDeepEPTokenDispatcher.Config` | 使用 `cann_ops_transformer.ElasticBuffer` 实现训练路径的 MoE DeepEP dispatch/combine；当前要求 `expert_parallel_degree > 1` |
+| `mega_moe.asc` | `MoE.Config` | `MegaMoE.Config` | 将 routed + shared experts 的 dispatch、专家 FFN 与 combine 融合为一次 `torchtitan_npu::npu_mega_moe` 调用；需要 `num_max_tokens_per_rank`，要求 `expert_parallel_degree > 1` 且 `tensor_parallel_degree == 1` |
 | `swiglu_group.asc` | `SwiGLU.Config`（`fqns=["*.feed_forward.routed_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成路由专家的 SwiGLU 激活 |
 | `swiglu_group.asc_shared_experts` | `SwiGLU.Config`（`fqns=["*.feed_forward.shared_experts.activation_fn"]`） | `AscSwiGLU.Config` | 使用 `cann_ops_nn.swiglu_group` 完成共享专家的 SwiGLU 激活 |
 
@@ -298,6 +301,69 @@ CANN 实现位于 `common/swiglu_group/ascendc.py`。
 --override torchtitan_npu.override.common.swiglu_group.asc \
   --override torchtitan_npu.override.common.swiglu_group.asc_shared_experts
 ```
+
+### Common MegaMoE
+
+入口为 `torchtitan_npu.override.common.mega_moe.asc`，target 为 `MoE.Config`。它把
+routed experts 与 shared experts 的 token dispatch、专家 FFN 和 combine 合并为一次
+`torchtitan_npu::npu_mega_moe` 融合调用；router 仍执行原配置，用于
+`tokens_per_expert_E` 统计和负载均衡。工厂需要 `num_max_tokens_per_rank`（每个 rank
+在一次 forward 中的最大输入 token 数，即 `local_batch_size * seq_len / CP / TP`），
+用于确定 vendor `SymmBuffer` 容量。在 Python recipe 中启用：
+
+```python
+from torchtitan_npu.models.common.moe import dispatcher_capacity
+
+config.override.imports.append(
+    (
+        "torchtitan_npu.override.common.mega_moe.asc",
+        {
+            "num_max_tokens_per_rank": dispatcher_capacity(
+                num_tokens=config.training.num_tokens_per_microbatch_per_dp_rank,
+                parallelism=config.parallelism,
+            )
+        },
+    )
+)
+```
+
+约束与行为：
+
+- 要求 `expert_parallel_degree > 1`、`tensor_parallel_degree == 1`，且
+  `num_experts` 能被 EP 整除。
+- 仅支持原生专家投影：路由专家的 `w13`/`w2` 必须是 `GroupedLinear`，共享专家的
+  `w13`/`w2` 必须是普通 `Linear`（含 `ColumnParallelLinear`/`RowParallelLinear`）且
+  `bias=False`。LoRA、低精度量化 converter 生成的子类会把额外参数或计算放在 fused op
+  不会执行的 forward 里，`asc` 直接报错。
+- 共享专家只支持单个，其模型维度和中间维度都必须与路由专家一致
+  （`shared.w13.in_features == routed.w13.in_features` 且
+  `shared.w13.out_features == routed.w13.out_features`）。
+- 共享专家的输入/输出布局必须与路由专家一致：融合算子用路由专家的输入计算共享专家
+  FFN，并在两者的边界重分布之前求和，因此共享专家不能声明不同的输入或输出布局。
+- A3 与 A5 均支持，但 forward 与 backward 使用不同的 EP 通信组：forward 的融合
+  算子始终使用初始化时新建的专有 HCCL 通信组和新的 vendor `SymmBuffer`；
+  backward 的通信使用最初分配给 token dispatcher 的默认 EP 组。两种平台的差异
+  只在该新建组的通信窗口来源：A2/A3 走 KFC 后端，使用专有组的 CCL buffer，因此
+  创建组时需要用 `hccl_buffer_size` 手动计算并指定容量；A5 走 channel 后端，由
+  vendor 在 `SymmBuffer` 内自行分配通信窗口。
+- 与 `token_dispatcher.*`、`swiglu_group.*` 互斥：融合算子自己完成 dispatch、SwiGLU
+  和 combine，而这些入口作用于 `MoE.Config` 的子节点，override 装载器会拒绝祖先与
+  后代节点同时被替换。
+- 专家权重保持原生布局：routed `GroupedLinear.w13` 为 `(E, 2, F, D)`、`w2` 为
+  `(E, D, F)`；shared `Linear.w13` 为 `(2, F, D)`、`w2` 为 `(D, F)`。因此初始化、
+  EP/FSDP 分片和 checkpoint 与普通 MoE 完全一致，无需额外 hook。
+  `torchtitan_npu::npu_mega_moe` 直接接受这些原生布局：权重方向按平台处理，A2/A3
+  在 forward 内为 vendor 算子构造 `(..., in, out)` 的 contiguous 权重，其余平台
+  直接使用原生布局；backward 的全部 GEMM 和权重梯度都直接在原生布局上计算，不再
+  保存转置副本，也就没有额外的权重常驻内存。
+- 融合调用声明为 `torch_remat` 的 `recompute=False` region：forward 构造的 vendor
+  权重副本和融合调用整体在重算时跳过（重算会重放 dispatch all-to-all），其 saved
+  tensors 在 backward 保留。
+
+参考配方：`torchtitan_npu_recipes/tests/models/deepseek_v4.py` 的
+`deepseek_v4_flash_43layers_16experts_mega_moe_bf16`，以及
+`torchtitan_npu_recipes/tests/models/deepseek_v4_1.py` 的
+`deepseek_v4_1_flash_40layers_16experts_text_mega_moe`。
 
 ### Virtual Optimizer 与 checkpoint
 

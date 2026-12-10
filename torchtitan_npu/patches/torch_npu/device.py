@@ -13,9 +13,9 @@ depend on ``patches`` (it does so for several upstream shims), while ``override`
 reached from below.
 """
 
-import torch_npu
+__all__ = ["is_a5", "is_ascend910"]
 
-__all__ = ["is_a5"]
+import torch_npu
 
 
 def is_a5() -> bool:
@@ -28,3 +28,24 @@ def is_a5() -> bool:
         return torch_npu.npu.get_device_name().startswith("Ascend950")
     except (AttributeError, TypeError, RuntimeError):
         return False
+
+
+# ``None`` until a probe succeeds.
+_IS_ASCEND910: bool | None = None
+
+
+def is_ascend910() -> bool:
+    """Whether the current device is an Ascend910 (A2/A3) part.
+
+    A successful probe is cached for the process, and once a probe succeeds the
+    device family cannot change. A probe that fails before device selection
+    answers ``False`` without caching, so a later call does not freeze
+    "not Ascend910" and still detects the real device.
+    """
+    global _IS_ASCEND910
+    if _IS_ASCEND910 is None:
+        try:
+            _IS_ASCEND910 = "Ascend910" in torch_npu.npu.get_device_name()
+        except (AttributeError, TypeError, RuntimeError):
+            return False
+    return _IS_ASCEND910
