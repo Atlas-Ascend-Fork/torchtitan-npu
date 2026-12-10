@@ -37,6 +37,7 @@ class OverrideDefinitions:
     check_resume: bool = False
     verify_ema_checkpoint: bool = False
     check_resume_state: bool = False
+    required_env: tuple[str, ...] = ()
     required_checkpoint_keys: tuple[str, ...] = ()
     require_indexer_audit: bool = False
     skip_reason: str | None = None

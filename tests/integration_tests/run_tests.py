@@ -83,9 +83,16 @@ def build_engram_hf_test_list():
     return build()
 
 
-# torchtitan-npu override: register the DeepSeek-V4 and V4.1 NPU suites.
+def build_last_words_test_list():
+    from tests.integration_tests.last_words import build_last_words_test_list as build
+
+    return build()
+
+
+# torchtitan-npu override: register the NPU suites.
 _TEST_SUITES_FUNCTION = {
     "a5": build_a5_test_list,
+    "torchft_last_words": build_last_words_test_list,
     "models": build_models_test_list,
     "deepseek_cp": build_deepseek_cp_test_list,
     "deepseek_v4": build_deepseek_v4_test_list,
@@ -618,6 +625,14 @@ def _filter_tests(
             continue
         if args.ngpu < test_flavor.ngpu:
             skipped_ngpu.append(test_flavor)
+            continue
+        env = {**os.environ, **(test_flavor.env_vars or {})}
+        missing = [name for name in test_flavor.required_env if not env.get(name)]
+        if missing:
+            message = f"{test_flavor.test_name} requires {', '.join(missing)}"
+            if args.test_name != "all":
+                raise ValueError(message)
+            log_print(f"Skipping {message}")
             continue
         runnable.append(test_flavor)
     return runnable, skipped_ngpu

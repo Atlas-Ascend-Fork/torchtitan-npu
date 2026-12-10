@@ -53,6 +53,10 @@ CONFIG=deepseek_v4_1_debugmodel_multimodal NGPU=1 \
 
 命令打印配置后退出。检查 `hf_assets_path` 指向所选资产目录；需要启动训练时，去掉 `--print-config`。
 
+## DeepSeek-V4 Flash 的 TorchFT 故障保存
+
+DeepSeek-V4 Flash 的同步 TorchFT 作业可在 Python recipe 中开启遗言保存。启动 Lighthouse、遗言 service 和各 replica 的步骤见[TorchFT 遗言指南](../feature_guides/torchft_last_words.md#启动方式)。
+
 ## 集成和数值验证
 
 集成测试入口及用例定义见[集成测试指南](../../tests/integration_tests/README.md)。训练组合的验证状态以实际执行结果为准；按[数值验证要求](../developer_guides/numerical_alignment.md)比较固定 checkpoint 下未截断的 loss 与 grad_norm。

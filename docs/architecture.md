@@ -71,6 +71,8 @@ TorchFT 通过现有 FT recipe 按需导入 `torchtitan_npu.extensions.torchtita
 
 该绑定针对上游 FT 构造函数运行时读取的 engine 符号；上游 FT 构造函数不使用普通 Trainer 的 `engine_cls`。它不替换已被 dataclass 捕获的 `.Config`，其他模块不得再次直接替换该目标。现有 recipe 名称和模块路径不变。
 
+遗言 worker 在训练进程内维护心跳和安全边界，独立 service 为一次故障选择一个完整健康 replica 保存。部署入口和恢复约束见[TorchFT 遗言保存](feature_guides/torchft_last_words.md)。
+
 ## 目标子层
 
 ### patches

@@ -21,6 +21,8 @@
 
 TorchFT engine 的按需激活、唯一 owner 和顺序见[架构说明](docs/architecture.md#torchft-engine)，不得新增第二个直接绑定入口。
 
+TorchFT 遗言 service 与 worker 归入 TorchFT extension。训练由节点上的 torchrun 启动，外部调度器管理作业生命周期。
+
 ## 上游与验证
 
 `requirements.txt` 声明 torchtitan 版本，`.ci/setup_torchtitan.sh` 从该版本推导对应 tag。更新版本时同步核对 patch 目标、接口和测试。

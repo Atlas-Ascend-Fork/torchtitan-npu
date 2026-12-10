@@ -318,15 +318,15 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
     engine.forward_backward = forward_backward
     engine.optim_step = Mock(return_value=torch.tensor(1.0))
 
-    trainer = SimpleNamespace(
-        engine=engine,
-        recovery=Mock(),
-        metrics_processor=Mock(should_log=Mock(return_value=False)),
-        gradient_accumulation_steps=2,
-        num_pp_microbatches=1,
-    )
+    trainer = module.FaultTolerantTrainerEx.__new__(module.FaultTolerantTrainerEx)
+    trainer.engine = engine
+    trainer.recovery = Mock()
+    trainer.last_words = None
+    trainer.metrics_processor = Mock(should_log=Mock(return_value=False))
+    trainer.gradient_accumulation_steps = 2
+    trainer.num_pp_microbatches = 1
 
-    module.FaultTolerantTrainerEx._train_step(trainer, iter(microbatches))
+    trainer._train_step(iter(microbatches))
 
     assert len(observed) == 1
     groups, loss_tokens, routing_tokens = observed[0]
@@ -346,7 +346,7 @@ def test_ft_train_step_consumes_collated_valid_tokens(monkeypatch):
     monkeypatch.setattr(module.dist_utils, "dist_max", lambda value, *_: value.item())
     monkeypatch.setattr(module, "collect_aux_loss_metrics", lambda _: {"aux_loss": 0.25})
     engine.optim_step.side_effect = lambda: trainer.metrics_processor.log.assert_not_called() or torch.tensor(1.0)
-    module.FaultTolerantTrainerEx._train_step(trainer, iter(microbatches))
+    trainer._train_step(iter(microbatches))
     assert observed[1][1:] == ([10, 6], [14, 10])
     trainer.metrics_processor.reset.assert_called_once()
     log_args = trainer.metrics_processor.log.call_args

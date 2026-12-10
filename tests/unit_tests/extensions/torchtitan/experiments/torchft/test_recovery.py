@@ -57,7 +57,9 @@ def test_reset_failed_iteration_clears_cached_fsdp_gradients(monkeypatch):
             unsharded.grad = torch.ones(1)
             self.fsdp_param = object.__new__(FSDPParam)
             self.fsdp_param._unsharded_param = unsharded
-            self.state = SimpleNamespace(_fsdp_param_groups=[SimpleNamespace(fsdp_params=[self.fsdp_param])])
+            self.state = SimpleNamespace(
+                _is_root=True, _fsdp_param_groups=[SimpleNamespace(fsdp_params=[self.fsdp_param])]
+            )
             self.reset_count = 0
 
         def _get_fsdp_state(self):

@@ -30,7 +30,9 @@ if TYPE_CHECKING:
 def reset_failed_iteration(model_parts):
     """Call only after device recovery, before starting another attempt."""
     for model in model_parts:
-        if isinstance(model, FSDPModule):
+        # FSDP sets the root flag on its first forward, before initializing
+        # communication state. Untouched model parts have no work to reset.
+        if isinstance(model, FSDPModule) and model._get_fsdp_state()._is_root is not None:
             model.reset_iter_state()
         for parameter in model.parameters():
             parameter.grad = None

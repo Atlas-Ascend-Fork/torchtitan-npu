@@ -26,8 +26,22 @@ class TorchFTOptimizersContainerEx(TorchFTOptimizersContainer):
     class Config(TorchFTOptimizersContainer.Config):
         pass
 
+    def __init__(self, config, *, model_parts, enable_cuda_graph=False):
+        super().__init__(config, model_parts=model_parts, enable_cuda_graph=enable_cuda_graph)
+        self.on_last_words_update: Callable[[], None] | None = None
+        # Install before TrainingEngine registers model pre-hooks that mutate MoE bias.
+        self._vote_hook = self.register_step_pre_hook(self._authorize_last_words_update)
+
+    def _authorize_last_words_update(self, optimizer, args, kwargs) -> None:
+        if self.on_last_words_update is not None:
+            if not self._transaction_manager.should_commit():
+                raise RuntimeError("TorchFT rejected an uncommitted attempt")
+            self.on_last_words_update()
+
     def configure_fault_tolerance(self, ft_manager) -> None:
         super().configure_fault_tolerance(ft_manager)
+        if not ft_manager.last_words_enabled:
+            self._vote_hook.remove()
         self.hccl_recovery = ft_manager.process_group.recovery
         self._transaction_manager = ft_manager.manager
         self._transaction_manager.optimizer_recovery = OptimizerRecovery(self.optimizers)
@@ -42,7 +56,7 @@ class TorchFTOptimizersContainerEx(TorchFTOptimizersContainer):
     ) -> float | None:
         if closure is not None:
             raise ValueError("TorchFT optimizer does not support closures")
-        if not self._transaction_manager.should_commit():
+        if self.on_last_words_update is None and not self._transaction_manager.should_commit():
             return None
         self.hccl_recovery.apply_optimizer(self._step_optimizers)
 
@@ -54,6 +68,8 @@ class TorchFTOptimizersContainerEx(TorchFTOptimizersContainer):
 
 class TorchFTOptimEx(TorchFTOptim):
     """Use upstream non-finite rejection with synchronous NPU quorum."""
+
+    optimizers: TorchFTOptimizersContainerEx  # pyrefly: ignore [bad-override]
 
     @dataclass(kw_only=True, slots=True)
     class Config(TorchFTOptim.Config):

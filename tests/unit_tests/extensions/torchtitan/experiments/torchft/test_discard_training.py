@@ -106,13 +106,12 @@ def test_completed_rejected_step_clears_transient_auxiliary_state(monkeypatch, c
         max_consecutive_recoveries=3,
         reset_auxiliary_state=auxiliary_reset,
     )
-    trainer = SimpleNamespace(
-        engine=engine,
-        recovery=recovery,
-        metrics_processor=Mock(should_log=Mock(return_value=True)),
-        gradient_accumulation_steps=1,
-        num_pp_microbatches=1,
-    )
+    trainer = FaultTolerantTrainerEx.__new__(FaultTolerantTrainerEx)
+    trainer.engine = engine
+    trainer.recovery = recovery
+    trainer.last_words = None
+    trainer.metrics_processor = Mock(should_log=Mock(return_value=True))
+    trainer.gradient_accumulation_steps = trainer.num_pp_microbatches = 1
 
     def optimizer_attempt(*args, **kwargs):
         engine.optim.lr_schedulers.step()
@@ -120,7 +119,7 @@ def test_completed_rejected_step_clears_transient_auxiliary_state(monkeypatch, c
 
     engine.optim.step.side_effect = optimizer_attempt
     recovery.run_step(
-        lambda iterator: FaultTolerantTrainerEx._train_step(trainer, iterator),
+        trainer._train_step,
         iter([SimpleNamespace(loss_token_counts=torch.tensor(1), routing_token_counts=torch.tensor(1))]),
     )
     assert engine.num_completed_steps == 15
@@ -139,7 +138,7 @@ def test_completed_rejected_step_clears_transient_auxiliary_state(monkeypatch, c
         trainer.metrics_processor.log.side_effect = error
         with pytest.raises(RuntimeError, match="finalized step requires restarting") as raised:
             recovery.run_step(
-                lambda iterator: FaultTolerantTrainerEx._train_step(trainer, iterator),
+                trainer._train_step,
                 iter([SimpleNamespace(loss_token_counts=torch.tensor(1), routing_token_counts=torch.tensor(1))]),
             )
         assert raised.value.__cause__ is error

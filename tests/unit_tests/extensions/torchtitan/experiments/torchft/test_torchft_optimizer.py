@@ -7,8 +7,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from torchtitan.components.optim import AdamW
+import torch.distributed.checkpoint as dcp
+from torchtitan.components.checkpointer import LR_SCHEDULER, OPTIMIZER
+from torchtitan.components.optim import AdamW, LRSchedulersContainer
 
+from torchtitan_npu.extensions.torchtitan.experiments.torchft.last_words.checkpoint import LastWordsCheckpointManager
 from torchtitan_npu.extensions.torchtitan.experiments.torchft.optimizer import (
     TorchFTOptimEx,
     TorchFTOptimizersContainerEx,
@@ -16,14 +19,16 @@ from torchtitan_npu.extensions.torchtitan.experiments.torchft.optimizer import (
 from torchtitan_npu.extensions.torchtitan.experiments.torchft.process_group import ProcessGroupHCCLEx
 
 
-def make_optimizer(accepted):
+def make_optimizer(accepted, *, last_words=False):
     model = torch.nn.Linear(1, 1, bias=False)
     with torch.no_grad():
         model.weight.fill_(1.0)
     manager = Mock()
     manager._pg = ProcessGroupHCCLEx(recovery_timeout=timedelta(seconds=1))
     manager.should_commit.return_value = accepted
-    ft = SimpleNamespace(manager=manager, process_group=manager._pg, use_async_quorum=False)
+    ft = SimpleNamespace(
+        manager=manager, process_group=manager._pg, use_async_quorum=False, last_words_enabled=last_words
+    )
     config = TorchFTOptimizersContainerEx.Config(
         optimizers=[
             AdamW.Config(
@@ -77,6 +82,58 @@ def test_accepted_step_updates_parameter_once_and_advances_scheduler_once(monkey
     manager.should_commit.assert_called_once_with()
     manager._begin_step.assert_called_once_with()
     torch.testing.assert_close(model.weight, torch.tensor([[0.9]]))
+
+
+def test_last_words_authorizes_update_before_model_hooks(monkeypatch):
+    model, optimizer, manager = make_optimizer(True, last_words=True)
+    monkeypatch.setattr("torch_npu.npu.current_stream", lambda: Mock(synchronize=Mock()))
+    events = []
+    manager.should_commit.side_effect = lambda: events.append("vote") or True
+    optimizer.register_step_pre_hook(lambda *_: events.append("model-hook"))
+    optimizer.on_last_words_update = lambda: events.append("updating")
+    optimizer.zero_grad()
+    model(torch.ones(1, 1)).sum().backward()
+    optimizer.step()
+
+    assert events == ["vote", "updating", "model-hook"]
+    torch.testing.assert_close(model.weight, torch.tensor([[0.9]]))
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-cache"])
+def test_periodic_checkpoint_restores_decayed_lr_before_next_update(tmp_path, legacy):
+    def checkpointer():
+        model, optimizer, _ = make_optimizer(True)
+        schedule = LRSchedulersContainer(optimizer, lambda epoch: 0.5**epoch)
+        optimizer.init_cache_state_dict()
+        return LastWordsCheckpointManager(
+            LastWordsCheckpointManager.Config(folder=str(tmp_path), interval=1, keep_latest_k=0),
+            model_parts=[model],
+            optimizers=optimizer,
+            lr_schedulers=schedule,
+            ema=None,
+            extra_states={},
+            sd_adapter=None,
+        )
+
+    writer = checkpointer()
+    writer.states[OPTIMIZER].optimizers[0].step()
+    writer.states[LR_SCHEDULER].step()
+    checkpoint = tmp_path / "step-1"
+    if legacy:
+        dcp.save(writer._flattened_model_states_sd(), checkpoint_id=checkpoint)
+    else:
+        assert writer.save(1)
+    writer.close()
+
+    raw = {OPTIMIZER: {"param_groups.weight.lr": 0.0}}
+    dcp.load(raw, checkpoint_id=checkpoint)
+    assert raw[OPTIMIZER]["param_groups.weight.lr"] == (0.1 if legacy else 0.05)
+
+    reader = checkpointer()
+    assert reader.load()
+    assert reader.states[OPTIMIZER].optimizers[0].param_groups[0]["lr"] == 0.05
+    assert reader.states[LR_SCHEDULER].state_dict() == {"last_epoch": 1}
+    reader.close()
 
 
 def test_rejected_step_skips_optimizer_and_preserves_upstream_scheduler_advancement():

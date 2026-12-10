@@ -34,8 +34,9 @@ def _torchft_flash_config(
     # Check the optional dependency before importing upstream TorchFT modules.
     import_module("torchtitan_npu.extensions.torchtitan.experiments.torchft")
 
-    from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
-
+    from torchtitan_npu.extensions.torchtitan.experiments.torchft.last_words.checkpoint import (
+        LastWordsCheckpointManager,
+    )
     from torchtitan_npu.extensions.torchtitan.experiments.torchft.optimizer import (
         TorchFTOptimEx,
         TorchFTOptimizersContainerEx,
@@ -49,9 +50,9 @@ def _torchft_flash_config(
 
     values = config_values(base, FaultTolerantTrainerEx.Config)
     checkpointer = (
-        TorchFTCheckpointManager.Config()
+        LastWordsCheckpointManager.Config()
         if base.checkpointer is None
-        else TorchFTCheckpointManager.Config(**config_values(base.checkpointer, TorchFTCheckpointManager.Config))
+        else LastWordsCheckpointManager.Config(**config_values(base.checkpointer, LastWordsCheckpointManager.Config))
     )
     checkpointer.enable_ft_dataloader_checkpoints = True
     values["checkpointer"] = checkpointer
