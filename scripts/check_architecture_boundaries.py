@@ -18,7 +18,8 @@ PACKAGE_ROOT = "torchtitan_npu"
 LAYER_NAMES = frozenset({"extensions", "models", "ops", "override", "patches"})
 FORBIDDEN_TARGETS = {
     "extensions": frozenset({"models", "ops", "override"}),
-    "patches": frozenset({"extensions"}),
+    "ops": frozenset({"override"}),
+    "patches": frozenset({"extensions", "override"}),
 }
 
 
@@ -43,21 +44,52 @@ def _layer_for_path(path: Path) -> str | None:
     return parts[start + 1] if len(parts) > start + 1 and parts[start + 1] in LAYER_NAMES else None
 
 
-def _imported_modules(tree: ast.AST) -> set[str]:
+def _package_parts_for_path(path: Path, root: Path | None = None) -> tuple[str, ...]:
+    if root is not None:
+        try:
+            return path.parent.relative_to(root).parts
+        except ValueError:
+            pass
+    parts = path.parent.parts
+    try:
+        start = parts.index(PACKAGE_ROOT)
+    except ValueError:
+        return ()
+    return parts[start:]
+
+
+def _imported_modules(tree: ast.AST, package_parts: tuple[str, ...] = ()) -> set[str]:
+    """Collect imported module names, resolving ``from torchtitan_npu import <layer>`` and relative imports."""
     modules: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            modules.add(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                up = node.level - 1
+                if up > len(package_parts):
+                    continue
+                base_parts = list(package_parts[: len(package_parts) - up])
+                if node.module:
+                    base_parts.extend(node.module.split("."))
+                base = ".".join(base_parts)
+            else:
+                base = node.module or ""
+            if not base:
+                continue
+            if base == PACKAGE_ROOT:
+                modules.update(f"{base}.{alias.name}" for alias in node.names if alias.name != "*")
+            else:
+                modules.add(base)
     return modules
 
 
-def _modules_for_file(path: Path) -> set[str]:
+def _modules_for_file(path: Path, root: Path | None = None) -> set[str]:
     """Extract imports with AST, falling back for newer syntax on older Python."""
     source = path.read_text(encoding="utf-8")
+    package_parts = _package_parts_for_path(path, root)
     try:
-        return _imported_modules(ast.parse(source, filename=str(path)))
+        return _imported_modules(ast.parse(source, filename=str(path)), package_parts=package_parts)
     except SyntaxError:
         # Local environments can be older than the repository Python target.
         # Ruff and Pyrefly remain responsible for reporting syntax errors.
@@ -79,7 +111,7 @@ def collect_edges(root: Path) -> set[ImportEdge]:
             continue
         relative = path.relative_to(root).as_posix()
         source = relative
-        for module in _modules_for_file(path):
+        for module in _modules_for_file(path, root):
             parts = module.split(".")
             if len(parts) < 2 or parts[0] != PACKAGE_ROOT or parts[1] not in LAYER_NAMES:
                 continue

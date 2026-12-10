@@ -11,8 +11,11 @@ from typing import Any
 import torch
 import torch.library
 
-from torchtitan_npu.override import _IS_A5
+from torchtitan_npu.patches.torch_npu.device import is_a5
 
+# Snapshot once at import time (matching the prior override._IS_A5 behavior);
+# the target NPU device must be visible before importing torchtitan_npu.
+_IS_A5 = is_a5()
 _DISPATCH_KEY = "PrivateUse1"
 
 cann_ops_nn: Any = None
