@@ -17,6 +17,7 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from torchtitan.config import Configurable, OverrideConfig, TrainingConfig, apply_overrides
 from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_tracer, run_traced
+from torchtitan.models.common.linear import Linear
 
 from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import (
     HostSparseOptimizersContainer,
@@ -115,8 +116,14 @@ def offload_engram(monkeypatch, request):
             hidden_size=8,
             memory_dim=128,
             num_branches=4,
+            wkv=Linear.Config(
+                in_features=128,
+                out_features=40,
+                bias=False,
+                inplace_wgrad_accum=False,
+                param_init={"weight": partial(torch.nn.init.normal_, std=0.02)},
+            ),
             param_init={
-                "wkv": partial(torch.nn.init.normal_, std=0.02),
                 "q_weight": torch.nn.init.ones_,
                 "k_weight": torch.nn.init.ones_,
             },

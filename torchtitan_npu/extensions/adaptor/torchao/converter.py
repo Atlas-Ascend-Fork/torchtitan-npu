@@ -152,7 +152,6 @@ def apply_quantization_converter(
     model_config: BaseModel.Config | None,
     quantization_config: QuantizationExtensionConfig,
     *,
-    model_compile_enabled: bool,
     override_config=None,
 ) -> BaseModel.Config:
     """Apply the selected TorchAO-NPU recipe to an existing BF16 model config."""
@@ -178,7 +177,6 @@ def apply_quantization_converter(
         dst_type_max=quantization_config.dst_type_max,
         enable_fsdp_prequantize=quantization_config.enable_fsdp_prequantize,
         fsdp_prequantize_dtype=quantization_config.fsdp_prequantize_dtype,
-        model_compile_enabled=model_compile_enabled,
         li_quantization=quantization_config.li_quantization,
         kv_norm_quantization=quantization_config.kv_norm_quantization,
         fsdp_prequantize_fqns=quantization_config.fsdp_prequantize_fqns,

@@ -9,6 +9,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch.nn as nn
+from torchtitan.models.common.linear import Linear
 
 from .core import Engram, EngramContextGate
 from .host import HostEngramTable
@@ -17,8 +18,8 @@ if TYPE_CHECKING:
     from .. import EngramArgs
 
 _ENGRAM_TABLE_INIT = {"weight": partial(nn.init.normal_, std=1.0)}
+_ENGRAM_WKV_INIT = {"weight": partial(nn.init.trunc_normal_, std=0.02)}
 _ENGRAM_GATE_INIT = {
-    "wkv": partial(nn.init.trunc_normal_, std=0.02),
     "q_weight": nn.init.ones_,
     "k_weight": nn.init.ones_,
 }
@@ -135,6 +136,13 @@ def _make_engram_configs(
                 memory_dim=memory_dim,
                 num_branches=hc_mult,
                 norm_eps=engram.norm_eps,
+                wkv=Linear.Config(
+                    in_features=memory_dim,
+                    out_features=hidden_size * (hc_mult + 1),
+                    bias=False,
+                    inplace_wgrad_accum=False,
+                    param_init=_ENGRAM_WKV_INIT,
+                ),
                 param_init=_ENGRAM_GATE_INIT,
             ),
         )

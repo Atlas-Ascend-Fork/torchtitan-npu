@@ -249,10 +249,6 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     configure_model_compile()
 
     # Traceable reorder opt-in for the compiled run (see the override module).
-    from torchtitan_npu.override.common.token_dispatcher import (
-        configure_dispatchers_for_compile,
-    )
-
     # Force-load-balanced MoE routing (round-robin) keeps the all_to_all split
     # sizes constant (T*K/E per rank on every step), so inductor can trace the
     # whole dispatcher inline with fullgraph=True. With data-dependent routing
@@ -261,13 +257,24 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
     # the dispatcher's dispatch/combine must instead run eagerly outside the
     # graph (fullgraph=False). aot_eager replays the aten ops verbatim and always
     # keeps fullgraph=True.
-    # TODO(compile): Restore force-balanced detection when model compile is
-    # re-enabled. Upstream v0.4.0 removed --debug.moe-force-load-balance and the
-    # router hook; the replacement is RoundRobinTokenChoiceTopKRouter, which the
-    # V4/V4.1 recipes must select explicitly. Until then treat routing as
-    # data-dependent for inductor.
-    force_balanced_moe = False
-    fullgraph = compile_config.backend != "inductor" or force_balanced_moe
+    from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
+
+    from torchtitan_npu.override.common.token_dispatcher import (
+        configure_dispatchers_for_compile,
+    )
+
+    from .moe import RoundRobinDeepSeekV41Router
+
+    blocks = list(model.layers.children())
+    routers = [
+        router
+        for block in blocks
+        if (router := getattr(getattr(block, "feed_forward", None), "router", None)) is not None
+    ]
+    force_balanced_moe = bool(routers) and all(
+        isinstance(router, (RoundRobinDeepSeekV41Router, RoundRobinTokenChoiceTopKRouter)) for router in routers
+    )
+    fullgraph = (compile_config.backend != "inductor" or force_balanced_moe) and compile_config.fullgraph
     configure_dispatchers_for_compile(
         model, eager_all_to_all=compile_config.backend == "inductor" and not force_balanced_moe
     )
@@ -277,22 +284,16 @@ def _apply_compile_v4_1(model, *, compile_config: ModelCompileConfig) -> None:
         # Skip the unbacked-SymInt runtime assertions (Eq(u32+..., T*K))
         # that inductor derives from the tracing run's expert distribution.
         setattr(torch._inductor.config, "do_not_emit_runtime_assertions", True)  # noqa: B010
-        if not force_balanced_moe:
-            # The MoE communication (all_to_all_single with data-dependent
-            # splits) runs eagerly: wrap the NPU dispatcher's dispatch/combine
-            # so dynamo treats them as opaque and graph-breaks around them.
-            # aot_eager keeps fullgraph=True and needs no wrapping.
-            from torchtitan_npu.override.common.token_dispatcher import AscAllToAllTokenDispatcher
 
-            AscAllToAllTokenDispatcher.dispatch = torch._dynamo.disable(recursive=True)(
-                AscAllToAllTokenDispatcher.dispatch
-            )
-            AscAllToAllTokenDispatcher.combine = torch._dynamo.disable(recursive=True)(
-                AscAllToAllTokenDispatcher.combine
-            )
+    from torchtitan_npu.patches.torch_npu.device import is_a5
 
-    for layer_id, transformer_block in model.layers.named_children():
-        transformer_block.compile(backend=compile_config.backend, fullgraph=fullgraph, dynamic=False)
+    ascendc = compile_config.backend == "inductor" and is_a5()
+    for block in blocks:
+        # Fusing the Engram and mHC backward reductions on A5 needs a 58.75 GiB workspace at 8K tokens.
+        options = None
+        if ascendc and getattr(block, "engram", None) is not None:
+            options = {"max_fusion_size": 1, "realize_opcount_threshold": 1, "realize_reads_threshold": 1}
+        block.compile(backend=compile_config.backend, fullgraph=fullgraph, dynamic=False, options=options)
 
     logger.info(
         f"Compiling each V4.1 TransformerBlock with torch.compile "

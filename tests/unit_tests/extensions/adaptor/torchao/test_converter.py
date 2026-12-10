@@ -164,7 +164,6 @@ def test_recipe_converters_select_filters_for_model_type(
         enable_mxfp4_qat=False,
         dst_type_max=0.0,
         enable_fsdp_prequantize=False,
-        model_compile_enabled=False,
         # The sparse-attention replacement is sized from the stack's single geometry.
         model_config=SimpleNamespace(
             layers=[SimpleNamespace(attention=_v41_attention())],
@@ -191,7 +190,6 @@ def test_v41_li_quantization_alone_is_refused(converter_module):
             enable_mxfp4_qat=False,
             dst_type_max=0.0,
             enable_fsdp_prequantize=False,
-            model_compile_enabled=False,
             li_quantization="mxfp4",
         )
 
@@ -209,7 +207,6 @@ def test_sparse_attention_component_triggers_on_real_v41_filters(converter_modul
     component = instantiate_component_for_model_and_name(converter_module.ModelType.V4_1, "sparse_attention")
     ctx = RecipeContext(
         model_type=converter_module.ModelType.V4_1,
-        model_compile_enabled=False,
         enable_sparse_attention_quantization=True,
         fsdp_prequantize_dtype="fp8",
     )
@@ -323,7 +320,6 @@ def test_recipe_converters_reject_unknown_model_type(converter_module):
             enable_mxfp4_qat=False,
             dst_type_max=0.0,
             enable_fsdp_prequantize=False,
-            model_compile_enabled=False,
         )
 
 
@@ -349,7 +345,6 @@ def test_apply_quantization_converter_passes_model_type(converter_module, monkey
     converted = converter_module.apply_quantization_converter(
         model_config,
         quantization_config,
-        model_compile_enabled=False,
     )
 
     assert converted is model_config
@@ -419,7 +414,6 @@ def test_v41_recipe_couples_source_compressor_and_sparse_attention(converter_mod
             enable_sparse_attention_quantization=enabled,
             recipe="all_mxfp8",
         ),
-        model_compile_enabled=False,
     )
 
     for layer in converted.layers:
@@ -491,7 +485,6 @@ def test_v41_teacher_pair_survives_each_supported_switch_combination(
             li_quantization="mxfp4" if li_enabled else None,
             recipe="all_mxfp8",
         ),
-        model_compile_enabled=False,
     )
     apply_overrides(
         OverrideConfig(
@@ -527,7 +520,6 @@ def test_v41_recipe_rejects_non_mxfp4_lightning_indexer(converter_module, li_qua
             enable_mxfp4_qat=False,
             dst_type_max=0.0,
             enable_fsdp_prequantize=False,
-            model_compile_enabled=False,
             li_quantization=li_quantization,
         )
 
@@ -547,7 +539,6 @@ def test_converted_v41_compressor_quantizes_post_rope_and_preserves_gradients(co
             enable_sparse_attention_quantization=True,
             recipe="all_mxfp8",
         ),
-        model_compile_enabled=False,
     )
     layer_id = _source_compressor_layer(reference_spec, ratio)
     with torch.random.fork_rng(devices=[]):
@@ -671,7 +662,6 @@ def test_apply_quantization_converter_groups_converter_logs_across_layers(conver
                     fqns=[".attention.kv_norm", ".attention.compressor.norm"],
                 ),
             ),
-            model_compile_enabled=False,
         )
 
     info_records = [

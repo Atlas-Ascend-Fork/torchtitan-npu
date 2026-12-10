@@ -5,7 +5,11 @@
 
 """DeepSeek-V4 BF16 indexer using the packed LI/SLIKG kernel pair."""
 
+from contextlib import suppress
 from dataclasses import dataclass
+
+with suppress(ImportError):
+    import cann_ops_transformer  # noqa: F401  (registers the fused operators)
 
 import torch
 
@@ -40,6 +44,32 @@ def sort_indices_and_scores(
     return indices, scores.gather(-1, order)
 
 
+# Keep the vendor backward as an external call in A5 Inductor graphs. Its
+# multi-output ABI must not be folded into a generated elementwise kernel.
+_indexer_ops: torch.library.Library | None = None
+
+
+def _resolve_compiled_grad():
+    global _indexer_ops
+    if not _IS_A5:
+        return None
+    vendor_packet = getattr(torch.ops.cann_ops_transformer, "sparse_lightning_indexer_kl_loss_grad", None)
+    if not isinstance(vendor_packet, torch._ops.OpOverloadPacket):
+        return None
+    existing = getattr(torch.ops.torchtitan_npu, "sparse_indexer_kl_grad", None)
+    if isinstance(existing, torch._ops.OpOverloadPacket):
+        return existing
+    vendor_grad = vendor_packet.default
+    _indexer_ops = torch.library.Library("torchtitan_npu", "FRAGMENT")
+    _indexer_ops.define("sparse_indexer_kl_grad(" + str(vendor_grad._schema).split("(", 1)[1])
+    _indexer_ops.impl("sparse_indexer_kl_grad", vendor_grad, "CompositeExplicitAutograd")
+    _indexer_ops.impl("sparse_indexer_kl_grad", vendor_grad, "Meta")
+    return torch.ops.torchtitan_npu.sparse_indexer_kl_grad
+
+
+_compiled_grad = _resolve_compiled_grad()
+
+
 class _LightningIndexerTND(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, w, topk, attention_metadata, options):  # pyrefly: ignore [bad-override]
@@ -64,7 +94,12 @@ class _LightningIndexerTND(torch.autograd.Function):
         metadata = ctx.attention_metadata.aicpu_metadata.lightning_indexer.bwd
         if metadata is None:
             raise ValueError("the fused selector needs the entry's backward metadata")
-        dq, dk, dw, _ = torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad(
+        grad_op = (
+            _compiled_grad
+            if _compiled_grad is not None and torch.compiler.is_compiling()
+            else torch.ops.cann_ops_transformer.sparse_lightning_indexer_kl_loss_grad
+        )
+        dq, dk, dw, _ = grad_op(
             q=q,
             k=k,
             w=w,

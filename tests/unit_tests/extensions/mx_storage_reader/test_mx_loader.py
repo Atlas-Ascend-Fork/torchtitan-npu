@@ -48,24 +48,31 @@ def cpu_npu_boundary(monkeypatch):
     def anti_quant(qdata, scale, *, axis, dst_type, src_type):
         calls.append((qdata.shape, scale.shape, axis, dst_type, src_type))
         if qdata.dtype == torch.uint8:
-            lut = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+            lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
             values = lut[torch.stack((qdata & 15, qdata >> 4), dim=-1).long()].flatten(-2)
         else:
             values = qdata.float()
         scales = torch.exp2(scale.flatten(-2).float() - 127).repeat_interleave(32, -1)
-        return values * scales[..., :values.shape[-1]]
+        return values * scales[..., : values.shape[-1]]
 
     event = SimpleNamespace(record=lambda stream: None, synchronize=lambda: None)
     stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
     device_module = SimpleNamespace(
-        Stream=lambda **kw: stream, Event=lambda: event,
-        current_stream=lambda device: stream, stream=lambda stream: nullcontext(),
+        Stream=lambda **kw: stream,
+        Event=lambda: event,
+        current_stream=lambda device: stream,
+        stream=lambda stream: nullcontext(),
     )
     monkeypatch.setattr(torch, "get_device_module", lambda device: device_module)
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
-    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(
-        float4_e2m1fn_x2=object(), npu_anti_mx_quant=anti_quant,
-    ))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        SimpleNamespace(
+            float4_e2m1fn_x2=object(),
+            npu_anti_mx_quant=anti_quant,
+        ),
+    )
     return calls
 
 
@@ -75,9 +82,13 @@ class SlicePlanner(DefaultLoadPlanner):
 
     def create_local_plan(self):
         region = ChunkStorageMetadata(torch.Size((0, 7)), torch.Size((2, 89)))
-        return LoadPlan(create_read_items_for_chunk_list(
-            "linear.weight", self.metadata.state_dict_metadata["linear.weight"], [region],
-        ))
+        return LoadPlan(
+            create_read_items_for_chunk_list(
+                "linear.weight",
+                self.metadata.state_dict_metadata["linear.weight"],
+                [region],
+            )
+        )
 
 
 @pytest.mark.parametrize("fp4", [False, True], ids=["mxfp8", "mxfp4"])
@@ -89,12 +100,18 @@ def test_dcp_load_sharded_mx_weights(reader_module, cpu_npu_boundary, tmp_path, 
     scale = torch.tensor([[126, 127, 128], [129, 128, 127]], dtype=torch.uint8).view(scale_dtype)
     split = 16 if fp4 else 32
     for i, (start, end) in enumerate(((0, split), (split, 2 * split), (2 * split, qdata.shape[-1]))):
-        save_file({"linear.weight": qdata[:, start:end].contiguous()}, tmp_path / f"weight-{i}.safetensors",
-                  metadata={CUSTOM_METADATA_KEY: json.dumps({"linear.weight": {SAVED_OFFSETS_KEY: [0, start]}})})
+        save_file(
+            {"linear.weight": qdata[:, start:end].contiguous()},
+            tmp_path / f"weight-{i}.safetensors",
+            metadata={CUSTOM_METADATA_KEY: json.dumps({"linear.weight": {SAVED_OFFSETS_KEY: [0, start]}})},
+        )
     for i, (start, end) in enumerate(((0, 1), (1, 3))):
-        save_file({"linear.scale": scale[:, start:end].contiguous()}, tmp_path / f"scale-{i}.safetensors",
-                  metadata={CUSTOM_METADATA_KEY: json.dumps({"linear.scale": {SAVED_OFFSETS_KEY: [0, start]}})})
-    save_file({"norm.weight": torch.tensor([1., 2.])}, tmp_path / "norm.safetensors")
+        save_file(
+            {"linear.scale": scale[:, start:end].contiguous()},
+            tmp_path / f"scale-{i}.safetensors",
+            metadata={CUSTOM_METADATA_KEY: json.dumps({"linear.scale": {SAVED_OFFSETS_KEY: [0, start]}})},
+        )
+    save_file({"norm.weight": torch.tensor([1.0, 2.0])}, tmp_path / "norm.safetensors")
     reader = reader_module.MXHuggingFaceStorageReader(str(tmp_path))
     metadata = reader.read_metadata()
     assert metadata.state_dict_metadata["linear.weight"].size == (2, 96)
@@ -106,12 +123,12 @@ def test_dcp_load_sharded_mx_weights(reader_module, cpu_npu_boundary, tmp_path, 
         target["norm.weight"] = torch.empty(2)
     dcp.load(target, storage_reader=reader, planner=SlicePlanner() if sliced else None)
 
-    values = torch.tensor([1., -4.]).repeat(2, 48) if fp4 else torch.ones(2, 96)
-    expected = values * torch.tensor([[.5, 1., 2.], [4., 2., 1.]]).repeat_interleave(32, -1)
+    values = torch.tensor([1.0, -4.0]).repeat(2, 48) if fp4 else torch.ones(2, 96)
+    expected = values * torch.tensor([[0.5, 1.0, 2.0], [4.0, 2.0, 1.0]]).repeat_interleave(32, -1)
     expected_loaded = expected[:, 7:] if sliced else expected
     torch.testing.assert_close(target["linear.weight"], expected_loaded.bfloat16(), rtol=0, atol=0)
     if not sliced:
-        torch.testing.assert_close(target["norm.weight"], torch.tensor([1., 2.]))
+        torch.testing.assert_close(target["norm.weight"], torch.tensor([1.0, 2.0]))
     assert all(call[2:4] == (-1, torch.float32) for call in cpu_npu_boundary)
     expected_src = sys.modules["torch_npu"].float4_e2m1fn_x2 if fp4 else torch.float8_e4m3fn
     assert all(call[4] == expected_src and call[1][-1] == 2 for call in cpu_npu_boundary)
@@ -137,19 +154,25 @@ def test_non_mx_quantized_weight_without_scale_falls_back(reader_module, tmp_pat
 
 
 def test_dcp_load_mixed_mx_formats(reader_module, cpu_npu_boundary, tmp_path):
-    save_file({
-        "fp4.weight": torch.full((1, 16), 0xE2, dtype=torch.uint8),
-        "fp4.scale": torch.full((1, 1), 127, dtype=torch.uint8),
-        "fp8.weight": torch.full((1, 32), 2.).to(torch.float8_e4m3fn),
-        "fp8.scale": torch.full((1, 1), 126, dtype=torch.uint8),
-        "buffer": torch.tensor([7], dtype=torch.uint8),
-    }, tmp_path / "model.safetensors")
-    target = {"fp4.weight": torch.empty(1, 32), "fp8.weight": torch.empty(1, 32),
-              "buffer": torch.empty(1, dtype=torch.uint8)}
+    save_file(
+        {
+            "fp4.weight": torch.full((1, 16), 0xE2, dtype=torch.uint8),
+            "fp4.scale": torch.full((1, 1), 127, dtype=torch.uint8),
+            "fp8.weight": torch.full((1, 32), 2.0).to(torch.float8_e4m3fn),
+            "fp8.scale": torch.full((1, 1), 126, dtype=torch.uint8),
+            "buffer": torch.tensor([7], dtype=torch.uint8),
+        },
+        tmp_path / "model.safetensors",
+    )
+    target = {
+        "fp4.weight": torch.empty(1, 32),
+        "fp8.weight": torch.empty(1, 32),
+        "buffer": torch.empty(1, dtype=torch.uint8),
+    }
 
     dcp.load(target, storage_reader=reader_module.MXHuggingFaceStorageReader(str(tmp_path)))
 
-    torch.testing.assert_close(target["fp4.weight"], torch.tensor([1., -4.]).repeat(1, 16), rtol=0, atol=0)
+    torch.testing.assert_close(target["fp4.weight"], torch.tensor([1.0, -4.0]).repeat(1, 16), rtol=0, atol=0)
     torch.testing.assert_close(target["fp8.weight"], torch.ones(1, 32), rtol=0, atol=0)
     assert target["buffer"].item() == 7
 
@@ -201,19 +224,32 @@ def test_export_reader_rename_tables_are_inverses(ao_module, export_module):
         assert logical != hf, f"{pattern.pattern!r} does not rename its sample"
         back = [re.sub(p, t, logical, count=1) for p, t in export_module._LOGICAL_TO_HF if re.match(p, logical)]
         assert back == [hf]
-    # the dense-quant recipe filter names exactly the logical side of the table
+    # The dense-quant recipe filter names the logical side of the table plus the
+    # Engram weights that need no rename; a dense suffix that is neither would be
+    # quantized and then rejected by ``_to_in_memory_layout``, and a rename row
+    # missing from the filter would export unquantized in recipe mode.
     suffixes = {_sample(p).removeprefix("layers.7") for p, _ in export_module._LOGICAL_TO_HF}
-    assert suffixes == set(export_module._DENSE_WEIGHT_SUFFIXES)
+    assert suffixes | set(export_module._ENGRAM_WEIGHT_SUFFIXES) == set(export_module._DENSE_WEIGHT_SUFFIXES)
 
 
 _AO_FQN = "model.layers.0.self_attn.q_a_proj.weight"
 
 
-def _write_ao_shard(tmp_path, *, data_names=("qdata", "scale"), block_size=32, quant_axis=1, pack_axis=None):
-    """One dense fp8 MX tensor (2x64, all 1.0, scale 2^0) plus a plain tensor, in AO protocol."""
-    prefix = f"{_AO_FQN.rsplit('.', 1)[0]}._weight_"
-    qdata = torch.ones((2, 64), dtype=torch.float8_e4m3fn)
-    scale = torch.full((2, 1, 2), 127, dtype=torch.uint8)  # (rows, ceil(2 blocks / 2), 2)
+def _write_ao_shard(
+    tmp_path,
+    *,
+    fqn: str = _AO_FQN,
+    data_names=("qdata", "scale"),
+    block_size=32,
+    quant_axis=1,
+    pack_axis=None,
+    qdata_shape=(2, 64),
+):
+    """One dense fp8 MX tensor (all 1.0, scale 2^0) plus a plain tensor, in AO protocol."""
+    prefix = f"{fqn.rsplit('.', 1)[0]}._weight_"
+    qdata = torch.ones(qdata_shape, dtype=torch.float8_e4m3fn)
+    num_blocks = (qdata_shape[-1] + block_size - 1) // block_size
+    scale = torch.full((*qdata_shape[:-1], (num_blocks + 1) // 2, 2), 127, dtype=torch.uint8)
     record = {
         "_type": "MXTensor",
         "_tensor_data_names": list(data_names),
@@ -236,8 +272,8 @@ def _write_ao_shard(tmp_path, *, data_names=("qdata", "scale"), block_size=32, q
         tmp_path / "model.safetensors",
         metadata={
             "format": "pt",
-            "tensor_names": json.dumps([_AO_FQN]),
-            _AO_FQN: json.dumps(record),
+            "tensor_names": json.dumps([fqn]),
+            fqn: json.dumps(record),
         },
     )
 
@@ -272,6 +308,29 @@ def test_ao_components_resolved_by_dtype(ao_module, cpu_npu_boundary, tmp_path):
     dcp.load(target, storage_reader=reader)
     torch.testing.assert_close(target["layers.0.attn.wq_a.weight"], torch.ones(2, 64).bfloat16(), rtol=0, atol=0)
     torch.testing.assert_close(target["norm.weight"], torch.ones(2))
+
+
+def test_ao_loads_engram_wkv_weight_and_rejects_non_2d(ao_module, cpu_npu_boundary, tmp_path):
+    """Exported ``layers.N.engram.wkv.weight`` loads via identity mapping and enforces 2D shape."""
+    engram_fqn = "layers.1.engram.wkv.weight"
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    _write_ao_shard(valid_dir, fqn=engram_fqn)
+    reader = ao_module.MxAOHuggingFaceStorageReader(str(valid_dir))
+    metadata = reader.read_metadata()
+    assert metadata.state_dict_metadata[engram_fqn].size == (2, 64)
+
+    target = {engram_fqn: torch.empty((2, 64), dtype=torch.bfloat16), "norm.weight": torch.empty(2)}
+    dcp.load(target, storage_reader=reader)
+    torch.testing.assert_close(target[engram_fqn], torch.ones(2, 64).bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(target["norm.weight"], torch.ones(2))
+
+    bad_dir = tmp_path / "bad_3d"
+    bad_dir.mkdir()
+    _write_ao_shard(bad_dir, fqn=engram_fqn, quant_axis=2, qdata_shape=(1, 2, 64))
+    bad_reader = ao_module.MxAOHuggingFaceStorageReader(str(bad_dir))
+    with pytest.raises(ValueError, match="dense MX weight must be 2D"):
+        bad_reader.read_metadata()
 
 
 @pytest.mark.parametrize("weight_format", ["mxfp4", "mxfp8", "bf16", "block-fp8"])

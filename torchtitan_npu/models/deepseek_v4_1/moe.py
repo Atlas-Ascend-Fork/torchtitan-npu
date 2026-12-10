@@ -8,7 +8,7 @@
 from dataclasses import dataclass
 
 import torch
-from torchtitan.models.common.moe import TokenChoiceTopKRouter
+from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter, TokenChoiceTopKRouter
 
 
 class DeepSeekV41Router(TokenChoiceTopKRouter):
@@ -54,3 +54,13 @@ class DeepSeekV41Router(TokenChoiceTopKRouter):
     def _topk(self, scores_for_choice_TE: torch.Tensor) -> torch.Tensor:
         """Select experts with an optional kernel override."""
         return scores_for_choice_TE.topk(self.top_k, dim=-1, sorted=self.sorted_topk).indices
+
+
+class RoundRobinDeepSeekV41Router(DeepSeekV41Router):
+    """Use fixed expert assignments while preserving the V4.1 router parameters."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(DeepSeekV41Router.Config):
+        pass
+
+    _select_experts = RoundRobinTokenChoiceTopKRouter._select_experts

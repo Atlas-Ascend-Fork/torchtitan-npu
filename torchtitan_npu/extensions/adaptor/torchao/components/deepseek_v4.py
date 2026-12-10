@@ -216,7 +216,6 @@ class DeepSeekV4QuantLightningIndexerComponent(QuantComponent):
                     dst_type_max=ctx.dst_type_max,
                 ),
                 filters[V4FilterKeys.LIGHTNING_INDEXER],
-                model_compile_enabled=ctx.model_compile_enabled,
                 unified_npu_quant_modules=ctx.unified_npu_quant_modules,
                 specific_npu_quant_modules=ctx.specific_npu_quant_modules,
             )
@@ -271,7 +270,6 @@ class DeepSeekV4QuantSparseAttentionComponent(QuantComponent):
             _quantization_converter(
                 None,
                 _v4_inner_attention_filter,
-                model_compile_enabled=ctx.model_compile_enabled,
                 replacement_config_type=QuantizedV4SparseAttention.Config,
                 replacement_kwargs={
                     **geometry,
@@ -297,8 +295,6 @@ class KVNormComponent(QuantComponent):
         block_size = getattr(k, "block_size", None)
         fqns = tuple(getattr(k, "fqns", ()) or ())
         logger.info("[Component] KVNorm: fake-quantizing %d norm(s), block_size=%s", len(fqns), block_size)
-        if ctx.model_compile_enabled:
-            raise NotImplementedError("NPU quantization with model compilation is not supported in this upgrade")
         return [
             KVNormFakeQuantConverter.Config(
                 base_config=MXQuantizeConfig(elem_dtype=torch.float8_e4m3fn, block_size=block_size),

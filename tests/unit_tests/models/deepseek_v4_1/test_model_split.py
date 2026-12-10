@@ -11,6 +11,7 @@ import importlib
 import pytest
 import torch
 import torch.nn as nn
+import torch_remat
 from torchtitan.components.data import GrainDataLoader
 from torchtitan.config.parallelism import ParallelismConfig
 
@@ -166,27 +167,6 @@ def parallelize_deps(monkeypatch):
     return par, parallel_dims
 
 
-def _parallelize(par, parallel_dims, recipes, model, *, vision: bool):
-    trainer = (
-        recipes.deepseek_v4_1_debugmodel_multimodal()
-        if vision
-        else recipes._make_trainer_config("deepseek_v4_1_debugmodel_text")
-    )
-    # The dispatch under test is backend-independent; the recipe's spmd_types path routes
-    # through the sharding validation and the model's own parallelize instead, so this
-    # takes the plain FSDP backend.
-    parallelism = dataclasses.replace(trainer.parallelism, spmd_backend="partial_dtensor")
-    return par.parallelize_deepseek_v4_1(
-        model,
-        parallel_dims=parallel_dims,
-        training=trainer.training,
-        parallelism=parallelism,
-        compile_config=trainer.compile,
-        ac_config=trainer.activation_remat,
-        dump_folder=".",
-    )
-
-
 def test_parallelize_never_asks_the_text_stack_for_the_hooks(registry, recipes, parallelize_deps):
     """A text run reaches both dispatch points without the hooks existing.
 
@@ -206,37 +186,172 @@ def test_parallelize_never_asks_the_text_stack_for_the_hooks(registry, recipes, 
     assert model.calls == []
 
 
-def test_parallelize_asks_the_multimodal_stack_for_both_hooks(registry, recipes, parallelize_deps):
-    """The multimodal branch reaches both hooks, which is the only reason they exist."""
-    par, parallel_dims = parallelize_deps
-    model = build_cpu_model(registry.build_model_config("deepseek_v4_1_debugmodel"))
-    calls: list[str] = []
-    # The hooks are this class's own methods; recording them here keeps the assertion
-    # about dispatch, while ``test_multimodal_ac_hook_wraps_every_vision_block`` covers
-    # what the AC hook does with a real policy.
-    model.apply_activation_checkpointing_extensions = lambda policy: calls.append("ac")
-    model.apply_fsdp_extensions = lambda **kwargs: calls.append("fsdp")
-    _parallelize(par, parallel_dims, recipes, model, vision=True)
-    assert calls == ["ac", "fsdp"]
+def test_multimodal_parallelize_wraps_each_vision_block_before_fsdp(monkeypatch, recipes, single_rank_spmd):
+    trainer = recipes.deepseek_v4_1_debugmodel_multimodal()
+    model = build_cpu_model(trainer.model)
+    wrapped = {}
+    original_checkpoint = torch_remat.checkpoint
+
+    def record_checkpoint(*, region_name, **kwargs):
+        checkpoint = original_checkpoint(region_name=region_name, **kwargs)
+
+        def wrap(forward):
+            wrapped[region_name] = checkpoint(forward)
+            return wrapped[region_name]
+
+        return wrap
+
+    events: list[str] = []
+    original_parallelize_inner = model._parallelize
+
+    def record_parallelize(ctx):
+        events.append("parallelize")
+        return original_parallelize_inner(ctx)
+
+    original_ac_ext = model.apply_activation_checkpointing_extensions
+
+    def record_ac_ext(policy, *, saved_tensors_hooks=None):
+        events.append("vision_remat")
+        return original_ac_ext(policy, saved_tensors_hooks=saved_tensors_hooks)
+
+    sharded = []
+
+    def check_vision_before_fsdp(**kwargs):
+        events.append("fsdp")
+        expected = {
+            f"vision_encoder.blocks.{name}": block.forward
+            for name, block in model.vision_encoder.blocks.named_children()
+        }
+        assert len(expected) == 32
+        assert all(wrapped.get(name) is forward for name, forward in expected.items())
+        sharded.append(model)
+
+    monkeypatch.setattr(torch_remat, "checkpoint", record_checkpoint)
+    monkeypatch.setattr(model, "_parallelize", record_parallelize)
+    monkeypatch.setattr(model, "apply_activation_checkpointing_extensions", record_ac_ext)
+    monkeypatch.setattr(model, "_apply_fsdp", check_vision_before_fsdp)
+    result = model.parallelize(
+        parallelism_context=single_rank_spmd,
+        training=trainer.training,
+        parallelism=trainer.parallelism,
+        local_compile_regions=[],
+        activation_remat=trainer.activation_remat,
+        dump_folder=".",
+    )
+    assert result is model
+    assert sharded == [model]
+    assert events == ["parallelize", "vision_remat", "fsdp"]
 
 
-def test_multimodal_ac_hook_wraps_every_vision_block(registry):
-    """The AC hook is the tower's only route into the selected policy.
+def test_multimodal_ac_extension_validates_policy_and_forwards_offload_hooks(monkeypatch, recipes):
+    from types import SimpleNamespace
 
-    The policy's own walk covers decoder layers; a vision block lives outside that list,
-    so it is wrapped here or not at all.
-    """
-    config = registry.build_model_config("deepseek_v4_1_debugmodel")
-    model = build_cpu_model(config)
-    wrapped: list[str] = []
+    from torchtitan_npu.extensions.cpu_offload.activation_offload import OffloadedFullRemat
 
-    class _Policy:
-        @staticmethod
-        def _wrap_block(block, *, base_fqn):
-            wrapped.append(base_fqn)
-            return block
+    trainer = recipes.deepseek_v4_1_debugmodel_multimodal()
+    model = build_cpu_model(trainer.model)
 
-    model.apply_activation_checkpointing_extensions(_Policy())
-    expected = [f"vision_encoder.blocks.{name}" for name, _ in model.vision_encoder.blocks.named_children()]
-    assert wrapped == expected
-    assert len(wrapped) == 32
+    with pytest.raises(TypeError, match="ActivationRematConfig"):
+        model.apply_activation_checkpointing_extensions(object())  # type: ignore[arg-type]
+
+    policy = OffloadedFullRemat()
+    hook_calls = []
+
+    def fake_hooks(block, fqn):
+        hook_calls.append((block, fqn))
+        return (lambda t: t, lambda t: t)
+
+    policy.manager = SimpleNamespace(hooks_for_block=fake_hooks)
+    seen_hooks = []
+
+    def record_checkpoint(*, region_name, saved_tensors_hooks=None, **kwargs):
+        seen_hooks.append((region_name, saved_tensors_hooks))
+        return lambda fn: fn
+
+    monkeypatch.setattr(torch_remat, "checkpoint", record_checkpoint)
+    with pytest.raises(ValueError, match="additional saved tensor hooks"):
+        model.apply_activation_checkpointing_extensions(policy, saved_tensors_hooks=fake_hooks)
+
+    model.apply_activation_checkpointing_extensions(policy)
+
+    assert len(hook_calls) == 32
+    assert len(seen_hooks) == 32
+    assert all(hooks is not None for _, hooks in seen_hooks)
+
+
+def test_block_compile_warns_under_unsupported_cp_and_avoids_double_compile(monkeypatch, recipes, caplog):
+    import logging
+    from types import SimpleNamespace
+
+    from torchtitan_npu.config import ModelCompileConfig
+    from torchtitan_npu.models.deepseek_v4_1 import model as model_module
+    from torchtitan_npu.models.deepseek_v4_1 import parallelize as par
+
+    trainer = recipes.deepseek_v4_1_debugmodel_text()
+    trainer.model.block_compile = ModelCompileConfig()
+    model = build_cpu_model(trainer.model)
+
+    compile_calls = []
+    monkeypatch.setattr(par, "_apply_compile_v4_1", lambda m, *, compile_config: compile_calls.append(compile_config))
+    monkeypatch.setattr(par, "apply_deepseek_v4_1_fsdp", lambda m, **kwargs: None)
+    monkeypatch.setattr(model_module, "compiles_under_cp", lambda ctx: False)
+
+    with caplog.at_level(logging.WARNING):
+        model._apply_fsdp(
+            parallelism_context=SimpleNamespace(cp=2),
+            training=trainer.training,
+            parallelism=trainer.parallelism,
+        )
+    assert compile_calls == []
+    assert "Skipping block_compile" in caplog.text
+
+    monkeypatch.setattr(model_module, "compiles_under_cp", lambda ctx: True)
+    model._apply_fsdp(
+        parallelism_context=SimpleNamespace(cp=1),
+        training=trainer.training,
+        parallelism=trainer.parallelism,
+    )
+    model._apply_fsdp(
+        parallelism_context=SimpleNamespace(cp=1),
+        training=trainer.training,
+        parallelism=trainer.parallelism,
+    )
+    assert len(compile_calls) == 1
+
+
+def test_apply_compile_v41_detects_round_robin_with_dense_layers_and_upstream_router(monkeypatch):
+    from types import SimpleNamespace
+
+    from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
+
+    from torchtitan_npu.config import ModelCompileConfig
+    from torchtitan_npu.models.deepseek_v4_1 import parallelize as par
+    from torchtitan_npu.override.common import token_dispatcher as td_override
+
+    compile_kwargs = []
+
+    class _FakeBlock(nn.Module):
+        def __init__(self, router=None):
+            super().__init__()
+            self.feed_forward = SimpleNamespace() if router is None else SimpleNamespace(router=router)
+
+        def compile(self, **kwargs):
+            compile_kwargs.append(kwargs)
+
+    dense_block = _FakeBlock(router=None)
+    moe_block = _FakeBlock(router=object.__new__(RoundRobinTokenChoiceTopKRouter))
+    fake_model = SimpleNamespace(layers=nn.ModuleDict({"0": dense_block, "1": moe_block}))
+
+    eager_flags = []
+    monkeypatch.setattr(par, "configure_model_compile", lambda: None)
+    monkeypatch.setattr(
+        td_override,
+        "configure_dispatchers_for_compile",
+        lambda _model, *, eager_all_to_all: eager_flags.append(eager_all_to_all),
+    )
+
+    par._apply_compile_v4_1(fake_model, compile_config=ModelCompileConfig(backend="inductor", fullgraph=True))
+
+    assert eager_flags == [False]
+    assert len(compile_kwargs) == 2
+    assert all(call["fullgraph"] is True for call in compile_kwargs)

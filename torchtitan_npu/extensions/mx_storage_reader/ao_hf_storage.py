@@ -82,6 +82,8 @@ _HF_TO_LOGICAL = (
 # Merged experts; ``gate_up_proj`` rows are ``[w1; w3]`` per expert.
 _GATE_UP_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.gate_up_proj$")
 _DOWN_RE = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.down_proj$")
+# Engram dense weights exported under their logical DCP FQN without rename.
+_ENGRAM_WKV_RE = re.compile(r"^layers\.(\d+)\.engram\.wkv\.weight$")
 
 # quant_config.elem_dtype name -> elements packed per storage byte.
 _QDATA_PACKING = {
@@ -451,6 +453,10 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                 if qdata.ndim != 2:
                     raise ValueError(f"AO tensor {fqn}: dense MX weight must be 2D, got shape {qdata.size}")
                 return {pattern.sub(replacement, fqn): make_region(None, 0, int(qdata.size[-2]))}
+        if _ENGRAM_WKV_RE.match(fqn):
+            if qdata.ndim != 2:
+                raise ValueError(f"AO tensor {fqn}: dense MX weight must be 2D, got shape {qdata.size}")
+            return {fqn: make_region(None, 0, int(qdata.size[-2]))}
         raise ValueError(f"Unsupported AO quantized tensor name: {fqn}")
 
     @staticmethod

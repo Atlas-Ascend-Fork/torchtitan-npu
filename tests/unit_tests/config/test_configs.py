@@ -431,7 +431,7 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
     quantized_model = _debug_model()
     converter_module = types.ModuleType("torchtitan_npu.extensions.adaptor.torchao.converter")
 
-    def apply_quantization(model, quantization_config, *, model_compile_enabled, override_config=None):
+    def apply_quantization(model, quantization_config, *, override_config=None):
         events.append(
             (
                 "quantize",
@@ -440,7 +440,6 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
                 quantization_config.enable_mxfp4_qat,
                 quantization_config.dst_type_max,
                 quantization_config.enable_fsdp_prequantize,
-                model_compile_enabled,
             )
         )
         return quantized_model
@@ -475,7 +474,7 @@ def test_trainer_ex_applies_enabled_quantization_before_base_initialization(monk
 
     assert isinstance(trainer, TrainerEx)
     assert events == [
-        ("quantize", source_model, "all_block_fp8", True, 7.0, False, False),
+        ("quantize", source_model, "all_block_fp8", True, 7.0, False),
         ("apply_hf32", True),
         ("initialize_base", quantized_model),
     ]

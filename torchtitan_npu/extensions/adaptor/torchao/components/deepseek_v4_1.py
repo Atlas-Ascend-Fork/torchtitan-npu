@@ -71,7 +71,6 @@ class DeepSeekV41QuantLightningIndexerComponent(QuantComponent):
             _quantization_converter(
                 DeepSeekV41QuantLightningIndexerConfig(),
                 filters[V41FilterKeys.LIGHTNING_INDEXER],
-                model_compile_enabled=ctx.model_compile_enabled,
                 unified_npu_quant_modules=ctx.unified_npu_quant_modules,
                 specific_npu_quant_modules=ctx.specific_npu_quant_modules,
             )
@@ -115,7 +114,6 @@ class DeepSeekV41QuantCompressorComponent(QuantComponent):
             _quantization_converter(
                 DeepSeekV41QuantCompressorConfig(),
                 filters[V41FilterKeys.COMPRESSOR],
-                model_compile_enabled=ctx.model_compile_enabled,
                 unified_npu_quant_modules=ctx.unified_npu_quant_modules,
                 specific_npu_quant_modules=ctx.specific_npu_quant_modules,
             )
@@ -143,7 +141,6 @@ class DeepSeekV41QuantSparseAttentionComponent(QuantComponent):
             _quantization_converter(
                 None,
                 filters[V41FilterKeys.SPARSE_ATTENTION],
-                model_compile_enabled=ctx.model_compile_enabled,
                 replacement_config_type=QuantV41SparseAttention.Config,
                 replacement_kwargs={
                     **v41_geometry,

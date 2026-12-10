@@ -14,8 +14,8 @@ from torchtitan_npu.models.deepseek_v4_1.state_dict_adapter import DeepSeekV41St
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
     _apply_lora,
     _make_trainer_config,
-    deepseek_v4_1_flash_40layers_24experts_multimodal_lora,
     deepseek_v4_1_flash_40layers_16experts_text_lora,
+    deepseek_v4_1_flash_40layers_24experts_multimodal_lora,
 )
 
 
@@ -54,6 +54,7 @@ def test_lora_model_meta_build_freezes_engram_vision_and_base():
     with torch.device("meta"):
         model = config.model.build()
     assert any("engram.table.weight" in name for name, _ in model.named_parameters())
+    assert any("engram.gate.wkv.weight" in name for name, _ in model.named_parameters())
     trainable = {name for name, p in model.named_parameters() if p.requires_grad}
     assert trainable and all(is_lora_parameter(name) for name in trainable)
     assert not any("engram" in name for name in trainable)

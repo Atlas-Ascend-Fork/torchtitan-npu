@@ -113,6 +113,31 @@ def test_mega_moe_text_recipe_swaps_the_dispatcher_override_for_the_fused_op(exa
 
 
 @pytest.mark.cpu
+def test_compiled_a5_engram_projection_round_trips_hf_weight(example_environment):
+    import torch
+
+    from torchtitan_npu.models.deepseek_v4_1.state_dict_adapter import DeepSeekV41StateDictAdapter
+
+    config = ConfigLoader().load(
+        [
+            "--module",
+            "torchtitan_npu_recipes.tests.models.deepseek_v4_1",
+            "--config",
+            "deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile",
+        ]
+    )
+    adapter = DeepSeekV41StateDictAdapter(config.model, None)
+    hf_key = "layers.1.engram.wkv.weight"
+    native_key = "layers.1.engram.gate.wkv.weight"
+    weight = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    native = adapter.from_hf({hf_key: weight})
+    torch.testing.assert_close(native[native_key], weight, rtol=0, atol=0)
+    torch.testing.assert_close(adapter.to_hf(native)[hf_key], weight, rtol=0, atol=0)
+    muon = next(group for group in config.optim.optimizer.optimizers if hasattr(group, "compute_sharding_by_fqn"))
+    assert native_key in muon.compute_sharding_by_fqn
+
+
+@pytest.mark.cpu
 def test_long_context_recipe_uses_document_cp_and_full_recomputation():
     from torchtitan.distributed.activation_remat import FullActivationRematConfig
     from torchtitan.models.common.attention.cp_attention import CPInnerAttention

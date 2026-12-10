@@ -129,7 +129,6 @@ def test_fp8_kv_norm_and_partial_rope_overrides_cover_all_sites_without_conflict
     config.model = apply_quantization_converter(
         config.model,
         config.extension.quantization,
-        model_compile_enabled=False,
         override_config=config.override,
     )
     config.override.imports = [

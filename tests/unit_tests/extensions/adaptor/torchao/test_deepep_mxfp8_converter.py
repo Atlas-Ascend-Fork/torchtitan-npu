@@ -74,9 +74,7 @@ def apply_mxfp8(monkeypatch):
     )
 
     def apply(model, override=None):
-        return converter.apply_quantization_converter(
-            model, quantization, model_compile_enabled=False, override_config=override
-        )
+        return converter.apply_quantization_converter(model, quantization, override_config=override)
 
     return apply
 

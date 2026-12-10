@@ -42,6 +42,7 @@ description.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -50,11 +51,15 @@ import torch_remat as remat
 from torch import nn
 from torch._dynamo.decorators import mark_unbacked
 from torch.utils._pytree import register_dataclass
+from torchtitan.distributed.activation_remat import ActivationRematConfig
 from torchtitan.experiments.graph_trainer.model import GraphTrainerModel
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.linear import Linear
 
+from torchtitan_npu.config import ModelCompileConfig  # noqa: TC001 - Resolved by config introspection.
 from torchtitan_npu.models.common.attention_metadata import GeometryAttentionMetadataMixin
+from torchtitan_npu.models.common.compile_policy import compiles_under_cp
 from torchtitan_npu.models.common.metadata import KernelFrame
 
 from .engram import Engram, HostEngramTable
@@ -68,6 +73,8 @@ if TYPE_CHECKING:
 
     from .attention import Attention
     from .vision import DeepSeekV41VisionEncoder, ImageMarkerEmbeddings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -303,13 +310,25 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         register_aux_loss_zero_hook(optimizers, model_parts, parallelism_context)
 
     def apply_model_compile(self, model_compile):
+        if getattr(self, "_blocks_compiled", False):
+            return
         from .parallelize import _apply_compile_v4_1
 
         _apply_compile_v4_1(self, compile_config=model_compile)
+        self._blocks_compiled = True
 
     def _apply_fsdp(self, **kwargs):
         from .parallelize import apply_deepseek_v4_1_fsdp
 
+        if self.config.block_compile is not None:
+            if compiles_under_cp(kwargs["parallelism_context"]):
+                self.apply_model_compile(self.config.block_compile)
+            else:
+                logger.warning(
+                    "Skipping block_compile for %s: arch22 fused kernels read device row counts "
+                    "under context parallelism. Running the model eagerly.",
+                    type(self).__name__,
+                )
         apply_deepseek_v4_1_fsdp(self, **kwargs)
 
     @dataclass(kw_only=True, slots=True)
@@ -325,6 +344,8 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         candidate_block_size: int = 8
         fp32_param_patterns: tuple[str, ...] = ()
         """Parameter name patterns retained in FP32 under FSDP mixed precision."""
+        block_compile: ModelCompileConfig | None = None
+        """Compile decoder blocks after activation remat and before FSDP."""
 
         def __post_init__(self) -> None:
             if len(self.compress_ratios) != self.n_layers or len(self.layers) != self.n_layers:
@@ -518,6 +539,17 @@ class DeepSeekV41Model(GeometryAttentionMetadataMixin, Decoder):
         return self.lm_head(main_hidden)
 
 
+class _MultimodalActivationRemat:
+    """Apply decoder remat and vision-block remat together inside ``activate_spmd()``."""
+
+    def __init__(self, policy: ActivationRematConfig) -> None:
+        self._policy = policy
+
+    def apply(self, model: DeepSeekV41MultimodalModel) -> None:
+        self._policy.apply(model)
+        model.apply_activation_checkpointing_extensions(self._policy)
+
+
 class DeepSeekV41MultimodalModel(DeepSeekV41Model):
     """DeepSeek-V4.1 backbone with the vision tower wired in.
 
@@ -567,17 +599,41 @@ class DeepSeekV41MultimodalModel(DeepSeekV41Model):
         extra_kwargs.update(vision_inputs)
         return inputs, labels, extra_kwargs, loss_kwargs
 
-    def apply_activation_checkpointing_extensions(self, policy) -> None:
-        """Apply the shared AC policy to the V4.1 vision blocks.
+    def parallelize(self, **kwargs):
+        activation_remat = kwargs.get("activation_remat")
+        if activation_remat is not None:
+            if not isinstance(activation_remat, ActivationRematConfig):
+                raise TypeError(
+                    f"Vision activation remat requires ActivationRematConfig, got {type(activation_remat).__name__}"
+                )
+            kwargs = {**kwargs, "activation_remat": _MultimodalActivationRemat(activation_remat)}
+        return super().parallelize(**kwargs)
 
-        ``_wrap_block`` is private because the pinned torchtitan exposes no public hook
-        for wrapping a block that is not part of a ``Decoder`` layer list.
-        """
+    def apply_activation_checkpointing_extensions(
+        self,
+        policy: ActivationRematConfig,
+        *,
+        saved_tensors_hooks=None,
+    ) -> None:
+        """Apply activation remat before sharding the vision tower."""
+        if not isinstance(policy, ActivationRematConfig):
+            raise TypeError(f"Vision activation remat requires ActivationRematConfig, got {type(policy).__name__}")
+        manager = getattr(policy, "manager", None)
+        policy_hooks = getattr(manager, "hooks_for_block", None)
+        if policy_hooks is not None:
+            if saved_tensors_hooks is not None:
+                raise ValueError("FullAC activation offload cannot replace additional saved tensor hooks")
+            saved_tensors_hooks = policy_hooks
         for name, block in self.vision_encoder.blocks.named_children():
-            self.vision_encoder.blocks.register_module(
-                name,
-                policy._wrap_block(block, base_fqn=f"vision_encoder.blocks.{name}"),
-            )
+            assert isinstance(block, Module)
+            block.configure_remat_regions(policy.save_regions, policy.recompute_regions)
+            base_fqn = f"vision_encoder.blocks.{name}"
+            block.forward = remat.checkpoint(
+                region_name=base_fqn,
+                determinism_check=policy.determinism_check,
+                preserve_rng_state=policy.preserve_rng_state,
+                saved_tensors_hooks=(saved_tensors_hooks(block, base_fqn) if saved_tensors_hooks is not None else None),
+            )(block.forward)
 
     def apply_fsdp_extensions(self, *, dp_mesh, dp_mesh_dims, training, parallelism, parallelism_context) -> None:
         """FSDP-wrap the V4.1 vision tower before the shared decoder wrapper."""

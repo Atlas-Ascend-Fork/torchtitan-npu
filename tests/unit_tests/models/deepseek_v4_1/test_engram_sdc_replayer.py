@@ -10,7 +10,6 @@ from torchtitan.experiments.graph_trainer.make_fx_tracer import minimal_fx_trace
 from torchtitan.observability.sdc_replayer import SDCReplayer, SDCReplayMismatch
 
 from tests.unit_tests.models.deepseek_v4_1.preprocess_utils import tiny_graph_v41_model
-
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 
 
@@ -119,7 +118,7 @@ def test_graph_root_sdc_preserves_registered_sparse_accumulation_across_microbat
     model = tiny_graph_v41_model(monkeypatch)
     engram = model.layers["1"].engram
     engram.table.enable_graph_training()
-    weight = engram.gate.wkv
+    weight = engram.gate.wkv.weight
     with torch.no_grad():
         weight[0, 0] = 0.25
     rows = [torch.tensor([1, 3, 1]), torch.tensor([3, 7])]
@@ -129,7 +128,7 @@ def test_graph_root_sdc_preserves_registered_sparse_accumulation_across_microbat
     ]
 
     def joint(gradient_rows):
-        current_weight = engram.gate.wkv
+        current_weight = engram.gate.wkv.weight
         loss = current_weight[0, 0] * gradient_rows.sum()
         return loss, torch.autograd.grad(loss, current_weight)[0]
 

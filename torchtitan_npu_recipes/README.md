@@ -79,3 +79,61 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 TORCHFT_REPLICA_ID=1 LOG_PREFIX=ft_r1 \
 从旧的 `torchtitan_npu_recipes.tests.ci.deepseek_v4` 迁移时，配置函数名不变。8 卡配置和 `deepseek_v4_flash_43layers_16experts_torchft` 均使用上面的测试模块：后者保留 43 层，但将专家数裁剪到 16，每个 replica 为 FSDP64/EP16。只有完整的 256 专家配置 `deepseek_v4_flash_torchft` 使用 `MODULE=torchtitan_npu_recipes.torchft.deepseek_v4`。
 
 两个 128 卡配置均只验证了配置解析，未实测多机训练；启动时需按每个 replica 的拓扑设置节点和卡数，不能照搬上述单机命令。
+
+### 3.3 常见配置修改方式
+
+- **训练步数**：直接修改 `config.training.steps`（如设置了 `lr_scheduler.total_steps`，按需同步调整）：
+
+```python
+config.training.steps = 20
+```
+
+- **Profiling 采集**：在 recipe 中开启 `CANNProfiler.Config`，可通过 `ProfilerExtensionConfig` 指定起止步与采集 rank：
+
+```python
+from torchtitan_npu.config.configs import ProfilerExtensionConfig
+from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
+
+config.profiler = CANNProfiler.Config(
+    enable_profiling=True,
+    save_traces_folder="profiling_path",
+    extension=ProfilerExtensionConfig(
+        enable_online_parse=False, profiler_start=6, profiler_end=7, profile_ranks=[0]
+    ),
+)
+```
+
+- **Checkpoint 保存和加载**：通过 `CheckpointManager.Config` 配置保存目录、周期和初始权重（关闭设 `config.checkpointer = None`，仅加载不保存设 `load_only=True`）：
+
+```python
+from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
+
+config.checkpointer = CheckpointManager.Config(
+    folder="/path/to/save_ckpt",
+    interval=100,
+    initial_load_path="/path/to/init_load_ckpt",
+    initial_load_in_hf=True,  # 加载 HF 权重为 True，加载 DCP 为 False
+)
+```
+
+- **融合算子**：在 `config.override.imports` 中增删融合算子模块路径（完整清单见 [融合算子指南](../docs/feature_guides/fused_ops.md)）：
+
+```python
+config.override.imports = [
+    "torchtitan_npu.override.common.rms_norm.asc",
+    "torchtitan_npu.override.common.rope.asc_partial",
+    "torchtitan_npu.override.common.token_dispatcher.asc_deepep",
+]
+```
+
+- **MoE 强制负载均衡**：在 recipe 中将各层 router 替换为 Round-Robin 路由（通用模型用 `RoundRobinTokenChoiceTopKRouter`，DeepSeek-V4.1 用 `RoundRobinDeepSeekV41Router` 以保留 `bias_vl` 等字段）：
+
+```python
+from torchtitan.config import derive
+from torchtitan.models.common.moe import RoundRobinTokenChoiceTopKRouter
+# DeepSeek-V4.1 改用: from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
+
+for layer in model.layers:
+    if hasattr(layer.feed_forward, "router"):
+        layer.feed_forward.router = derive(layer.feed_forward.router, RoundRobinTokenChoiceTopKRouter.Config)
+```

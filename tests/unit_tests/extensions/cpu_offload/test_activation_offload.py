@@ -181,6 +181,10 @@ def test_offload_settings_require_full_eager_remat(offload_module):
     config.compile = object()
     with pytest.raises(ValueError, match="eager"):
         module.configure_offload(config)
+    config.compile = None
+    config.model = types.SimpleNamespace(block_compile=object())
+    with pytest.raises(ValueError, match="eager"):
+        module.configure_offload(config)
 
 
 def test_pack_defers_swap_registration_until_forward_selection(cpu_manager):

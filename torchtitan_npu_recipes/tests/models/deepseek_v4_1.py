@@ -15,7 +15,7 @@ from torchtitan.components.data import (
     HuggingFaceRandomAccessSource,
     SingleDatasetConfig,
 )
-from torchtitan.components.loss import ChunkedLossWrapper, CrossEntropyLoss
+from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.optim import AdamW, LRSchedulersContainer
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import CommConfig, OverrideConfig, derive
@@ -28,6 +28,7 @@ from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.observability.metrics import MetricsProcessor
 
 from torchtitan_npu.config import (
+    ModelCompileConfig,
     MuonOptimizerProfile,
     OptimConfig,
     OptimizerConfig,
@@ -39,6 +40,7 @@ from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import 
 from torchtitan_npu.extensions.torchtitan.tools.profiler import CANNProfiler
 from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.common.alignment import AlignedTextProcessor, compression_alignment
+from torchtitan_npu.models.common.chunked_loss import FP32HeadGradChunkedLoss
 from torchtitan_npu.models.common.moe import dispatcher_capacity
 from torchtitan_npu.models.common.muon import make_expert_layout, make_owned_layout, with_lora_compute_layouts
 from torchtitan_npu.models.deepseek_v4_1 import EngramArgs, build_model_config
@@ -64,6 +66,7 @@ _A5_PREQUANTIZE_FQNS = [
     ".attention.wo_b",
     ".attention.indexer.wq_b",
     ".feed_forward.shared_experts.w2",
+    ".engram.gate.wkv",
 ]
 
 # The 128-rank full recipe uses this.
@@ -136,7 +139,7 @@ def _v41_muon_profile(model: DeepSeekV41Model.Config) -> MuonOptimizerProfile:
         dense_shardings[f"layers.{layer_id}.hc_ffn_pre.hc_fn"] = owned
         if layer_config.engram is not None:
             # q_weight/k_weight are normalization scales, not projections.
-            dense_shardings[f"layers.{layer_id}.engram.gate.wkv"] = owned
+            dense_shardings[f"layers.{layer_id}.engram.gate.wkv.weight"] = owned
         routed_shardings = {
             f"layers.{layer_id}.feed_forward.routed_experts.{projection}": expert_sharding
             for projection in routed_expert_projections
@@ -162,7 +165,7 @@ def _v41_muon_profile(model: DeepSeekV41Model.Config) -> MuonOptimizerProfile:
         rf"feed_forward\.shared_experts\.(?:{'|'.join(expert_projections)})\.weight|"
         rf"feed_forward\.routed_experts\.(?:{'|'.join(routed_expert_projections)})|"
         r"feed_forward\.router\.gate\.weight|"
-        r"engram\.gate\.wkv|"
+        r"engram\.gate\.wkv\.weight|"
         rf"(?:{'|'.join(hc_pre_modules)})\.hc_fn" + r")$"
     )
     profile = MuonOptimizerProfile(
@@ -381,7 +384,7 @@ def _make_trainer_config(
             max_context_length=seq_len,
             steps=100,
         ),
-        loss=ChunkedLossWrapper.Config(
+        loss=FP32HeadGradChunkedLoss.Config(
             loss_fn=CrossEntropyLoss.Config(
                 global_vocab_size=decoder_vocab_size(model),
             ),
@@ -538,6 +541,28 @@ def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8() -> TrainerEx.C
     quantization.recipe = "all_block_fp8"
     quantization.enable_fsdp_prequantize = True
     quantization.fsdp_prequantize_fqns = list(_A5_PREQUANTIZE_FQNS)
+    return config
+
+
+def deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile() -> TrainerEx.Config:
+    """Build the 8-rank A5 multimodal block-FP8 compiled recipe with round-robin expert assignment."""
+    from torchtitan_npu.models.deepseek_v4_1.moe import RoundRobinDeepSeekV41Router
+
+    config = deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8()
+    model = config.model
+    assert isinstance(model, DeepSeekV41Model.Config)
+    model.block_compile = ModelCompileConfig()
+    tokens = 2 * config.training.max_context_length
+    config.training.num_tokens_per_microbatch_per_dp_rank = tokens
+    config.training.steps = 40
+    config.optim.lr_scheduler.total_steps = 40
+    config.optim.lr_scheduler.warmup_steps = 2
+    config.optim.lr_scheduler.decay_ratio = 1.0
+    for layer in model.layers:
+        moe = layer.feed_forward
+        # For MoE load balance
+        moe.router = derive(moe.router, RoundRobinDeepSeekV41Router.Config)
+        moe.routed_experts.token_dispatcher.num_max_tokens_per_rank = tokens
     return config
 
 

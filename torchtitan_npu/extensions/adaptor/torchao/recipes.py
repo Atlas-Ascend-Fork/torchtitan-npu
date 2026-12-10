@@ -47,7 +47,6 @@ class RecipeContext:
     """Typed, strongly-checked recipe/extension inputs (no bare ``**kwargs``)."""
 
     model_type: ModelType
-    model_compile_enabled: bool
     fsdp_prequantize_dtype: Literal["fp8", "mxfp4"]
     enable_mxfp4_qat: bool = False
     dst_type_max: float = 0.0
@@ -123,7 +122,6 @@ def _quantization_converter(
     base_config: AOBaseConfig | None,
     filter_fn: ConfigFilterFn | None = None,
     *,
-    model_compile_enabled: bool,
     replacement_config_type: type | None = None,
     replacement_kwargs: dict[str, object] | None = None,
     prequantize_fqns: tuple[str, ...] | None = None,
@@ -131,8 +129,6 @@ def _quantization_converter(
     specific_npu_quant_modules: dict[type, type] | None = None,
     recurse: bool = False,
 ) -> NpuQuantizeConverter.Config:
-    if model_compile_enabled:
-        raise NotImplementedError("NPU quantization with model compilation is not supported in this upgrade")
     return NpuQuantizeConverter.Config(
         base_config=base_config,
         filter_fn=filter_fn,
@@ -432,7 +428,6 @@ def _recipe_converters(
     enable_mxfp4_qat: bool,
     dst_type_max: float,
     enable_fsdp_prequantize: bool,
-    model_compile_enabled: bool,
     li_quantization: LIQuantization | None = None,
     kv_norm_quantization: KVNormQuantizationConfig | None = None,
     fsdp_prequantize_fqns: list[str] | None = None,
@@ -453,7 +448,6 @@ def _recipe_converters(
     )
     ctx = RecipeContext(
         model_type=model_type,
-        model_compile_enabled=model_compile_enabled,
         enable_mxfp4_qat=enable_mxfp4_qat,
         dst_type_max=dst_type_max,
         enable_fsdp_prequantize=enable_fsdp_prequantize,
@@ -486,7 +480,6 @@ def _recipe_converters(
             _quantization_converter(
                 param_swap_spec.swap_config,
                 param_swap_spec.filter,
-                model_compile_enabled=model_compile_enabled,
                 prequantize_fqns=_scope_fqns(param_swap_spec),
                 unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
                 specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,

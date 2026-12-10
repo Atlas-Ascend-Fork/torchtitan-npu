@@ -48,7 +48,7 @@ class V41FilterKeys:
 
 
 V41_FILTER_SPECS: dict[str, FilterSpec] = {
-    V41FilterKeys.DENSE: {"suffixes": _DENSE},
+    V41FilterKeys.DENSE: {"suffixes": (*_DENSE, ".engram.gate.wkv")},
     V41FilterKeys.ROUTED_EXPERT: {"suffixes": _ROUTED},
     V41FilterKeys.LIGHTNING_INDEXER: {"suffixes": (".attention.indexer.inner_indexer",)},
     V41FilterKeys.SPARSE_ATTENTION: {"suffixes": (".attention.inner_attention",)},
@@ -57,7 +57,7 @@ V41_FILTER_SPECS: dict[str, FilterSpec] = {
 V41_EXTRA_FILTERS = {V41FilterKeys.COMPRESSOR: _is_v41_kv_source}
 
 V41_PREQUANTIZE_DEFAULT_FQNS: dict[str, tuple[str, ...]] = {
-    V41FilterKeys.DENSE: _PREQUANTIZABLE_DENSE,
+    V41FilterKeys.DENSE: (*_PREQUANTIZABLE_DENSE, ".engram.gate.wkv"),
     V41FilterKeys.ROUTED_EXPERT: _ROUTED,
 }
 

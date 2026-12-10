@@ -385,7 +385,8 @@ def configure_offload(config):
         raise ValueError("activation offload requires FullActivationRematConfig")
     if config.parallelism.pipeline_parallel_degree > 1 or config.compile is not None:
         raise ValueError("activation offload requires eager execution without pipeline parallelism")
-    if getattr(getattr(config, "model", None), "local_compile_regions", None):
+    model_config = getattr(config, "model", None)
+    if getattr(model_config, "local_compile_regions", None) or getattr(model_config, "block_compile", None) is not None:
         raise ValueError("activation offload requires eager model regions")
     settings = {f.name: getattr(config.activation_remat, f.name) for f in fields(FullActivationRematConfig) if f.init}
     policy = OffloadedFullRemat(**settings)

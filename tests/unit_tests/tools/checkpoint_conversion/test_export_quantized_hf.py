@@ -395,6 +395,39 @@ def test_to_in_memory_layout_rejects_unmapped_quantized(export):
         export._to_in_memory_layout(sd, dict.fromkeys(sd, 0))
 
 
+def test_engram_gate_weight_keeps_its_name_in_memory_layout(export):
+    """The Engram gate's ``to_hf`` name is already its in-memory name; it must not be renamed."""
+    fqn = "layers.1.engram.wkv.weight"
+    tensor = _mk_expert(1, 0, 0, _N)
+
+    out, quantized = export._to_in_memory_layout({fqn: tensor}, {fqn: 0})
+
+    assert out[fqn] is tensor
+    assert quantized == {fqn: 0}
+
+
+def test_recipe_plan_covers_the_engram_gate_weight(export, monkeypatch):
+    """PTQ must plan the Engram gate the training-side ``_DENSE`` quantizes."""
+    filters = types.ModuleType("torchao_npu.quantization.filters")
+    filters.match_fqn_suffix = lambda *sfx: lambda p, fqn: any(fqn.endswith(s) for s in sfx)
+    filters.match_fqn_regex = lambda pat: lambda p, fqn: re.match(pat, fqn) is not None
+    filters.any_filter = lambda *fs: lambda p, fqn: any(f(p, fqn) for f in fs)
+    tc = types.ModuleType("torchtitan_npu.extensions.adaptor.torchao.converter")
+    tc.mxfp8_param_swap = lambda: "MX"
+    tc.block_fp8_param_swap = lambda **kw: "BLOCK"
+    sys.modules["torchao_npu.quantization"].filters = filters
+    for name, mod in (
+        ("torchao_npu.quantization.filters", filters),
+        ("torchtitan_npu.extensions.adaptor.torchao.converter", tc),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    for recipe in ("all_mxfp8", "mix", "all_block_fp8"):
+        plan = export.build_recipe_plan(recipe=recipe, enable_mxfp4_qat=False, dst_type_max=0.0)
+        assert any(flt(None, "layers.1.engram.wkv.weight") for _, flt in plan), recipe
+        assert not any(flt(None, "layers.1.engram.embed.weight") for _, flt in plan), recipe
+
+
 # =========================================================================
 # _copy_hf_assets
 # =========================================================================

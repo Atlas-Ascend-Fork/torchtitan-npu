@@ -86,7 +86,7 @@ def test_muon_groups_match_real_parameters_layouts_and_buckets(version):
         assert attention.wo_a.out_features == attention.n_groups * attention.o_lora_rank
     else:
         assert "layers.1.engram.table.weight" not in muon_names | adamw_names
-        assert "layers.1.engram.gate.wkv" in muon_names
+        assert "layers.1.engram.gate.wkv.weight" in muon_names
         assert "layers.1.engram.gate.q_weight" in adamw_names
         assert any(
             "engram.table.weight" in name

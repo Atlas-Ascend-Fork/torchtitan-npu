@@ -78,7 +78,12 @@ _DENSE_WEIGHT_SUFFIXES = (
     ".ffn.shared_experts.w1.weight",
     ".ffn.shared_experts.w2.weight",
     ".ffn.shared_experts.w3.weight",
+    # DeepSeek-V4.1 only (the training-side ``_DENSE`` also carries
+    # ``.engram.gate.wkv``); DeepSeek-V4 and V3.2 have no Engram tensors, so the
+    # suffix matches nothing there.
+    ".engram.wkv.weight",
 )
+_ENGRAM_WEIGHT_SUFFIXES = (".engram.wkv.weight",)
 _ROUTED_WEIGHT_PATTERN = r".*\.ffn\.experts\.\d+\.w[123]\.weight"
 
 # The converter's own recipe list also carries all_hif8, which this tool cannot export.
@@ -293,7 +298,8 @@ def _to_in_memory_layout(hf_state_dict, quantized_fqns):
     Routed experts are merged into the 3D ``experts.gate_up_proj`` (``w1`` | ``w3``)
     and ``experts.down_proj``; dense weights are renamed to their in-memory FQNs
     (the quantized loader rebuilds each param from the metadata under the
-    checkpoint's original key, so these must be the final names).
+    checkpoint's original key, so these must be the final names). Weights already
+    under their in-memory name — ``_ENGRAM_WEIGHT_SUFFIXES`` — keep it.
     Returns ``(state_dict, final fqn -> plan index)``.
     """
     out = {k: v for k, v in hf_state_dict.items() if k not in quantized_fqns}
@@ -309,7 +315,11 @@ def _to_in_memory_layout(hf_state_dict, quantized_fqns):
                 new_quantized[new_key] = idx
                 break
         else:
-            raise ValueError(f"quantized tensor {fqn!r} has no in-memory name mapping")
+            if fqn.endswith(_ENGRAM_WEIGHT_SUFFIXES):
+                out[fqn] = hf_state_dict[fqn]
+                new_quantized[fqn] = idx
+            else:
+                raise ValueError(f"quantized tensor {fqn!r} has no in-memory name mapping")
 
     merged, merged_plan = _merge_routed_experts(hf_state_dict, quantized_fqns)
     out.update(merged)

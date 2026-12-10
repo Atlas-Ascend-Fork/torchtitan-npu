@@ -241,12 +241,9 @@ class TrainerEx(Trainer):
                 "Applying TorchAO-NPU quantization recipe=%s before Trainer initialization",
                 quantization_config.recipe,
             )
-            # GraphTrainer's pass pipeline compiles the training step, not individual model regions.
-            model_compile_enabled = getattr(config.compile, "model", None) is not None
             config.model = apply_quantization_converter(
                 config.model,
                 quantization_config,
-                model_compile_enabled=model_compile_enabled,
                 override_config=config.override,
             )
 

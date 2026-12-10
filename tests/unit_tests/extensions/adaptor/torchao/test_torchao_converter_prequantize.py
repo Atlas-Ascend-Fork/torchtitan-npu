@@ -74,7 +74,7 @@ def test_default_whitelist_excludes_stacked_gate_up(family):
     )
     quantization = _quantization_config(enable_fsdp_prequantize=True)
 
-    converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, quantization)
 
     flags = _collect_flags(converted)
     assert flags, "debugmodel must expose quantized Linear nodes"
@@ -93,7 +93,6 @@ def test_full_a5_graphtrainer_quantizes_shared_and_routed_experts():
     converted = apply_quantization_converter(
         config.model,
         config.extension.quantization,
-        model_compile_enabled=False,
         override_config=config.override,
     )
     for suffix, config_type, prequantize in (
@@ -125,7 +124,7 @@ def test_user_whitelist_disables_non_whitelisted_weights():
         fsdp_prequantize_fqns=[".attention.wq_a"],
     )
 
-    converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, quantization)
 
     flags = _collect_flags(converted)
     wq_a = [flag for fqn, flag in flags.items() if fqn.endswith(".attention.wq_a")]
@@ -143,7 +142,7 @@ def test_whitelist_pattern_matching_nothing_raises():
     )
 
     with pytest.raises(ValueError, match="matched no quantized weight"):
-        apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+        apply_quantization_converter(spec, quantization)
 
 
 def test_explicit_empty_whitelist_with_master_switch_raises():
@@ -152,7 +151,7 @@ def test_explicit_empty_whitelist_with_master_switch_raises():
     quantization = _quantization_config(enable_fsdp_prequantize=True, fsdp_prequantize_fqns=[])
 
     with pytest.raises(ValueError, match="explicitly empty"):
-        apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+        apply_quantization_converter(spec, quantization)
 
 
 def test_master_switch_off_leaves_policy_inert():
@@ -160,7 +159,7 @@ def test_master_switch_off_leaves_policy_inert():
     spec = build_model_config("debugmodel", num_mtp_layers=0, parallelism=ParallelismConfig())
     quantization = _quantization_config(enable_fsdp_prequantize=False)
 
-    converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, quantization)
 
     flags = _collect_flags(converted)
     assert flags and not any(flags.values()), "disabled master switch must keep every weight off pre-quantize"
@@ -178,7 +177,7 @@ def test_default_whitelist_covers_every_prequantizable_projection():
     """
     spec = build_model_config("debugmodel", num_mtp_layers=0, parallelism=ParallelismConfig())
     quantization = _quantization_config(enable_fsdp_prequantize=True)
-    converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, quantization)
 
     defaults = get_model_config(_model_type_for_config(spec)).prequantize_default_fqns
     all_patterns = tuple(pattern for scope in defaults.values() for pattern in scope)
@@ -199,7 +198,7 @@ def test_mxfp4_communication_keeps_dense_fp8_and_experts_mxfp4():
         enable_fsdp_prequantize=True,
         fsdp_prequantize_dtype="mxfp4",
     )
-    converted = apply_quantization_converter(spec, config, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, config)
     dense = [
         (fqn, node._torchao_npu_config.weight_config)
         for fqn, node, _, _ in converted.traverse(Linear.Config)
@@ -229,7 +228,7 @@ def test_mxfp4_communication_config_reaches_only_selected_experts():
         fsdp_prequantize_dtype="mxfp4",
         fsdp_prequantize_fqns=[".feed_forward.routed_experts.w13", ".feed_forward.routed_experts.w2"],
     )
-    converted = apply_quantization_converter(spec, config, model_compile_enabled=False)
+    converted = apply_quantization_converter(spec, config)
     experts = list(converted.traverse(GroupedLinear.Config))
     assert experts
     for _, node, _, _ in experts:
@@ -248,7 +247,7 @@ def test_prequantize_policy_groups_enabled_and_disabled_logs(caplog):
     )
 
     with caplog.at_level(logging.DEBUG):
-        converted = apply_quantization_converter(spec, quantization, model_compile_enabled=False)
+        converted = apply_quantization_converter(spec, quantization)
 
     all_flags = {
         fqn: node._torchao_npu_config.weight_config.fsdp_prequantize

@@ -92,17 +92,17 @@ class BatchedLinearLoRA(BatchedLinear):
 
 @dataclass(kw_only=True, slots=True)
 class DeepSeekLoRATransform(LoRATransform):
-    """Preserve DeepSeek's frozen indexer policy with the upstream transform."""
+    """Preserve DeepSeek's frozen indexer and Engram policy with the upstream transform."""
 
     def transform(self, model):
-        frozen_indexers = {}
+        frozen_submodules = {}
         parameterless_configs = {}
         freeze = LoRATransform(target_modules=[])
         for fqn, cfg, _, attr in model.traverse(Module.Config, recurse=True):
             if type(cfg) is ComplexRoPE.Config or attr == "inner_indexer":
                 parameterless_configs[fqn] = cfg
-            if attr == "indexer":
-                frozen_indexers[fqn] = freeze.transform(copy.deepcopy(cfg))
+            if attr in {"indexer", "engram"}:
+                frozen_submodules[fqn] = freeze.transform(copy.deepcopy(cfg))
         transformed = super(DeepSeekLoRATransform, self).transform(model)
         # v0.4.0 dispatches only Linear/GroupedLinear; adapt the per-head projection here.
         targets = self.target_modules
@@ -118,9 +118,9 @@ class DeepSeekLoRATransform(LoRATransform):
             elif isinstance(attr, str):
                 setattr(parent, attr, new_cfg)
         for fqn, _, parent, attr in transformed.traverse(Module.Config, recurse=True):
-            if fqn in frozen_indexers:
+            if fqn in frozen_submodules:
                 assert parent is not None and isinstance(attr, str)
-                setattr(parent, attr, frozen_indexers[fqn])
+                setattr(parent, attr, frozen_submodules[fqn])
         # RoPE and selection have no trainable parameters. Preserve their exact override targets.
         for fqn, _, parent, attr in transformed.traverse(Module.Config, recurse=True):
             if fqn in parameterless_configs and isinstance(attr, str):
