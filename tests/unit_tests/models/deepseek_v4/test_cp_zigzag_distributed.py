@@ -165,7 +165,7 @@ def _window_worker(rank, rendezvous, layout):
         attention.group = dist.group.WORLD
         plan = metadata.xchg.swa
         # A rank without a remote halo must still participate in compiled checkpoint replay.
-        assert plan.send_counts.sum().item() > 0 and plan.recv_counts.sum().item() > 0
+        assert sum(t.numel() for t in plan.send_per_peer) > 0 and sum(t.numel() for t in plan.recv_per_peer) > 0
         head, tail = attention._exchange_window(keys, plan)
         loss = head.square().sum() * (rank + 1)
         if tail is not None:

@@ -98,7 +98,8 @@ def _subgroup_worker(rank: int, rendezvous: str, intra: int) -> None:
             )
         # The splits are the ones the production metadata build produced for this subgroup.
         assert local.xchg is not None
-        _compare(mesh, local.xchg.cmp.send_counts.tolist(), local.xchg.cmp.recv_counts.tolist())
+        plan = local.xchg.cmp
+        _compare(mesh, [t.numel() for t in plan.send_per_peer], [t.numel() for t in plan.recv_per_peer])
     finally:
         dist.destroy_process_group()
 
@@ -181,9 +182,7 @@ def test_the_mesh_hook_builds_the_domains_once(monkeypatch) -> None:
 
     monkeypatch.setattr(cp_exchange, "_group", group)
     monkeypatch.setattr(cp_exchange, "_DEGREE", 2)
-    mesh = SimpleNamespace(
-        mesh_dim_names=("cp",), mesh=torch.arange(8), size=lambda: 8, get_local_rank=lambda: 4
-    )
+    mesh = SimpleNamespace(mesh_dim_names=("cp",), mesh=torch.arange(8), size=lambda: 8, get_local_rank=lambda: 4)
     first = cp_exchange._domain_of(mesh)
     second = cp_exchange._domain_of(mesh)
     assert first is second  # cached, so a second run does not create the groups again

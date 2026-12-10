@@ -51,8 +51,8 @@ def _to_chunks(tensor: torch.Tensor, plan, *, group) -> torch.Tensor:
 
     moved = all_to_all_single(
         tensor.squeeze(0)[torch.argsort(plan.recv_index)],
-        output_split_sizes=plan.send_counts.tolist(),
-        input_split_sizes=plan.recv_counts.tolist(),
+        output_split_sizes=[t.numel() for t in plan.send_per_peer],
+        input_split_sizes=[t.numel() for t in plan.recv_per_peer],
         group=group,
     )
     if plan.send_index is not None:

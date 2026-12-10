@@ -42,10 +42,11 @@ class CPAttention(_CPKernel):
 
     def _exchange_window(self, win_k, metadata):
         local = win_k.squeeze(0)
+        # Split sizes are backed (per-peer numel()), not unbacked .tolist() counts.
         received = all_to_all_single(
             local.index_select(0, metadata.send_index),
-            output_split_sizes=metadata.recv_counts.tolist(),
-            input_split_sizes=metadata.send_counts.tolist(),
+            output_split_sizes=[t.numel() for t in metadata.recv_per_peer],
+            input_split_sizes=[t.numel() for t in metadata.send_per_peer],
             group=self.group,
         )
         available = torch.cat((local, received))
@@ -153,8 +154,8 @@ class ContextParallelCompressorMixin:
             tokens = tokens.index_select(0, metadata.send_index)
         received = all_to_all_single(
             tokens,
-            output_split_sizes=metadata.recv_counts.tolist(),
-            input_split_sizes=metadata.send_counts.tolist(),
+            output_split_sizes=[t.numel() for t in metadata.recv_per_peer],
+            input_split_sizes=[t.numel() for t in metadata.send_per_peer],
             group=self.group,
         )
         return received.index_select(0, metadata.recv_index).unsqueeze(0)

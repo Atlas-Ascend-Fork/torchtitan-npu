@@ -36,11 +36,12 @@ def _xchg_metadata(token_locations, requested_tokens, *, rank):
     outgoing = [tokens[owners[tokens] == rank] for tokens in requested_tokens]
     wanted = requested_tokens[rank]
     incoming = [wanted[owners[wanted] == peer] for peer in range(len(requested_tokens))]
-    # Tensor counts keep the split values symbolic inside the compiled exchange.
+    # Per-peer index tensors: numel() is a backed split size (a shape), so inductor
+    # emits its definition; counts read back via .tolist() would be unbacked SymInts.
     return (
         token_locations[torch.cat(outgoing)] % local_length,
-        torch.tensor([tokens.numel() for tokens in outgoing], dtype=torch.int64, device="cpu"),
-        torch.tensor([tokens.numel() for tokens in incoming], dtype=torch.int64, device="cpu"),
+        tuple(outgoing),
+        tuple(incoming),
         torch.cat(incoming),
     )
 
@@ -49,8 +50,8 @@ def _xchg_metadata(token_locations, requested_tokens, *, rank):
 class FlattenMetadata:
     """Restore the compressor's contiguous global token interval."""
 
-    send_counts: torch.Tensor
-    recv_counts: torch.Tensor
+    send_per_peer: tuple[torch.Tensor, ...]
+    recv_per_peer: tuple[torch.Tensor, ...]
     send_index: torch.Tensor | None
     recv_index: torch.Tensor
 
@@ -59,13 +60,15 @@ class FlattenMetadata:
         token_locations = torch.argsort(permutation.flatten())
         local_length = permutation.numel() // cp_size
         requested = list(torch.arange(permutation.numel(), device=permutation.device).split(local_length))
-        send_index, send_counts, recv_counts, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
+        send_index, send_per_peer, recv_per_peer, received_tokens = _xchg_metadata(
+            token_locations, requested, rank=cp_rank
+        )
         if torch.equal(send_index, torch.arange(local_length, device=permutation.device)):
             send_index = None
         return cls(
             send_index=send_index,
-            send_counts=send_counts,
-            recv_counts=recv_counts,
+            send_per_peer=send_per_peer,
+            recv_per_peer=recv_per_peer,
             recv_index=torch.argsort(received_tokens),
         )
 
@@ -74,8 +77,8 @@ class FlattenMetadata:
 class WindowMetadata:
     """Fetch missing window tokens; head/tail index [local keys, received keys]."""
 
-    send_counts: torch.Tensor
-    recv_counts: torch.Tensor
+    send_per_peer: tuple[torch.Tensor, ...]
+    recv_per_peer: tuple[torch.Tensor, ...]
     send_index: torch.Tensor
     head_index: torch.Tensor
     tail_index: torch.Tensor | None
@@ -102,15 +105,17 @@ class WindowMetadata:
             # with no remote halo must participate when checkpointing replays it.
             local_key = permutation.reshape(cp_size, local_length)[peer, :1]
             requested.append(torch.cat((remote, local_key)))
-        send_index, send_counts, recv_counts, received_tokens = _xchg_metadata(token_locations, requested, rank=cp_rank)
+        send_index, send_per_peer, recv_per_peer, received_tokens = _xchg_metadata(
+            token_locations, requested, rank=cp_rank
+        )
         token_to_buffer = token_locations % local_length
         token_to_buffer[received_tokens] = (
             torch.arange(received_tokens.numel(), device=permutation.device) + local_length
         )
         return cls(
             send_index=send_index,
-            send_counts=send_counts,
-            recv_counts=recv_counts,
+            send_per_peer=send_per_peer,
+            recv_per_peer=recv_per_peer,
             head_index=token_to_buffer[head_window.token_ids(cp_rank)],
             tail_index=None if tail_window is None else token_to_buffer[tail_window.token_ids(cp_rank)],
         )
@@ -134,6 +139,20 @@ class CPExchanges:
 for metadata_type in (KernelFrame, FlattenMetadata, WindowMetadata, CPExchanges):
     if metadata_type not in SUPPORTED_NODES:
         register_dataclass(metadata_type, serialized_type_name=f"{metadata_type.__module__}.{metadata_type.__name__}")
+
+
+def _mark_exchange_split_sizes(xchg: CPExchanges) -> None:
+    """Keep the all-to-all split sizes dynamic without unbacked annotations.
+
+    ``mark_dynamic`` records an input range constraint that the varying split lengths
+    violate on A3 (``ConstraintViolationError``), so use the weak marking Dynamo
+    accepts for these dataclass leaves. Leaving the size backed still lets inductor
+    emit the symbol definition, while no ``_dynamo_unbacked_indices`` keeps it out of
+    the backward wrapper.
+    """
+    for plan in (xchg.cmp, xchg.swa):
+        for tensor in (*plan.send_per_peer, *plan.recv_per_peer):
+            torch._dynamo.maybe_mark_dynamic(tensor, 0)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -294,6 +313,8 @@ class DeepSeekV4Metadata:
             # GraphTrainer's tracer reads the dim-0 annotation; the underscore name is the
             # dynamo contract (torchtitan experiments/graph_trainer/dynamic_shapes.py).
             setattr(tensor, "_dynamo_unbacked_indices", {0})  # noqa: B010
+        if self.xchg is not None:
+            _mark_exchange_split_sizes(self.xchg)
 
     def _query_chunk(self, query: DocumentRanges, window: DocumentRanges) -> Self:
         chunk = query.end - query.start
