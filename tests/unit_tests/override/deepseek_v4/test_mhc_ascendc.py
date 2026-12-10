@@ -5,7 +5,12 @@
 
 """Exercise the fused HcPre override with a CPU stand-in for the CANN kernel."""
 
+import json
+import os
+import subprocess
+import sys
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,12 +22,21 @@ from torchtitan_npu.ops.ascendc import mhc as mhc_ops
 from torchtitan_npu.override.deepseek_v4.mhc import ascendc
 from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
 
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _POSITIONAL_ARGS = (
     "Tensor x, Tensor phi, Tensor alpha, Tensor bias, "
     "int hcMult, int numIters, float hcEps, float normEps, bool outFlag"
 )
 _OUTPUTS = "(Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
 _NAMESPACES = count()
+
+# Map each mHC backend to its (override module, ops module); ops paths are not uniform.
+_BACKEND_MODULES: dict[str, tuple[str, str]] = {
+    "ascendc": ("torchtitan_npu.override.deepseek_v4.mhc.ascendc", "torchtitan_npu.ops.ascendc.mhc"),
+    "tilelang": ("torchtitan_npu.override.deepseek_v4.mhc.tilelang", "torchtitan_npu.ops.tilelang"),
+    "triton": ("torchtitan_npu.override.deepseek_v4.mhc.triton", "torchtitan_npu.ops.triton.mhc"),
+}
+_ALL_BACKEND_MODULES = tuple(module for modules in _BACKEND_MODULES.values() for module in modules)
 
 
 @pytest.fixture(params=["legacy", "keyword-only"])
@@ -154,3 +168,144 @@ def test_mhc_pre_bf16_module_backward_uses_kernel_output_dtype(cpu_mhc, mhc_pre_
     torch.testing.assert_close(grad_res, torch.ones((1, 3, pre.hc_mult**2), dtype=torch.float32))
     torch.testing.assert_close(x.grad, torch.ones_like(x))
     torch.testing.assert_close(model.hc_fn.grad, torch.full_like(model.hc_fn, 2.0))
+
+
+_MHC_BACKEND_LAZY_CASES = [
+    pytest.param(
+        "ascendc",
+        [
+            "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_pre",
+            "torchtitan_npu.override.deepseek_v4.mhc.asc_hc_post",
+        ],
+        {"HcPre": "AscHcPre.Config", "HcPost": "AscHcPost.Config"},
+        id="ascendc",
+    ),
+    pytest.param(
+        "tilelang",
+        [
+            "torchtitan_npu.override.deepseek_v4.mhc.tilelang_hc_pre",
+            "torchtitan_npu.override.deepseek_v4.mhc.tilelang_hc_post",
+            "torchtitan_npu.override.deepseek_v4.mhc.tilelang_hc_head",
+        ],
+        {
+            "HcPre": "TilelangHcPre.Config",
+            "HcPost": "TilelangHcPost.Config",
+            "HcHead": "TilelangHcHead.Config",
+        },
+        id="tilelang",
+    ),
+    pytest.param(
+        "triton",
+        [
+            "torchtitan_npu.override.deepseek_v4.mhc.triton_hc_pre",
+            "torchtitan_npu.override.deepseek_v4.mhc.triton_hc_post",
+            "torchtitan_npu.override.deepseek_v4.mhc.triton_hc_head",
+        ],
+        {
+            "HcPre": "TritonHcPre.Config",
+            "HcPost": "TritonHcPost.Config",
+            "HcHead": "TritonHcHead.Config",
+        },
+        id="triton",
+    ),
+]
+
+
+@pytest.mark.parametrize(("backend", "entries", "expected_configs"), _MHC_BACKEND_LAZY_CASES)
+def test_mhc_package_lazily_imports_optional_backends(backend, entries, expected_configs):
+    """Importing ``mhc`` and selecting one backend must not load sibling optional backends."""
+    expected_loaded = list(_BACKEND_MODULES[backend])
+    expected_absent = [module for module in _ALL_BACKEND_MODULES if module not in expected_loaded]
+    payload = json.dumps(
+        {
+            "backend": backend,
+            "entries": entries,
+            "all_backend_modules": list(_ALL_BACKEND_MODULES),
+            "expected_loaded": expected_loaded,
+            "expected_absent": expected_absent,
+            "expected_configs": expected_configs,
+        }
+    )
+    code = f"""
+import json
+import sys
+import types
+from typing import Any
+
+spec = json.loads({payload!r})
+
+import torchtitan_npu.override.deepseek_v4.mhc  # noqa: F401
+
+for forbidden in spec["all_backend_modules"]:
+    assert forbidden not in sys.modules, f"eagerly imported {{forbidden}}"
+
+if spec["backend"] == "ascendc":
+    from tests.unit_tests.conftest import install as install_cann_stub
+
+    install_cann_stub()
+elif spec["backend"] == "triton":
+    # Minimal stub covering current module-level imports of ops/triton/mhc/*.py
+    # (all kernel tl.*/tlx.* calls live inside function bodies); __getattr__ keeps
+    # future module-level type/constexpr annotations from failing on the stub.
+    triton_mod = types.ModuleType("triton")
+    triton_mod.jit = lambda fn=None, **kwargs: fn if fn is not None else (lambda inner: inner)
+    def _stub_getattr(name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return Any
+
+    tl_mod = types.ModuleType("triton.language")
+    tl_mod.constexpr = Any
+    tl_mod.__getattr__ = _stub_getattr
+    extra_mod = types.ModuleType("triton.language.extra")
+    cann_mod = types.ModuleType("triton.language.extra.cann")
+    ext_mod = types.ModuleType("triton.language.extra.cann.extension")
+    ext_mod.__getattr__ = _stub_getattr
+    triton_mod.language = tl_mod
+    tl_mod.extra = extra_mod
+    extra_mod.cann = cann_mod
+    cann_mod.extension = ext_mod
+    sys.modules["triton"] = triton_mod
+    sys.modules["triton.language"] = tl_mod
+    sys.modules["triton.language.extra"] = extra_mod
+    sys.modules["triton.language.extra.cann"] = cann_mod
+    sys.modules["triton.language.extra.cann.extension"] = ext_mod
+
+from torchtitan.config import apply_overrides
+from torchtitan.models.deepseek_v4.mhc import HcHead, HcPost, HcPre
+from torchtitan_npu_recipes.tests.models.deepseek_v4 import deepseek_v4_debugmodel
+
+config = deepseek_v4_debugmodel()
+config.override.imports = spec["entries"]
+apply_overrides(config.override, config)
+
+for required in spec["expected_loaded"]:
+    assert required in sys.modules, f"expected {{required}} to be imported"
+for forbidden in spec["expected_absent"]:
+    assert forbidden not in sys.modules, f"{{spec['backend']}} selection imported {{forbidden}}"
+
+targets = {{"HcPre": HcPre.Config, "HcPost": HcPost.Config, "HcHead": HcHead.Config}}
+for key, expected_qualname in spec["expected_configs"].items():
+    nodes = [node for _, node, _, _ in config.model.traverse(targets[key])]
+    assert nodes, f"missing {{key}} nodes in config"
+    assert all(node.__class__.__qualname__ == expected_qualname for node in nodes)
+"""
+    env = os.environ.copy()
+    pythonpath_entries = [str(_REPO_ROOT)]
+    torchtitan_dir = os.environ.get("TORCHTITAN_DIR", os.path.expanduser("~/workspace/torchtitan"))
+    if os.path.isdir(torchtitan_dir):
+        pythonpath_entries.append(torchtitan_dir)
+    if env.get("PYTHONPATH"):
+        pythonpath_entries.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
+    env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    env["ASCEND_RT_VISIBLE_DEVICES"] = ""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
