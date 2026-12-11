@@ -54,6 +54,8 @@ class RecipeContext:
     enable_sparse_attention_quantization: bool = False
     li_quantization: LIQuantization | None = None
     kv_norm_quantization: object | None = None
+    w4a8_fqns: tuple[str, ...] | None = None
+    w8a8_fqns: tuple[str, ...] | None = None
     unified_npu_quant_modules: Annotated[tuple[type, ...] | None, tyro.conf.Suppress] = None
     specific_npu_quant_modules: dict[type, type] | None = None
     model_config: object | None = None
@@ -62,27 +64,26 @@ class RecipeContext:
 
 @dataclass(frozen=True)
 class ParamSwapSpec:
-    """One param-swap specification: concrete swap config + filter (+ optional scope)."""
+    """One param-swap specification: swap config + filter + prequantize whitelist.
+
+    The prequantize whitelist is resolved per spec, in this order:
+
+    1. an explicit ``--extension.quantization.fsdp-prequantize-fqns`` override;
+    2. ``prequantize_fqns`` -- for recipes whose quantize set is resolved at
+       recipe-build time (e.g. the Qwen3.5 MIX buckets);
+    3. ``scope`` looked up in the model family's default whitelist table.
+    """
 
     swap_config: ParamSwapConfig
     filter: ConfigFilterFn
     scope: str | None = None
+    prequantize_fqns: tuple[str, ...] | None = None
 
 
 class FilterSpec(TypedDict):
     """How one config-tree scope's filter is described declaratively."""
 
     suffixes: tuple[str, ...]
-
-
-_SUPPORTED_RECIPES = (
-    "all_mxfp8",
-    "all_hif8",
-    "mix",
-    "all_block_fp8",
-    "W4A8_MXFP",
-    "W8A8_MXFP8",
-)
 
 
 _npu_quantized_module_cache: dict[type[Module], type[Module]] = {}
@@ -149,23 +150,27 @@ def _quantization_converter(
     )
 
 
-def _resolve_prequantize_fqns(
+def _resolve_prequantize_whitelist(
     user_fqns: list[str] | None,
     *,
     enabled: bool,
     prequantize_default_fqns: dict[str, tuple[str, ...]],
-) -> dict[str, tuple[str, ...]] | None:
+) -> tuple[tuple[str, ...] | None, dict[str, tuple[str, ...]] | None]:
+    """Return ``(explicit_user_whitelist, per_scope_defaults)``.
+
+    The two are mutually exclusive: an explicit CLI whitelist replaces every
+    recipe default, so callers use it directly and ignore the scope table.
+    """
     if not enabled:
-        return None
-    if user_fqns is None:
-        logger.info(
-            "fsdp_prequantize whitelist = recipe default (%s)",
-            {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
-        )
-        return dict(prequantize_default_fqns)
-    logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
-    resolved = tuple(user_fqns)
-    return dict.fromkeys(prequantize_default_fqns, resolved)
+        return None, None
+    if user_fqns is not None:
+        logger.info("fsdp_prequantize whitelist = user (%d patterns)", len(user_fqns))
+        return tuple(user_fqns), None
+    logger.info(
+        "fsdp_prequantize whitelist = recipe default (%s)",
+        {scope: list(fqns) for scope, fqns in prequantize_default_fqns.items()},
+    )
+    return None, dict(prequantize_default_fqns)
 
 
 class NpuQuantizeConverter(QuantizationConverter):
@@ -206,6 +211,10 @@ class NpuQuantizeConverter(QuantizationConverter):
     def __init__(self, config: Config) -> None:
         self.config = config
         self.matched_prequantize_fqns: set[str] = set()
+        # Every config-tree FQN this converter claimed, regardless of the
+        # fsdp-prequantize policy. ``apply_quantization_converter`` uses it to
+        # fail fast when a user-supplied w4a8_fqns/w8a8_fqns pattern is stale.
+        self.matched_quantized_fqns: set[str] = set()
 
     def _apply_prequantize_policy(
         self,
@@ -300,6 +309,7 @@ class NpuQuantizeConverter(QuantizationConverter):
                 replacement_name = f"{quantized_cls.__qualname__}.Config"
             model_config = _replace_config(model_config, parent, attr, replacement)
             converted += 1
+            self.matched_quantized_fqns.add(fqn)
             replacement_logger.record(f"{type(config).__qualname__} -> {replacement_name}", f"model_spec.model.{fqn}")
 
         if converted == 0 and self.config.require_match:
@@ -433,7 +443,10 @@ def _recipe_converters(
     enable_save_quant_codes: bool = False,
     hif8_scale_interval: int = 1,
     hif8_amax_history_len: int = 16,
+    w4a8_fqns: list[str] | None = None,
+    w8a8_fqns: list[str] | None = None,
 ) -> list[QuantizationConverter.Config]:
+    """Build converters using MIX fields prepared by QuantizationExtensionConfig.validate()."""
     from .components import component_names_for_model, instantiate_component_for_model_and_name
     from .configs import get_model_config
 
@@ -441,7 +454,7 @@ def _recipe_converters(
     filters = model_quant_config.filters
     if filters is None:
         raise ValueError(f"model type {model_type!r} found, but filters config is missing")
-    prequantize_fqns_by_scope = _resolve_prequantize_fqns(
+    user_prequantize_fqns, prequantize_fqns_by_scope = _resolve_prequantize_whitelist(
         fsdp_prequantize_fqns,
         enabled=enable_fsdp_prequantize,
         prequantize_default_fqns=model_quant_config.prequantize_default_fqns,
@@ -459,6 +472,8 @@ def _recipe_converters(
         li_quantization=li_quantization,
         fsdp_prequantize_dtype=fsdp_prequantize_dtype,
         kv_norm_quantization=kv_norm_quantization,
+        w4a8_fqns=tuple(w4a8_fqns) if w4a8_fqns is not None else None,
+        w8a8_fqns=tuple(w8a8_fqns) if w8a8_fqns is not None else None,
         unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
         specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,
         model_config=model_config,
@@ -469,17 +484,27 @@ def _recipe_converters(
     if recipe_spec_func is None:
         supported = tuple(model_quant_config.recipe_matrix)
         raise ValueError(f"recipe for model {model_type.value!r} must be one of {supported}, got {recipe!r}")
-    if recipe in ("W4A8_MXFP", "W8A8_MXFP8") and enable_fsdp_prequantize and fsdp_prequantize_dtype == "mxfp4":
+    if (
+        recipe in ("W4A8_MXFP", "W8A8_MXFP8", "W4A8_W8A8_MIX")
+        and enable_fsdp_prequantize
+        and fsdp_prequantize_dtype == "mxfp4"
+    ):
         raise ValueError(
             f"Qwen3.5 recipe {recipe} supports only FP8 FSDP-prequantized dense weights; "
             "remove --extension.quantization.fsdp-prequantize-dtype mxfp4 or set it to fp8"
         )
     param_swap_specs = recipe_spec_func(filters, ctx)
 
-    def _scope_fqns(param_swap_spec: ParamSwapSpec) -> tuple[str, ...] | None:
-        if param_swap_spec.scope is None or prequantize_fqns_by_scope is None:
-            return None
+    def _prequantize_fqns(param_swap_spec: ParamSwapSpec) -> tuple[str, ...] | None:
         if not _is_prequantizing_block_mx(param_swap_spec.swap_config.weight_config):
+            return None
+        if param_swap_spec.scope is None and param_swap_spec.prequantize_fqns is None:
+            return None
+        if user_prequantize_fqns is not None:
+            return user_prequantize_fqns
+        if param_swap_spec.prequantize_fqns is not None:
+            return param_swap_spec.prequantize_fqns
+        if prequantize_fqns_by_scope is None or param_swap_spec.scope is None:
             return None
         return prequantize_fqns_by_scope.get(param_swap_spec.scope)
 
@@ -490,7 +515,7 @@ def _recipe_converters(
                 param_swap_spec.swap_config,
                 param_swap_spec.filter,
                 model_compile_enabled=model_compile_enabled,
-                prequantize_fqns=_scope_fqns(param_swap_spec),
+                prequantize_fqns=_prequantize_fqns(param_swap_spec),
                 unified_npu_quant_modules=model_quant_config.unified_npu_quant_modules,
                 specific_npu_quant_modules=model_quant_config.specific_npu_quant_modules,
             )

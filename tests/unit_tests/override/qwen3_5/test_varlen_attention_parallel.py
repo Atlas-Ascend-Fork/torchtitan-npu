@@ -147,7 +147,10 @@ def _exchange_worker(rank, rendezvous):
             (2, False, (0, 2, 8, 10, 11, 16), 0.25),
             (2, True, (0, 4, 8, 12, 16), None),
         ]
-        with patch.object(torch.ops.npu, "npu_fusion_attention_v3", _receiver(calls), create=True):
+        with (
+            patch("torchtitan_npu.override.qwen3_5.varlen_attention._IS_A5", False),
+            patch.object(torch.ops.npu, "npu_fusion_attention_v3", _receiver(calls), create=True),
+        ):
             for kv_heads, k_is_gathered, offsets, scale in cases:
                 metadata = _metadata(offsets)
                 _compare_one_exchange(

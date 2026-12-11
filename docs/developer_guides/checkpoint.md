@@ -319,6 +319,7 @@ python -m torchtitan_npu.tools.checkpoint_conversion.export_quantized_vllm \
 | `mix`、`all_block_fp8` + `--enable_mxfp4_qat` | routed expert 为 `W4A8_MXFP`，dense 仍为 `W8A8_MXFP8` |
 | `W4A8_MXFP`（Qwen3.5，内置 MXFP4） | `W4A8_MXFP` |
 | `W8A8_MXFP8`（Qwen3.5） | `W8A8_MXFP8` |
+| `W4A8_W8A8_MIX`（Qwen3.5） | 按投影分别写入 `W4A8_MXFP` 与 `W8A8_MXFP8` |
 | `all_hif8` | 不支持，构建计划阶段报错 |
 
 表中的类型是 `quant_model_description.json` 里每个权重的条目；顶层 `model_quant_type` 只有在所有
@@ -331,6 +332,8 @@ expert，`all_mxfp8` 与 Qwen3.5 的 recipe 不读取该开关（Qwen3.5 `W4A8_M
 serving-only 权重（V4.1 `.engram.wkv`）借用 dense 配置；任何量化目标缺配置都会报错，而不是导出
 与训练不一致的权重。回放模式下传入 `--enable_mxfp4_qat` 或 `--dst_type_max` 会报错，需改用
 `--recipe`。
+
+Qwen3.5 使用 `W4A8_W8A8_MIX` 时可追加 `--w4a8_fqns` 和 `--w8a8_fqns` 指定配置树或 HF 权重后缀。两个参数省略时使用训练 recipe 的默认投影集合，显式空字符串表示对应 bucket 不选择权重。DeltaNet 的 `in_proj_q/k/v` 在 HF 中融合为一个 `linear_attn.in_proj_qkv.weight`，选择其中一部分会在计划构建阶段报错。训练侧配置字段和导出侧命令参数使用不同的命名形式，需按对应入口填写。
 
 ### 输出与校验
 

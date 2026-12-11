@@ -60,6 +60,8 @@ if __package__:
         VISION_BIAS_RE,
         VISION_PREFIXES,
         get_quantization_export_rule,
+        parse_fqn_list,
+        qwen35_hf_weight_suffixes,
     )
 else:
     # Script mode: this file's directory is on sys.path, and the sibling modules
@@ -89,6 +91,8 @@ else:
         VISION_BIAS_RE,
         VISION_PREFIXES,
         get_quantization_export_rule,
+        parse_fqn_list,
+        qwen35_hf_weight_suffixes,
     )
 
 logger = logging.getLogger(__name__)
@@ -122,7 +126,15 @@ def _model_type(model_name: str):
     return model_type
 
 
-def build_recipe_plan(recipe: str, *, model_name: str, enable_mxfp4_qat: bool, dst_type_max: float = 0.0):
+def build_recipe_plan(
+    recipe: str,
+    *,
+    model_name: str,
+    enable_mxfp4_qat: bool,
+    dst_type_max: float = 0.0,
+    w4a8_fqns: list[str] | None = None,
+    w8a8_fqns: list[str] | None = None,
+):
     """Use the model's training recipe factory with checkpoint tensor-name filters."""
     from torchao_npu.quantization.filters import match_fqn_regex, match_fqn_suffix
     from torchao_npu.quantization.quant_configs import BlockMXQuantizeConfig, MXQuantizeConfig
@@ -130,6 +142,8 @@ def build_recipe_plan(recipe: str, *, model_name: str, enable_mxfp4_qat: bool, d
     from torchtitan_npu.extensions.adaptor.torchao.configs import get_model_config
     from torchtitan_npu.extensions.adaptor.torchao.recipes import RecipeContext
 
+    if recipe != "W4A8_W8A8_MIX" and (w4a8_fqns is not None or w8a8_fqns is not None):
+        raise ValueError("w4a8_fqns/w8a8_fqns require recipe 'W4A8_W8A8_MIX'")
     model_type = _model_type(model_name)
     matrix = get_model_config(model_type).recipe_matrix
     if recipe not in matrix:
@@ -148,6 +162,8 @@ def build_recipe_plan(recipe: str, *, model_name: str, enable_mxfp4_qat: bool, d
         fsdp_prequantize_dtype="fp8",
         enable_mxfp4_qat=enable_mxfp4_qat,
         dst_type_max=dst_type_max,
+        w4a8_fqns=tuple(w4a8_fqns) if w4a8_fqns is not None else None,
+        w8a8_fqns=tuple(w8a8_fqns) if w8a8_fqns is not None else None,
     )
     specs = matrix[recipe](filters, ctx)
     for spec in specs:
@@ -155,7 +171,37 @@ def build_recipe_plan(recipe: str, *, model_name: str, enable_mxfp4_qat: bool, d
         if not (type(weight_config) is MXQuantizeConfig or isinstance(weight_config, BlockMXQuantizeConfig)):
             raise ValueError(f"recipe {recipe!r}: export does not support {type(weight_config).__name__}")
         quant_description_type(weight_config)
+    if recipe == "W4A8_W8A8_MIX":
+        suffixes = [qwen35_hf_weight_suffixes(spec.prequantize_fqns or (), field="recipe FQNs") for spec in specs]
+        for next_index, left in enumerate(suffixes, start=1):
+            for right in suffixes[next_index:]:
+                if any(a == b or a.endswith(b) or b.endswith(a) for a in left for b in right):
+                    raise ValueError("W4A8/W8A8 selections overlap after mapping to fused HF weights")
+        return [(spec.swap_config, match_fqn_suffix(*fqns)) for spec, fqns in zip(specs, suffixes, strict=True)]
     return [(spec.swap_config, spec.filter) for spec in specs]
+
+
+def _validate_fqn_coverage(hf_state_dict, suffixes, vision_prefixes=VISION_PREFIXES) -> None:
+    excluded_prefixes = (*vision_prefixes, *MTP_PREFIXES)
+    eligible_fqns = [
+        fqn
+        for fqn, value in hf_state_dict.items()
+        if not fqn.startswith(excluded_prefixes) and value.is_floating_point()
+    ]
+    missing = [suffix for suffix in suffixes if not any(fqn.endswith(suffix) for fqn in eligible_fqns)]
+    if missing:
+        raise ValueError(f"recipe FQN patterns matched no exportable weights: {missing}")
+
+
+def _validate_recipe_coverage(plan, hf_state_dict, vision_prefixes=VISION_PREFIXES) -> None:
+    for index, (_, filter_fn) in enumerate(plan):
+        if not any(
+            not fqn.startswith((*vision_prefixes, *MTP_PREFIXES))
+            and value.is_floating_point()
+            and filter_fn(nn.Parameter(value, requires_grad=False), fqn)
+            for fqn, value in hf_state_dict.items()
+        ):
+            raise ValueError(f"mixed recipe entry {index} matched no exportable weights")
 
 
 def _same_quantization_config(left, right) -> bool:
@@ -358,8 +404,12 @@ def _resolve_quantization_plan(
     dst_type_max: float,
     input_dir: Path,
     vision_prefixes: tuple[str, ...] = VISION_PREFIXES,
+    w4a8_fqns: list[str] | None = None,
+    w8a8_fqns: list[str] | None = None,
 ) -> tuple[list, str]:
     """Resolve the export plan and return ``(plan, description)``."""
+    if recipe is None and (w4a8_fqns is not None or w8a8_fqns is not None):
+        raise ValueError("w4a8_fqns/w8a8_fqns require explicit recipe 'W4A8_W8A8_MIX'")
     _reject_recipe_flags_when_replaying(
         recipe=recipe,
         extracted=extracted,
@@ -372,7 +422,14 @@ def _resolve_quantization_plan(
             model_name=model_name,
             enable_mxfp4_qat=enable_mxfp4_qat,
             dst_type_max=dst_type_max,
+            w4a8_fqns=w4a8_fqns,
+            w8a8_fqns=w8a8_fqns,
         )
+        if recipe == "W4A8_W8A8_MIX":
+            _validate_recipe_coverage(plan, hf_state_dict, vision_prefixes)
+            for name, fqns in (("w4a8_fqns", w4a8_fqns), ("w8a8_fqns", w8a8_fqns)):
+                if fqns is not None:
+                    _validate_fqn_coverage(hf_state_dict, qwen35_hf_weight_suffixes(fqns, field=name), vision_prefixes)
         return plan, f"recipe={recipe}"
 
     if not extracted:
@@ -1165,6 +1222,8 @@ def export_quantized_vllm(args: argparse.Namespace) -> None:
         dst_type_max=args.dst_type_max,
         input_dir=input_dir,
         vision_prefixes=vision_prefixes,
+        w4a8_fqns=getattr(args, "w4a8_fqns", None),
+        w8a8_fqns=getattr(args, "w8a8_fqns", None),
     )
     logger.info("%s plan: %s", plan_desc, _plan_summary(plan))
 
@@ -1295,10 +1354,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "With --recipe: serve routed-expert weights as MXFP4 for mix/all_block_fp8; "
-            "Qwen3.5 W4A8_MXFP enables MXFP4 for dense weights intrinsically."
+            "Qwen3.5 W4A8_MXFP and the W4A8_W8A8_MIX W4A8 bucket enable MXFP4 intrinsically."
         ),
     )
     parser.add_argument("--dst_type_max", type=float, default=0.0, help="With --recipe: FP4 target dtype maximum.")
+    for name in ("w4a8_fqns", "w8a8_fqns"):
+        parser.add_argument(
+            f"--{name}",
+            type=parse_fqn_list,
+            default=None,
+            help="Comma-separated config-tree or HF suffixes for W4A8_W8A8_MIX; omit for defaults.",
+        )
     parser.add_argument(
         "--needs_vision",
         action="store_true",

@@ -215,6 +215,82 @@ def test_qwen35_w4a8_mxfp_recipe_quantizes_only_dense_modules(converter_module):
     assert not converter.filter_fn(SimpleNamespace(), "lm_head")
 
 
+@pytest.mark.parametrize("explicit_selection", [False, True])
+def test_qwen35_mixed_recipe_configures_projection_precision(converter_module, explicit_selection):
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.qwen3_5 import model_registry
+
+    model_spec = model_registry("debugmodel")
+    attention_layer = next(i for i, layer in enumerate(model_spec.model.layers) if layer.attention is not None)
+    delta_layer = next(i for i, layer in enumerate(model_spec.model.layers) if layer.delta_net is not None)
+    quantization = QuantizationExtensionConfig(
+        enable_quantized_training=True,
+        enable_fsdp_prequantize=True,
+        recipe="W4A8_W8A8_MIX",
+        w4a8_fqns=[] if explicit_selection else None,
+        w8a8_fqns=[f"  ..layers.{attention_layer}.feed_forward.w1  "] if explicit_selection else None,
+    )
+    converted = converter_module.apply_quantization_converter(
+        model_spec, quantization, model_compile_enabled=False
+    ).model
+    attention = converted.layers[attention_layer]
+    delta = converted.layers[delta_layer]
+
+    ffn_weight = attention.feed_forward.w1._torchao_npu_config.weight_config
+    assert ffn_weight.fsdp_prequantize and ffn_weight.fsdp_prequantize_dtype == "fp8"
+    assert not hasattr(delta.delta_net.in_proj_a, "_torchao_npu_config")
+    if explicit_selection:
+        assert ffn_weight.mxfp4_fake_quantize_config is None
+        assert not hasattr(delta.feed_forward.w1, "_torchao_npu_config")
+        assert not hasattr(attention.attention.wq, "_torchao_npu_config")
+    else:
+        assert ffn_weight.mxfp4_fake_quantize_config.elem_dtype is torch.float4_e2m1fn_x2
+        for projection in (attention.attention.wq, delta.delta_net.in_proj_q):
+            config = projection._torchao_npu_config.weight_config
+            assert config.mxfp4_fake_quantize_config is None
+            assert config.fsdp_prequantize and config.fsdp_prequantize_dtype == "fp8"
+
+
+def test_qwen35_mixed_recipe_normalizes_direct_fqn_selection(converter_module):
+    converters = converter_module._recipe_converters(
+        "W4A8_W8A8_MIX",
+        model_type=converter_module.ModelType.QWEN3_5,
+        enable_mxfp4_qat=False,
+        dst_type_max=0.0,
+        enable_fsdp_prequantize=True,
+        model_compile_enabled=False,
+        w4a8_fqns=["  ..layers.0.feed_forward.w1  "],
+        w8a8_fqns=[],
+    )
+
+    (converter,) = converters
+    assert converter.filter_fn(SimpleNamespace(), "layers.0.feed_forward.w1")
+    assert not converter.filter_fn(SimpleNamespace(), "layers.1.feed_forward.w1")
+    assert converter.prequantize_fqns == ("layers.0.feed_forward.w1",)
+
+
+@pytest.mark.parametrize(
+    ("w4a8_fqns", "message"),
+    [
+        (["feed_forward.w1", "feed_forward.stale"], "matched no quantized projection"),
+        (["  ..layers.0.delta_net.in_proj_q  "], "overlapping w4a8_fqns/w8a8_fqns"),
+        ([". delta_net.in_proj_q"], "whitespace after a leading dot"),
+    ],
+)
+def test_qwen35_mixed_recipe_rejects_invalid_selection(converter_module, w4a8_fqns, message):
+    from torchtitan_npu.config.configs import QuantizationExtensionConfig
+    from torchtitan_npu.models.qwen3_5 import model_registry
+
+    with pytest.raises(ValueError, match=message):
+        converter_module.apply_quantization_converter(
+            model_registry("debugmodel"),
+            QuantizationExtensionConfig(
+                enable_quantized_training=True, recipe="W4A8_W8A8_MIX", w4a8_fqns=w4a8_fqns
+            ),
+            model_compile_enabled=False,
+        )
+
+
 def test_qwen35_w8a8_mxfp8_recipe_quantizes_only_dense_modules(converter_module):
     converters = converter_module._recipe_converters(
         "W8A8_MXFP8",
@@ -244,6 +320,8 @@ def test_qwen35_w8a8_mxfp8_recipe_quantizes_only_dense_modules(converter_module)
 @pytest.mark.parametrize(
     "fqn",
     [
+        "layers.0.delta_net.in_proj_a",
+        "layers.0.delta_net.in_proj_b",
         "vision_encoder.block.attn.wq",
         "vision_encoder.block.attn.wk",
         "vision_encoder.block.attn.wv",
@@ -254,21 +332,24 @@ def test_qwen35_w8a8_mxfp8_recipe_quantizes_only_dense_modules(converter_module)
         "vision_encoder.merger.fc2",
     ],
 )
-def test_qwen35_dense_recipes_exclude_vision_encoder(converter_module, recipe, fqn):
+def test_qwen35_dense_recipes_exclude_gates_and_vision_encoder(converter_module, recipe, fqn):
     converters = converter_module._recipe_converters(
         recipe,
         model_type=converter_module.ModelType.QWEN3_5,
         enable_mxfp4_qat=False,
         dst_type_max=7.0,
-        enable_fsdp_prequantize=False,
+        enable_fsdp_prequantize=True,
         model_compile_enabled=False,
     )
 
     assert len(converters) == 1
-    assert not converters[0].filter_fn(SimpleNamespace(), fqn)
+    converter = converters[0]
+    assert not converter.filter_fn(SimpleNamespace(), fqn)
+    assert ".delta_net.in_proj_q" in converter.prequantize_fqns
+    assert not any(fqn.endswith(suffix) for suffix in converter.prequantize_fqns)
 
 
-@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8"])
+@pytest.mark.parametrize("recipe", ["W4A8_MXFP", "W8A8_MXFP8", "W4A8_W8A8_MIX"])
 def test_qwen35_dense_prequantize_rejects_mxfp4_payload(converter_module, recipe):
     with pytest.raises(ValueError, match="supports only FP8 FSDP-prequantized dense weights"):
         converter_module._recipe_converters(
@@ -392,7 +473,7 @@ def test_family_configs_are_split_and_registered(converter_module):
         "sparse_attention",
     }
     assert component_names_for_model(converter_module.ModelType.QWEN3_5) == ()
-    assert tuple(qwen35.recipe_matrix) == ("W4A8_MXFP", "W8A8_MXFP8")
+    assert tuple(qwen35.recipe_matrix) == ("W4A8_MXFP", "W8A8_MXFP8", "W4A8_W8A8_MIX")
     assert tuple(qwen35.filters) == ("dense_model",)
 
     # Order is deterministic: component_names_for_model must preserve registration

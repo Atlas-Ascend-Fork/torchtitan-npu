@@ -281,6 +281,26 @@ def test_config_manager_parses_qwen35_dense_recipe(monkeypatch, tmp_path, recipe
     assert config.extension.quantization.recipe == recipe
 
 
+def test_config_manager_parses_mixed_precision_fqns(tmp_path):
+    config = ConfigManager().parse_args(
+        [
+            "--module", "torchtitan_npu.models.qwen3_5",
+            "--config", "qwen35_debugmodel",
+            "--hf-assets-path", str(tmp_path),
+            "--extension.quantization.enable-quantized-training",
+            "--extension.quantization.recipe", "W4A8_W8A8_MIX",
+            "--extension.quantization.w4a8-fqns", "",
+            "--extension.quantization.w8a8-fqns", "attention.wq, delta_net.in_proj_q",
+        ]
+    )
+
+    quantization = config.extension.quantization
+    quantization.validate()
+    assert quantization.recipe == "W4A8_W8A8_MIX"
+    assert quantization.w4a8_fqns == []
+    assert quantization.w8a8_fqns == ["attention.wq", "delta_net.in_proj_q"]
+
+
 def test_config_manager_splits_comma_joined_fsdp_prequantize_fqns(monkeypatch, tmp_path):
     """The A5 launch scripts pass the whitelist as one comma-joined argument."""
     module_name = "_torchtitan_npu_prequantize_fqns_config_registry"

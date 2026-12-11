@@ -22,6 +22,7 @@ QuantizationRecipe = Literal[
     "all_block_fp8",
     "W4A8_MXFP",
     "W8A8_MXFP8",
+    "W4A8_W8A8_MIX",
 ]
 LIQuantization = Literal["mxfp4", "mxfp8", "fp8", "hif8"]
 KVNormQuantization = Literal["mxfp8"]
@@ -162,8 +163,8 @@ class QuantizationExtensionConfig:
     recipe: QuantizationRecipe = "all_block_fp8"
     enable_mxfp4_qat: bool = False
     """Enable MXFP4 fake quant for DeepSeek routed experts in ``mix`` and
-    ``all_block_fp8``. Qwen3.5 ``W4A8_MXFP`` enables it intrinsically for dense
-    weights and does not require this switch.
+    ``all_block_fp8``. Qwen3.5 ``W4A8_MXFP`` / ``W4A8_W8A8_MIX`` enable it
+    intrinsically for their W4A8 dense weights and do not require this switch.
     """
     li_quantization: LIQuantization | None = None
     """LI Q/K format.
@@ -178,8 +179,9 @@ class QuantizationExtensionConfig:
 
     ``mxfp4`` requires MXFP4 QAT and only applies to DeepSeek routed experts.
     Selected dense weights retain FP8 communication under DeepSeek
-    ``all_block_fp8`` and Qwen3.5 ``W4A8_MXFP``/``W8A8_MXFP8``; selecting ``mxfp4`` for a
-    Qwen3.5 dense-model recipe is rejected when ``mxfp4`` is selected.
+    ``all_block_fp8`` and every Qwen3.5 dense-model recipe
+    (``W4A8_MXFP``/``W8A8_MXFP8``/``W4A8_W8A8_MIX``); selecting ``mxfp4`` for a
+    Qwen3.5 dense-model recipe is rejected.
     """
     fsdp_prequantize_fqns: list[str] | None = None
     """FQN suffix patterns that ENABLE FSDP pre-quantize, only meaningful with
@@ -189,6 +191,27 @@ class QuantizationExtensionConfig:
     the pre-quantize alignment contract fails fast at runtime with a fix hint.
     An explicitly empty list with the master switch on is a contradictory
     configuration and raises ``ValueError``.
+    """
+    w4a8_fqns: list[str] | None = None
+    """Config-tree FQN suffix patterns quantized as W4A8 by
+    ``recipe="W4A8_W8A8_MIX"``.
+
+    ``None`` (unset) uses the recipe default (the dense FFN projections, see
+    ``configs.qwen3_5.QWEN35_MIX_W4A8_FQNS``); an explicitly empty list
+    quantizes nothing as W4A8 (pass an empty string on the CLI). Patterns are dotted FQN suffixes, so
+    ``layers.3.feed_forward.w1`` selects a single projection while
+    ``feed_forward.w1`` selects it in every layer. Setting this for any other
+    recipe raises ``ValueError`` instead of being silently ignored.
+    """
+    w8a8_fqns: list[str] | None = None
+    """Config-tree FQN suffix patterns quantized as W8A8 by
+    ``recipe="W4A8_W8A8_MIX"``.
+
+    ``None`` (unset) uses the recipe default (dense attention and DeltaNet
+    projections, see ``configs.qwen3_5.QWEN35_MIX_W8A8_FQNS``); an explicitly
+    empty list quantizes nothing as W8A8 (pass an empty string on the CLI). Weights matched by neither list stay
+    BF16. A pattern may not overlap a ``w4a8_fqns`` pattern (one a dotted
+    suffix of the other).
     """
     kv_norm_quantization: KVNormQuantizationConfig = field(default_factory=KVNormQuantizationConfig)
     enable_save_quant_codes: bool = False
@@ -245,6 +268,27 @@ class QuantizationExtensionConfig:
                 f"quantization point's target from its role (15 for the activation and the weight, "
                 f"224 for the gradient), so dst_type_max must stay 0, got {self.dst_type_max}"
             )
+        self._validate_mixed_precision_fqns()
+
+    def _validate_mixed_precision_fqns(self) -> None:
+        """Gate ``w4a8_fqns``/``w8a8_fqns`` to the mixed recipe and normalize them.
+
+        The recipe builder validates the normalized selections after resolving
+        defaults, including empty selections and cross-bucket overlap.
+        """
+        mixed_recipe = self.recipe == "W4A8_W8A8_MIX"
+        for name in ("w4a8_fqns", "w8a8_fqns"):
+            fqns = getattr(self, name)
+            if fqns is None:
+                continue
+            if not mixed_recipe:
+                raise ValueError(
+                    f"{name} is only supported with recipe 'W4A8_W8A8_MIX', got {self.recipe!r}; "
+                    "unset it or switch to the mixed recipe."
+                )
+            # TorchTitan's comma-separated list parser returns [""] for an empty CLI value.
+            cleaned = [] if fqns == [""] else [pattern.strip() for pattern in fqns]
+            setattr(self, name, cleaned)
 
 
 @dataclass(kw_only=True, slots=True)

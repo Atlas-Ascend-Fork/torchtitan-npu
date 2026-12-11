@@ -529,6 +529,72 @@ def test_v41_dense_plan_covers_engram_gate(export, monkeypatch):
     assert not _matches(v4_plan, "layers.1.engram.wkv.weight")
 
 
+def test_qwen35_mixed_export_plan_maps_training_suffixes(export, contract, tmp_path):
+    pytest.importorskip("torchao_npu")
+    keys = (
+        "model.language_model.layers.0.mlp.gate_proj.weight",
+        "model.language_model.layers.1.mlp.gate_proj.weight",
+        "model.language_model.layers.1.linear_attn.in_proj_qkv.weight",
+    )
+    state_dict = {key: torch.empty(32, 32, dtype=torch.bfloat16) for key in keys}
+    plan, _ = export._resolve_quantization_plan(
+        recipe="W4A8_W8A8_MIX",
+        model_name="qwen3_5",
+        input_format="hf",
+        extracted={},
+        hf_state_dict=state_dict,
+        sd_adapter=None,
+        enable_mxfp4_qat=False,
+        dst_type_max=0.0,
+        input_dir=tmp_path,
+        w4a8_fqns=["layers.0.feed_forward.w1"],
+        w8a8_fqns=["delta_net.in_proj_q", "delta_net.in_proj_k", "delta_net.in_proj_v"],
+    )
+    assert {
+        key: contract.quant_description_type(swap.weight_config)
+        for swap, matches in plan
+        for key, tensor in state_dict.items()
+        if matches(torch.nn.Parameter(tensor, requires_grad=False), key)
+    } == {keys[0]: "W4A8_MXFP", keys[2]: "W8A8_MXFP8"}
+
+
+def test_qwen35_mixed_export_rejects_pattern_matching_only_integer_weights(export, tmp_path):
+    pytest.importorskip("torchao_npu")
+    state_dict = {
+        "model.language_model.layers.0.mlp.gate_proj.weight": torch.zeros(32, 32, dtype=torch.bfloat16),
+        "model.language_model.layers.0.mlp.down_proj.weight": torch.zeros(32, 32, dtype=torch.int8),
+    }
+
+    with pytest.raises(
+        ValueError, match=r"recipe FQN patterns matched no exportable weights: \['\.mlp\.down_proj\.weight'\]"
+    ):
+        export._resolve_quantization_plan(
+            recipe="W4A8_W8A8_MIX",
+            model_name="qwen3_5",
+            input_format="hf",
+            extracted={},
+            hf_state_dict=state_dict,
+            sd_adapter=None,
+            enable_mxfp4_qat=False,
+            dst_type_max=0.0,
+            input_dir=tmp_path,
+            w4a8_fqns=["feed_forward.w1", "feed_forward.w2"],
+            w8a8_fqns=[],
+        )
+
+
+def test_qwen35_mixed_export_rejects_partial_fused_qkv(export):
+    pytest.importorskip("torchao_npu")
+    with pytest.raises(ValueError, match="in_proj_qkv"):
+        export.build_recipe_plan(
+            "W4A8_W8A8_MIX",
+            model_name="qwen3_5",
+            enable_mxfp4_qat=False,
+            w4a8_fqns=[],
+            w8a8_fqns=["delta_net.in_proj_q"],
+        )
+
+
 def test_export_replays_dcp_configs_end_to_end(export, monkeypatch, tmp_path):
     """Default replay path through the entrypoint: extraction, mapping, quantization, and save."""
     assets = tmp_path / "assets"

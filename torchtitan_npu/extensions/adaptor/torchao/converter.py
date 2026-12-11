@@ -123,6 +123,31 @@ def _save_block_ops_under_selective_ac(level: int) -> None:
     _patch_selective_ac_save_ops(_AC_BLOCK_OPS_PATCHED, wanted, f"save_block_ops_level={level}")
 
 
+def _check_recipe_fqn_coverage(
+    built_converters: list[object],
+    recipe_fqns: tuple[str, ...],
+) -> None:
+    """Fail fast when a user ``w4a8_fqns``/``w8a8_fqns`` pattern selected nothing.
+
+    These lists are a per-weight promise, unlike the recipe-default scopes, so a
+    pattern that matches no real config-tree node is a typo or stale name. The
+    converter's ``require_match`` only proves the *union* matched, which hides
+    one broken pattern next to a working one.
+    """
+    if not recipe_fqns:
+        return
+    matched: set[str] = set()
+    for converter in built_converters:
+        matched |= getattr(converter, "matched_quantized_fqns", set())
+    unmatched = [pattern for pattern in recipe_fqns if not any(_match_fqn_suffix(fqn, pattern) for fqn in matched)]
+    if unmatched:
+        raise ValueError(
+            f"w4a8_fqns/w8a8_fqns patterns matched no quantized projection: {unmatched}. "
+            f"Check the spelling against the model's dense projection FQNs "
+            f"(matched projections: {sorted(matched)[:8]}{'...' if len(matched) > 8 else ''})."
+        )
+
+
 def _check_prequantize_policy(
     converters: list[object],
     prequantize_fqns: tuple[str, ...],
@@ -185,7 +210,8 @@ def _validate_fsdp_prequantize_policy(
     if enable_fsdp_prequantize and not effective_fqns:
         raise ValueError(
             f"enable_fsdp_prequantize=True but recipe {recipe!r} pre-quantizes no "
-            "weight scope; use all_block_fp8, W4A8_MXFP/W8A8_MXFP8 (Qwen3.5 dense weights only), "
+            "weight scope; use all_block_fp8, "
+            "W4A8_MXFP/W8A8_MXFP8/W4A8_W8A8_MIX (Qwen3.5 dense weights only), "
             "or mix (routed experts only), "
             "or disable enable_fsdp_prequantize."
         )
@@ -231,6 +257,8 @@ def apply_quantization_converter(
         enable_save_quant_codes=quantization_config.enable_save_quant_codes,
         hif8_scale_interval=quantization_config.hif8_scale_interval,
         hif8_amax_history_len=quantization_config.hif8_amax_history_len,
+        w4a8_fqns=quantization_config.w4a8_fqns,
+        w8a8_fqns=quantization_config.w8a8_fqns,
         model_config=model_config,
         override_config=override_config,
     )
@@ -243,6 +271,12 @@ def apply_quantization_converter(
         converter = converter_config.build()
         built_converters.append(converter)
         model_config = converter.convert(model_config)
+
+    if quantization_config.recipe == "W4A8_W8A8_MIX":
+        _check_recipe_fqn_coverage(
+            built_converters,
+            tuple(quantization_config.w4a8_fqns or ()) + tuple(quantization_config.w8a8_fqns or ()),
+        )
 
     # Aggregate the per-node whitelist decisions. Only patterns actually handed
     # to a pre-quantizing scope participate (e.g. "mix" runs dense as plain MX,
@@ -272,6 +306,8 @@ def apply_quantization_converter(
             "enable_fsdp_prequantize": quantization_config.enable_fsdp_prequantize,
             "fsdp_prequantize_dtype": quantization_config.fsdp_prequantize_dtype,
             "all_to_all_quant_format": quantization_config.all_to_all_quant_format,
+            "w4a8_fqns": quantization_config.w4a8_fqns,
+            "w8a8_fqns": quantization_config.w8a8_fqns,
         },
     )
     return replace(model_spec, model=model_config)

@@ -73,6 +73,7 @@ class QwenCPMetadata:
     cu_seqlens: torch.Tensor
     cu_seqlens_cpu: torch.Tensor
     actual_seq_qlen: torch.Tensor
+    actual_seq_qlen_host: list[int] | None = None
 
 
 def parallelize_qwen3_5_npu(model, *, parallel_dims, **kwargs):
@@ -195,7 +196,8 @@ def build_sequence_metadata(varlen, mesh, batch, length):
         cu = torch.cat((starts.new_zeros(1), starts, starts.new_tensor([reset.numel()])))
     cu = cu.to(torch.int64)
     cu_cpu = cu.cpu()
-    return QwenCPMetadata(cu, cu_cpu, cu_cpu[1:])
+    actual_seq_qlen = cu_cpu[1:]
+    return QwenCPMetadata(cu, cu_cpu, actual_seq_qlen, actual_seq_qlen.tolist())
 
 
 def _to_qwen_cp_metadata(mask, mesh, batch, length):

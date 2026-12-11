@@ -13,7 +13,9 @@ dtypes, description entries, and loadability checks -- lives in
 Quantization filters match adapter-output tensor names, not model-config paths.
 """
 
+import argparse
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 # Quantization targets.
@@ -46,13 +48,106 @@ QWEN35_DENSE_WEIGHT_SUFFIXES = (
     ".self_attn.o_proj.weight",
     ".linear_attn.in_proj_qkv.weight",
     ".linear_attn.in_proj_z.weight",
-    ".linear_attn.in_proj_a.weight",
-    ".linear_attn.in_proj_b.weight",
     ".linear_attn.out_proj.weight",
     ".mlp.gate_proj.weight",
     ".mlp.up_proj.weight",
     ".mlp.down_proj.weight",
 )
+_QWEN35_CONFIG_TO_HF_WEIGHT_SUFFIXES = (
+    (".attention.wq", ".self_attn.q_proj.weight"),
+    (".attention.wk", ".self_attn.k_proj.weight"),
+    (".attention.wv", ".self_attn.v_proj.weight"),
+    (".attention.wo", ".self_attn.o_proj.weight"),
+    (".delta_net.in_proj_q", ".linear_attn.in_proj_qkv.weight"),
+    (".delta_net.in_proj_k", ".linear_attn.in_proj_qkv.weight"),
+    (".delta_net.in_proj_v", ".linear_attn.in_proj_qkv.weight"),
+    (".delta_net.in_proj_z", ".linear_attn.in_proj_z.weight"),
+    (".delta_net.out_proj", ".linear_attn.out_proj.weight"),
+    (".feed_forward.w1", ".mlp.gate_proj.weight"),
+    (".feed_forward.w2", ".mlp.down_proj.weight"),
+    (".feed_forward.w3", ".mlp.up_proj.weight"),
+)
+_QWEN35_FUSED_DELTA_QKV_HF_SUFFIX = ".linear_attn.in_proj_qkv.weight"
+_QWEN35_DELTA_QKV_CONFIG_PARTS = {
+    ".delta_net.in_proj_q": "q",
+    ".delta_net.in_proj_k": "k",
+    ".delta_net.in_proj_v": "v",
+}
+
+
+def parse_fqn_list(text: str) -> list[str]:
+    """Parse CLI suffixes; an empty string explicitly disables a bucket."""
+    if not text.strip():
+        return []
+    patterns = [item.strip() for item in text.split(",")]
+    if any(not item for item in patterns):
+        raise argparse.ArgumentTypeError("expected comma-separated non-empty FQN suffixes")
+    return patterns
+
+
+def _strip_pattern(pattern: str, *, field: str) -> str:
+    stripped = pattern.strip()
+    if not stripped:
+        raise ValueError(f"{field} contains an empty pattern; list dotted FQN suffixes only")
+    return stripped
+
+
+def _hf_suffix_for_pattern(pattern: str, *, field: str) -> str:
+    """Translate one training-side suffix pattern to its exported HF weight suffix.
+
+    Accepts either the config-tree spelling (``feed_forward.w1``,
+    ``layers.3.attention.wq``) or the exported HF spelling
+    (``mlp.gate_proj.weight``), so an ``--extension.quantization.w4a8-fqns``
+    value can be copied verbatim into the export command. Any leading layer
+    scope is preserved, so ``layers.3.feed_forward.w1`` only selects layer 3.
+    """
+    dotted = "." + pattern.lstrip(".")
+    for config_suffix, hf_suffix in _QWEN35_CONFIG_TO_HF_WEIGHT_SUFFIXES:
+        if dotted.endswith(config_suffix):
+            return dotted[: -len(config_suffix)] + hf_suffix
+    for hf_suffix in QWEN35_DENSE_WEIGHT_SUFFIXES:
+        if dotted.endswith(hf_suffix):
+            return dotted
+    raise ValueError(
+        f"{field} pattern {pattern!r} does not name a Qwen3.5 dense projection; expected a "
+        "config-tree suffix such as 'feed_forward.w1' / 'attention.wq' / 'delta_net.out_proj' "
+        "or an HF weight suffix such as 'mlp.gate_proj.weight' / 'self_attn.q_proj.weight'."
+    )
+
+
+def qwen35_hf_weight_suffixes(patterns: Sequence[str], *, field: str) -> tuple[str, ...]:
+    """Translate a mixed-precision FQN list into deduplicated HF weight suffixes.
+
+    ``to_hf`` fuses GatedDeltaNet's ``in_proj_q``/``in_proj_k``/``in_proj_v``
+    into one ``linear_attn.in_proj_qkv.weight`` tensor, so selecting only some of
+    the three cannot be expressed in the exported checkpoint; that is rejected
+    here instead of silently quantizing the fused tensor.
+    """
+    hf_suffixes: list[str] = []
+    delta_parts: dict[str, set[str]] = {}
+    for raw in patterns:
+        pattern = _strip_pattern(raw, field=field)
+        dotted = "." + pattern.lstrip(".")
+        for config_suffix, part in _QWEN35_DELTA_QKV_CONFIG_PARTS.items():
+            if dotted.endswith(config_suffix):
+                scope = dotted[: -len(config_suffix)]
+                delta_parts.setdefault(scope, set()).add(part)
+                break
+        hf_suffix = _hf_suffix_for_pattern(pattern, field=field)
+        if hf_suffix not in hf_suffixes:
+            hf_suffixes.append(hf_suffix)
+    for scope, parts in delta_parts.items():
+        missing = sorted({"q", "k", "v"} - parts)
+        if missing:
+            layer = scope.lstrip(".") or "all layers"
+            raise ValueError(
+                f"{field} selects only {sorted(parts)} of GatedDeltaNet's q/k/v projections "
+                f"({layer}); the HF checkpoint fuses them into one "
+                f"'{_QWEN35_FUSED_DELTA_QKV_HF_SUFFIX}' weight, so select all three or none."
+            )
+    return tuple(hf_suffixes)
+
+
 # Select DeepSeek routed-expert w1/w2/w3 weights; fused w13 is split before matching.
 ROUTED_WEIGHT_PATTERN = r".*\.ffn\.experts\.\d+\.w[123]\.weight"
 

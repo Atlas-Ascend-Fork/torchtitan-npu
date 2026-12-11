@@ -43,6 +43,7 @@ def test_build_sequence_metadata_caches_cpu_lengths():
     assert torch.equal(metadata.cu_seqlens, torch.tensor([0, 3, 8], dtype=torch.int64))
     assert torch.equal(metadata.cu_seqlens_cpu, metadata.cu_seqlens)
     assert torch.equal(metadata.actual_seq_qlen, torch.tensor([3, 8], dtype=torch.int64))
+    assert metadata.actual_seq_qlen_host == [3, 8]
 
 
 def test_prepare_sequence_metadata_replaces_varlen_input():

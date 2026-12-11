@@ -15,13 +15,13 @@ from torch import nn
 from torch.nn import functional as F
 from torchtitan import config as titan_config
 from torchtitan.config import OverrideConfig
-from torchtitan.models.common.attention import VarlenAttention
+from torchtitan.models.common.attention import VarlenAttention, VarlenMetadata
 
 from torchtitan_npu.models.qwen3_5 import config_registry as recipes
 from torchtitan_npu.models.qwen3_5 import model_registry
 from torchtitan_npu.override.common.optimizer import VirtualOptimizersContainer
 from torchtitan_npu.override.qwen3_5 import gated_delta, varlen_attention
-from torchtitan_npu.override.qwen3_5.parallelize import QwenCPMetadata
+from torchtitan_npu.override.qwen3_5.parallelize import QwenCPMetadata, build_sequence_metadata
 
 pytestmark = pytest.mark.cpu
 
@@ -73,17 +73,19 @@ def _distinct_tensor(shape, offset=0, dtype=torch.float32):
 
 def _offsets(*values):
     cu = torch.tensor(values, dtype=torch.int64)
-    return QwenCPMetadata(cu, cu.cpu(), cu[1:])
+    max_length = max(end - start for start, end in zip(values[:-1], values[1:], strict=True))
+    return build_sequence_metadata(VarlenMetadata(cu, cu, max_length, max_length), None, batch=1, length=values[-1])
 
 
 def _mesh(rank, degree=2):
     return SimpleNamespace(size=lambda: degree, get_local_rank=lambda: rank)
 
 
+@pytest.mark.parametrize("a5", [False, True], ids=["v3-tensor-lengths", "a5-host-lengths"])
 @pytest.mark.parametrize("kv_heads", [1, 2])
 @pytest.mark.parametrize("kv_gathered", [False, True])
 @pytest.mark.parametrize("scale", [None, 0.125])
-def test_cann_attention_receives_tnd_layout_and_lengths(monkeypatch, kv_heads, kv_gathered, scale):
+def test_cann_attention_receives_tnd_layout_and_lengths(monkeypatch, kv_heads, kv_gathered, scale, a5):
     batch, shard_len, head_dim = 2, 3, 2
     rank, degree = 1, 2
     global_len = shard_len * degree
@@ -116,7 +118,9 @@ def test_cann_attention_receives_tnd_layout_and_lengths(monkeypatch, kv_heads, k
 
     monkeypatch.setattr(varlen_attention, "exchange_sequence_heads", exchange)
     monkeypatch.setattr(varlen_attention, "head_to_sequence_shard", return_sequence)
-    monkeypatch.setattr(torch.ops.npu, "npu_fusion_attention_v3", fusion, raising=False)
+    monkeypatch.setattr(varlen_attention, "_IS_A5", a5)
+    operator = "npu_fusion_attention" if a5 else "npu_fusion_attention_v3"
+    monkeypatch.setattr(torch.ops.npu, operator, fusion, raising=False)
     module = varlen_attention.AscVarlenAttention.Config().build()
     module.context_parallel_mesh = mesh
 
@@ -131,8 +135,12 @@ def test_cann_attention_receives_tnd_layout_and_lengths(monkeypatch, kv_heads, k
     assert kwargs["input_layout"] == "TND"
     assert kwargs["head_num"] == total_q_heads // degree
     assert kwargs["scale"] == pytest.approx(head_dim**-0.5 if scale is None else scale)
-    assert kwargs["actual_seq_qlen"] is metadata.actual_seq_qlen
-    assert kwargs["actual_seq_kvlen"] is metadata.actual_seq_qlen
+    if a5:
+        assert kwargs["actual_seq_qlen"] is kwargs["actual_seq_kvlen"] is metadata.actual_seq_qlen_host
+        assert kwargs["actual_seq_qlen"] == [2, 6, 9, 12]
+    else:
+        assert kwargs["actual_seq_qlen"] is metadata.actual_seq_qlen
+        assert kwargs["actual_seq_kvlen"] is metadata.actual_seq_qlen
     assert kwargs["sparse_mode"] == 7
     assert kwargs["keep_prob"] == 1.0
     assert kwargs["pre_tockens"] == global_len and kwargs["next_tockens"] == 0
@@ -153,7 +161,8 @@ def test_cann_attention_receives_tnd_layout_and_lengths(monkeypatch, kv_heads, k
         torch.testing.assert_close(kwargs[name], expected)
 
 
-def test_cann_attention_reuses_causal_mask_but_never_previous_batches_lengths(monkeypatch):
+@pytest.mark.parametrize("a5", [False, True], ids=["v3-tensor-lengths", "a5-host-lengths"])
+def test_cann_attention_reuses_causal_mask_but_never_previous_batches_lengths(monkeypatch, a5):
     mesh = _mesh(0, degree=1)
     monkeypatch.setattr(varlen_attention, "exchange_sequence_heads", lambda tensors, *_: tensors)
     monkeypatch.setattr(varlen_attention, "head_to_sequence_shard", lambda tensor, *_: tensor)
@@ -163,18 +172,26 @@ def test_cann_attention_reuses_causal_mask_but_never_previous_batches_lengths(mo
         received.append(kwargs)
         return (kwargs["value"],)
 
-    monkeypatch.setattr(torch.ops.npu, "npu_fusion_attention_v3", fusion, raising=False)
+    monkeypatch.setattr(varlen_attention, "_IS_A5", a5)
+    operator = "npu_fusion_attention" if a5 else "npu_fusion_attention_v3"
+    monkeypatch.setattr(torch.ops.npu, operator, fusion, raising=False)
     module = varlen_attention.AscVarlenAttention.Config().build()
     module.context_parallel_mesh = mesh
     inputs = torch.ones(1, 6, 2, 3)
-    first, second = _offsets(0, 2, 6), _offsets(0, 4, 5, 6)
+    first_offsets = torch.tensor([0, 2, 6], dtype=torch.int64)
+    first = QwenCPMetadata(first_offsets, first_offsets, first_offsets[1:])
+    second = _offsets(0, 4, 5, 6)
 
     module(inputs, inputs, inputs, attention_masks=first)
     module(inputs, inputs, inputs, attention_masks=second)
 
     assert received[0]["atten_mask"] is received[1]["atten_mask"]
-    assert received[0]["actual_seq_qlen"] is first.actual_seq_qlen
-    assert received[1]["actual_seq_qlen"] is second.actual_seq_qlen
+    if a5:
+        assert received[0]["actual_seq_qlen"] == [2, 6]
+        assert received[1]["actual_seq_qlen"] == [4, 5, 6]
+    else:
+        assert received[0]["actual_seq_qlen"] is first.actual_seq_qlen
+        assert received[1]["actual_seq_qlen"] is second.actual_seq_qlen
 
 
 @pytest.mark.parametrize("force_fp32", [False, True])
