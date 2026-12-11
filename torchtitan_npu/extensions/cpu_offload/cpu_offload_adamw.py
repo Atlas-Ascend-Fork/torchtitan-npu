@@ -20,13 +20,14 @@ from torchtitan_npu.extensions.cpu_offload.runtime import (
     GradientClipChannel,
     local_tensor,
     require_cpu_tensor,
-    stage_gradient,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from torchtitan_npu.extensions.cpu_offload.staging import CpuStaging
+
+_BATCH_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -35,7 +36,14 @@ class _AdamWWork:
     gradient: Tensor
     exp_avg: Tensor
     exp_avg_sq: Tensor
+
+
+@dataclass(slots=True)
+class _AdamWBatchWork:
+    entries: tuple[_AdamWEntry, ...]
+    works: tuple[_AdamWWork, ...]
     h2d: tuple[Any, ...] = ()
+    buffer_keys: tuple[tuple[int, int, torch.dtype], ...] = ()
 
 
 @dataclass(slots=True)
@@ -101,7 +109,9 @@ class CpuOffloadAdamW(torch.optim.AdamW):
         self._clip_channel = clip_channel
         self._offload_states = offload_states
         self._compute_device = staging.device  # pyrefly: ignore [read-only]
+        # Two ping-pong flat slabs per (kind, dtype), bounded by 2 * _BATCH_BYTES.
         self._work_buffers: dict[tuple[int, int, torch.dtype], Tensor] = {}
+        self._d2h_stream: Any = None
         # Fused AdamW increments its singleton state-step tensor in place.
         # Keep one device scalar per parameter so the CPU checkpoint scalar is
         # copied only when the parameter first enters the NPU update path.
@@ -156,6 +166,17 @@ class CpuOffloadAdamW(torch.optim.AdamW):
             moment = moment.to(self._compute_device)
         return moment
 
+    def _get_d2h_stream(self) -> Any:
+        """Return a dedicated D2H stream on NPU so H2D and D2H overlap full-duplex."""
+        d2h_stream = getattr(self, "_d2h_stream", None)
+        if d2h_stream is not None:
+            return d2h_stream
+        if self._compute_device.type == "npu":
+            d2h_stream = torch_npu.npu.Stream(device=self._compute_device)
+            self._d2h_stream = d2h_stream
+            return d2h_stream
+        return self._staging.stream
+
     def _step_work_buffer(self, parameter: Tensor, state: dict[str, Tensor]) -> Tensor:
         """Return the persistent NPU step scalar for one parameter.
 
@@ -178,6 +199,7 @@ class CpuOffloadAdamW(torch.optim.AdamW):
         self._step_work_buffers.clear()
         super().load_state_dict(state_dict)
 
+    @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
         loss = None
         if closure is not None:
@@ -185,9 +207,9 @@ class CpuOffloadAdamW(torch.optim.AdamW):
                 loss = closure()
 
         self.materialize_state()
-        self._reserve_work_buffers()
         compute_stream = torch_npu.npu.current_stream(self._compute_device)
-        transfer_stream = self._staging.stream
+        h2d_stream = self._staging.stream
+        d2h_stream = self._get_d2h_stream()
         entries: list[_AdamWEntry] = []
         for group in self.param_groups:
             for parameter in group["params"]:
@@ -221,160 +243,275 @@ class CpuOffloadAdamW(torch.optim.AdamW):
 
                 entries.append(_AdamWEntry(parameter, group, state, canonical))
 
-        pending_work: _AdamWWork | None = None
-        for index, entry in enumerate(entries):
-            work = self._enqueue_work(index % 2, entry) if pending_work is None else pending_work
-            next_work = self._enqueue_work((index + 1) % 2, entries[index + 1]) if index + 1 < len(entries) else None
-
-            for handle in work.h2d:
-                handle.wait_on(compute_stream)
-
-            with torch_npu.npu.stream(compute_stream):
-                # Preserve the configured NPU update kernel. Canonical
-                # tensors and the checkpoint step remain on the host when
-                # optimizer state offload is enabled.
-                gradient = -work.gradient if entry.group["maximize"] else work.gradient
-                lr = entry.group["lr"]
-                beta1, beta2 = entry.group["betas"]
-                weight_decay = entry.group["weight_decay"]
-                eps = entry.group["eps"]
-
-                if self._npu_fused:
-                    step_work = self._step_work_buffer(entry.parameter, entry.state)
-                    torch.optim._functional.adamw(
-                        [work.parameter],
-                        [gradient],
-                        [work.exp_avg],
-                        [work.exp_avg_sq],
-                        [],
-                        [step_work],
-                        foreach=False,
-                        fused=True,
-                        capturable=False,
-                        differentiable=False,
-                        amsgrad=False,
-                        beta1=beta1,
-                        beta2=beta2,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        eps=eps,
-                        maximize=False,
+        batches = tuple(self._iter_entry_batches(tuple(entries)))
+        try:
+            if batches:
+                if self._compute_device.type == "npu":
+                    h2d_stream.wait_stream(compute_stream)
+                # Pre-size two ping-pong slabs per (kind, dtype) so the loop
+                # does zero per-batch allocations and stays bounded by 2 * _BATCH_BYTES.
+                self._reserve_work_buffers(batches, h2d_stream)
+                slot_d2h: list[tuple[Any, ...]] = [(), ()]
+                current = self._enqueue_batch(0, batches[0], compute_stream, prior_d2h=slot_d2h[0])
+                for index in range(len(batches)):
+                    slot = index % 2
+                    next_slot = (index + 1) % 2
+                    next_batch = (
+                        self._enqueue_batch(
+                            next_slot, batches[index + 1], compute_stream, prior_d2h=slot_d2h[next_slot]
+                        )
+                        if index + 1 < len(batches)
+                        else None
                     )
-                    entry.state["step"] += 1
-                else:
-                    entry.state["step"] += 1
-                    step = int(entry.state["step"].item())
-                    bias_correction1 = 1 - beta1**step
-                    bias_correction2 = 1 - beta2**step
-                    step_size = lr / bias_correction1
-                    bias_correction2_sqrt = math.sqrt(bias_correction2)
+                    for handle in current.h2d:
+                        handle.wait_on(compute_stream)
+                    with torch_npu.npu.stream(compute_stream):
+                        for entry, work in zip(current.entries, current.works, strict=True):
+                            if self._clip_channel is not None:
+                                self._clip_channel.apply_pending(work.gradient)
+                            self._update_one(entry, work)
+                            if work.gradient.device.type == "npu":
+                                work.gradient.record_stream(compute_stream)
+                            torch.autograd.graph.increment_version(entry.parameter)
+                        for key in current.buffer_keys:
+                            slab = self._work_buffers.get(key)
+                            if slab is not None and slab.device.type == "npu":
+                                slab.record_stream(compute_stream)
+                    slot_d2h[slot] = self._submit_batch_d2h(current, compute_stream, d2h_stream)
+                    if next_batch is not None:
+                        current = next_batch
+        finally:
+            self._staging.wait()
+        return loss
 
-                    if weight_decay != 0:
-                        work.parameter.mul_(1 - lr * weight_decay)
-                    work.exp_avg.lerp_(gradient, 1 - beta1)
-                    work.exp_avg_sq.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)
-                    denom = (work.exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(eps)
-                    work.parameter.addcdiv_(work.exp_avg, denom, value=-step_size)
-            if work.gradient.device.type == "npu":
-                work.gradient.record_stream(compute_stream)
-            self._staging.submit_d2h(
-                work.parameter,
-                entry.canonical[0],
+    def _iter_entry_batches(self, entries: tuple[_AdamWEntry, ...]) -> Iterable[tuple[_AdamWEntry, ...]]:
+        batch: list[_AdamWEntry] = []
+        batch_bytes = 0
+        for entry in entries:
+            entry_bytes = sum(
+                tensor.numel() * tensor.element_size()
+                for tensor in entry.canonical
+                if self._offload_states or tensor is entry.canonical[0] or tensor is entry.canonical[1]
+            )
+            if batch and batch_bytes + entry_bytes > _BATCH_BYTES:
+                yield tuple(batch)
+                batch = []
+                batch_bytes = 0
+            batch.append(entry)
+            batch_bytes += entry_bytes
+        if batch:
+            yield tuple(batch)
+
+    @staticmethod
+    def _copy_groups(sources: list[Tensor], destinations: list[Tensor]) -> list[tuple[list[Tensor], list[Tensor]]]:
+        groups: dict[
+            tuple[torch.dtype, torch.dtype, torch.device, torch.device],
+            tuple[list[Tensor], list[Tensor]],
+        ] = {}
+        for source, destination in zip(sources, destinations, strict=True):
+            key = (source.dtype, destination.dtype, source.device, destination.device)
+            group = groups.setdefault(key, ([], []))
+            group[0].append(source)
+            group[1].append(destination)
+        return list(groups.values())
+
+    def _ensure_slot_slab(self, slot: int, kind: int, dtype: torch.dtype, numel: int, stream: Any) -> Tensor:
+        key = (slot, kind, dtype)
+        slab = self._work_buffers.get(key)
+        if slab is None or slab.numel() < numel:
+            if slab is not None and self._compute_device.type == "npu":
+                # Drain pending transfers before retiring an undersized slab.
+                self._staging.wait()
+            if self._compute_device.type == "npu":
+                with torch_npu.npu.stream(stream):
+                    slab = torch.empty(numel, dtype=dtype, device=self._compute_device)
+            else:
+                slab = torch.empty(numel, dtype=dtype, device=self._compute_device)
+            self._work_buffers[key] = slab
+        return slab
+
+    def _reserve_work_buffers(self, batches: Sequence[tuple[_AdamWEntry, ...]], stream: Any) -> None:
+        """Pre-warm the two ping-pong slabs so the bucket loop never reallocates."""
+        max_numels: dict[tuple[int, int, torch.dtype], int] = {}
+        pending = getattr(self._clip_channel, "_pending", None) if self._clip_channel is not None else None
+        cached_grad_ids = pending.gradients if pending is not None else ()
+        for index, batch_entries in enumerate(batches):
+            slot = index % 2
+            totals: dict[tuple[int, torch.dtype], int] = {}
+            for entry in batch_entries:
+                parameter, gradient, exp_avg, exp_avg_sq = entry.canonical
+                totals[(0, parameter.dtype)] = totals.get((0, parameter.dtype), 0) + parameter.numel()
+                if id(entry.parameter) not in cached_grad_ids:
+                    totals[(1, gradient.dtype)] = totals.get((1, gradient.dtype), 0) + gradient.numel()
+                if self._offload_states:
+                    totals[(2, exp_avg.dtype)] = totals.get((2, exp_avg.dtype), 0) + exp_avg.numel()
+                    totals[(3, exp_avg_sq.dtype)] = totals.get((3, exp_avg_sq.dtype), 0) + exp_avg_sq.numel()
+            for (kind, dtype), total in totals.items():
+                key = (slot, kind, dtype)
+                if total > max_numels.get(key, 0):
+                    max_numels[key] = total
+        for (slot, kind, dtype), numel in max_numels.items():
+            self._ensure_slot_slab(slot, kind, dtype, numel, stream)
+
+    def _slot_views(
+        self, slot: int, kind: int, tensors: list[Tensor], stream: Any
+    ) -> tuple[list[Tensor], list[tuple[int, int, torch.dtype]]]:
+        """Carve contiguous non-overlapping views from this slot's flat slab."""
+        totals: dict[torch.dtype, int] = {}
+        for tensor in tensors:
+            totals[tensor.dtype] = totals.get(tensor.dtype, 0) + tensor.numel()
+        slabs = {
+            dtype: self._ensure_slot_slab(slot, kind, dtype, total_numel, stream)
+            for dtype, total_numel in totals.items()
+        }
+        offsets: dict[torch.dtype, int] = {}
+        views: list[Tensor] = []
+        for tensor in tensors:
+            numel = tensor.numel()
+            offset = offsets.get(tensor.dtype, 0)
+            end = offset + numel
+            offsets[tensor.dtype] = end
+            views.append(slabs[tensor.dtype][offset:end].view(tensor.shape))
+        keys = [(slot, kind, dtype) for dtype in totals]
+        return views, keys
+
+    def _enqueue_batch(
+        self, slot: int, entries: tuple[_AdamWEntry, ...], compute_stream: Any, *, prior_d2h: Sequence[Any] = ()
+    ) -> _AdamWBatchWork:
+        h2d_stream = self._staging.stream
+        # Device-side reuse fence: wait for the previous occupant's D2H on this
+        # slot before overwriting the slot's slabs, without blocking the host.
+        for handle in prior_d2h:
+            handle.wait_on(h2d_stream)
+
+        cached_gradients: list[Tensor | None] = []
+        uncached_grad_tensors: list[Tensor] = []
+        param_tensors: list[Tensor] = []
+        exp_avg_tensors: list[Tensor] = []
+        exp_avg_sq_tensors: list[Tensor] = []
+        for entry in entries:
+            parameter, gradient, exp_avg, exp_avg_sq = entry.canonical
+            cached_gradient = (
+                self._clip_channel.take_gradient(entry.parameter, gradient) if self._clip_channel is not None else None
+            )
+            if cached_gradient is not None:
+                working_gradient = cached_gradient.view_as(gradient)
+                if working_gradient.device.type == "npu":
+                    working_gradient.record_stream(compute_stream)
+                cached_gradients.append(working_gradient)
+            else:
+                cached_gradients.append(None)
+                uncached_grad_tensors.append(gradient)
+            param_tensors.append(parameter)
+            if self._offload_states:
+                exp_avg_tensors.append(exp_avg)
+                exp_avg_sq_tensors.append(exp_avg_sq)
+
+        buffer_keys: list[tuple[int, int, torch.dtype]] = []
+        grad_views, grad_keys = self._slot_views(slot, 1, uncached_grad_tensors, h2d_stream)
+        param_views, param_keys = self._slot_views(slot, 0, param_tensors, h2d_stream)
+        buffer_keys.extend(grad_keys)
+        buffer_keys.extend(param_keys)
+        if self._offload_states:
+            exp_avg_views, exp_avg_keys = self._slot_views(slot, 2, exp_avg_tensors, h2d_stream)
+            exp_avg_sq_views, exp_avg_sq_keys = self._slot_views(slot, 3, exp_avg_sq_tensors, h2d_stream)
+            buffer_keys.extend(exp_avg_keys)
+            buffer_keys.extend(exp_avg_sq_keys)
+        else:
+            exp_avg_views = []
+            exp_avg_sq_views = []
+
+        grad_view_iter = iter(grad_views)
+        works: list[_AdamWWork] = []
+        h2d_sources: list[Tensor] = []
+        h2d_destinations: list[Tensor] = []
+        for idx, entry in enumerate(entries):
+            parameter, gradient, exp_avg, exp_avg_sq = entry.canonical
+            cached = cached_gradients[idx]
+            if cached is not None:
+                working_gradient = cached
+            else:
+                working_gradient = next(grad_view_iter)
+                h2d_sources.append(gradient)
+                h2d_destinations.append(working_gradient)
+            param_dst = param_views[idx]
+            h2d_sources.append(parameter)
+            h2d_destinations.append(param_dst)
+            if self._offload_states:
+                exp_avg_dst = exp_avg_views[idx]
+                exp_avg_sq_dst = exp_avg_sq_views[idx]
+                h2d_sources.extend((exp_avg, exp_avg_sq))
+                h2d_destinations.extend((exp_avg_dst, exp_avg_sq_dst))
+                works.append(_AdamWWork(param_dst, working_gradient, exp_avg_dst, exp_avg_sq_dst))
+            else:
+                works.append(_AdamWWork(param_dst, working_gradient, exp_avg, exp_avg_sq))
+
+        handles = tuple(
+            self._staging.submit_h2d_batch(group_sources, group_destinations, stream=h2d_stream)
+            for group_sources, group_destinations in self._copy_groups(h2d_sources, h2d_destinations)
+        )
+        return _AdamWBatchWork(entries, tuple(works), handles, tuple(buffer_keys))
+
+    def _update_one(self, entry: _AdamWEntry, work: _AdamWWork) -> None:
+        # Preserve the configured NPU update kernel. Canonical tensors and the
+        # checkpoint step remain on the host when optimizer state offload is enabled.
+        gradient = -work.gradient if entry.group["maximize"] else work.gradient
+        lr = entry.group["lr"]
+        beta1, beta2 = entry.group["betas"]
+        weight_decay = entry.group["weight_decay"]
+        eps = entry.group["eps"]
+
+        if getattr(self, "_npu_fused", False):
+            step_work = self._step_work_buffer(entry.parameter, entry.state)
+            torch.optim._functional.adamw(
+                [work.parameter],
+                [gradient],
+                [work.exp_avg],
+                [work.exp_avg_sq],
+                [],
+                [step_work],
+                foreach=False,
+                fused=True,
+                capturable=False,
+                differentiable=False,
+                amsgrad=False,
+                beta1=beta1,
+                beta2=beta2,
+                lr=lr,
+                weight_decay=weight_decay,
+                eps=eps,
+                maximize=False,
+            )
+            entry.state["step"] += 1
+        else:
+            entry.state["step"] += 1
+            step = int(entry.state["step"].item())
+            bias_correction1 = 1 - beta1**step
+            bias_correction2 = 1 - beta2**step
+            step_size = lr / bias_correction1
+            bias_correction2_sqrt = math.sqrt(bias_correction2)
+            if weight_decay != 0:
+                work.parameter.mul_(1 - lr * weight_decay)
+            work.exp_avg.lerp_(gradient, 1 - beta1)
+            work.exp_avg_sq.mul_(beta2).addcmul_(gradient, gradient, value=1 - beta2)
+            denom = (work.exp_avg_sq.sqrt() / bias_correction2_sqrt).add_(eps)
+            work.parameter.addcdiv_(work.exp_avg, denom, value=-step_size)
+
+    def _submit_batch_d2h(self, batch: _AdamWBatchWork, compute_stream: Any, transfer_stream: Any) -> tuple[Any, ...]:
+        sources: list[Tensor] = []
+        destinations: list[Tensor] = []
+        for entry, work in zip(batch.entries, batch.works, strict=True):
+            sources.append(work.parameter)
+            destinations.append(entry.canonical[0])
+            if self._offload_states:
+                sources.extend((work.exp_avg, work.exp_avg_sq))
+                destinations.extend((entry.canonical[2], entry.canonical[3]))
+        return tuple(
+            self._staging.submit_d2h_batch(
+                group_sources,
+                group_destinations,
                 producer_stream=compute_stream,
                 stream=transfer_stream,
             )
-            if self._offload_states:
-                self._staging.submit_d2h(
-                    work.exp_avg,
-                    entry.canonical[2],
-                    producer_stream=compute_stream,
-                    stream=transfer_stream,
-                )
-                self._staging.submit_d2h(
-                    work.exp_avg_sq,
-                    entry.canonical[3],
-                    producer_stream=compute_stream,
-                    stream=transfer_stream,
-                )
-            torch.autograd.graph.increment_version(entry.parameter)
-            pending_work = next_work
-        self._staging.wait()
-        return loss
-
-    def _ensure_work_buffer(self, slot: int, kind: int, numel: int, dtype: torch.dtype) -> Tensor:
-        """Return the (slot, kind, dtype) work buffer, growing it if needed.
-
-        Growth waits for in-flight staging transfers first so that the
-        pre-warm below never pays a mid-pipeline stall.
-        """
-        key = (slot, kind, dtype)
-        buffer = self._work_buffers.get(key)
-        if buffer is None or buffer.numel() < numel:
-            if buffer is not None:
-                self._staging.wait()
-            buffer = torch.empty(
-                numel,
-                dtype=dtype,
-                device=self._compute_device,
-            )
-            self._work_buffers[key] = buffer
-        return buffer
-
-    def _reserve_work_buffers(self) -> None:
-        """Pre-warm both slots for every tensor class before the pipelined loop."""
-        for group in self.param_groups:
-            for parameter in group["params"]:
-                state = self.state.get(parameter, {})
-                parameter_local = local_tensor(parameter)
-                tensors = [
-                    (0, parameter_local),
-                    (1, parameter_local),  # gradients share the parameter spec
-                ]
-                if self._offload_states:
-                    tensors += [
-                        (2, local_tensor(state["exp_avg"])),
-                        (3, local_tensor(state["exp_avg_sq"])),
-                    ]
-                for kind, local in tensors:
-                    for slot in range(2):
-                        self._ensure_work_buffer(slot, kind, local.numel(), local.dtype)
-
-    def _work_buffer(self, slot: int, kind: int, tensor: Tensor) -> Tensor:
-        buffer = self._ensure_work_buffer(slot, kind, tensor.numel(), tensor.dtype)
-        return buffer[: tensor.numel()].view(tensor.shape)
-
-    def _enqueue_work(self, slot: int, entry: _AdamWEntry) -> _AdamWWork:
-        parameter, gradient, exp_avg, exp_avg_sq = entry.canonical
-
-        def gradient_destination():
-            return self._work_buffer(slot, 1, gradient)
-
-        working_gradient, gradient_handles = stage_gradient(
-            entry.parameter,
-            gradient,
-            gradient_destination,
-            staging=self._staging,
-            channel=self._clip_channel,
-            stream=self._staging.stream,
-        )
-        sources = [(0, parameter)]
-        if self._offload_states:
-            sources += [(2, exp_avg), (3, exp_avg_sq)]
-        buffers = {kind: self._work_buffer(slot, kind, source) for kind, source in sources}
-        handles = tuple(
-            self._staging.submit_h2d(
-                source,
-                buffers[kind],
-                stream=self._staging.stream,
-            )
-            for kind, source in sources
-        )
-        # NPU-resident state updates in place on the compute device and never
-        # round-trips through work buffers.
-        return _AdamWWork(
-            buffers[0],
-            working_gradient,
-            buffers.get(2, exp_avg),
-            buffers.get(3, exp_avg_sq),
-            h2d=(*gradient_handles, *handles),
+            for group_sources, group_destinations in self._copy_groups(sources, destinations)
         )

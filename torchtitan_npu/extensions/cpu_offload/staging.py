@@ -87,6 +87,7 @@ class CpuStaging:
         self._bounce_slots = tuple(_BounceSlot() for _ in range(_BOUNCE_SLOT_COUNT))
         self._next_bounce_slot = 0
         self._pending: list[TransferHandle] = []
+        self._batch_bounce_handles: list[TransferHandle] = []
         self._closed = False
 
     @property
@@ -180,6 +181,140 @@ class CpuStaging:
             self._pending.append(handle)
         return handle
 
+    @staticmethod
+    def _validate_batch(
+        sources: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        destinations: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        device: torch.device,
+    ) -> None:
+        if len(sources) != len(destinations):
+            raise ValueError("batched CPU/NPU copies require equal source and destination lengths")
+        for source, destination in zip(sources, destinations, strict=True):
+            CpuStaging._validate_pair(source, destination, device)
+
+    @staticmethod
+    def _free_bounces(bounces: list[tuple[torch.Tensor, torch.Tensor]], owner: str) -> None:
+        for raw, _view in bounces:
+            PinnedCpuStorage.free(raw, owner=owner)
+
+    def _prune_batch_bounce_handles(self) -> None:
+        self._batch_bounce_handles = [handle for handle in self._batch_bounce_handles if not handle._completed]
+
+    def _allocate_batch_bounces(
+        self,
+        tensors: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        # Bound pageable batches too; unlike pinned canonical tensors they
+        # require host allocations that cannot be recycled by record_stream.
+        self._prune_batch_bounce_handles()
+        while len(self._batch_bounce_handles) >= _BOUNCE_SLOT_COUNT:
+            self._batch_bounce_handles.pop(0).wait()
+        bounces: list[tuple[torch.Tensor, torch.Tensor]] = []
+        try:
+            for tensor in tensors:
+                raw = PinnedCpuStorage.allocate(
+                    tensor.numel() * tensor.element_size(),
+                    owner=self.owner,
+                )
+                view = raw[: tensor.numel() * tensor.element_size()].view(tensor.dtype).view(tensor.shape)
+                bounces.append((raw, view))
+            return bounces
+        except Exception:
+            self._free_bounces(bounces, self.owner)
+            raise
+
+    def _filter_batch_pairs(
+        self,
+        sources: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        destinations: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        *,
+        cpu_is_source: bool,
+    ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
+        if self._closed:
+            raise RuntimeError(f"staging owner={self.owner!r} was closed")
+        srcs, dsts = tuple(sources), tuple(destinations)
+        self._validate_batch(srcs if cpu_is_source else dsts, dsts if cpu_is_source else srcs, self.device)
+        pairs = [(s, d) for s, d in zip(srcs, dsts, strict=True) if s.numel()]
+        return tuple(s for s, _ in pairs), tuple(d for _, d in pairs)
+
+    def _prepare_batch_host_tensors(
+        self,
+        cpu_tensors: tuple[torch.Tensor, ...],
+        *,
+        assume_pinned: bool,
+        copy_in: bool,
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[tuple[torch.Tensor, torch.Tensor]]]:
+        if assume_pinned:
+            return list(cpu_tensors), [], []
+        pinned_flags = [tensor.is_pinned() for tensor in cpu_tensors]
+        pageable = [tensor for tensor, pinned in zip(cpu_tensors, pinned_flags, strict=True) if not pinned]
+        bounces = self._allocate_batch_bounces(pageable) if pageable else []
+        if copy_in and bounces:
+            try:
+                for original, (_raw, bounce) in zip(pageable, bounces, strict=True):
+                    bounce.copy_(original)
+            except Exception:
+                self._free_bounces(bounces, self.owner)
+                raise
+        if not bounces:
+            return list(cpu_tensors), pageable, bounces
+        bounce_views = iter(view for _raw, view in bounces)
+        pairs = zip(cpu_tensors, pinned_flags, strict=True)
+        transfer = [t if pinned else next(bounce_views) for t, pinned in pairs]
+        return transfer, pageable, bounces
+
+    def submit_h2d_batch(
+        self,
+        sources: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        destinations: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        *,
+        stream: Any | None = None,
+        track: bool = True,
+        assume_pinned: bool = False,
+    ) -> TransferHandle:
+        """Queue one foreach CPU→NPU copy for a collection of tensors.
+
+        The operation intentionally has one completion event.  Callers can
+        therefore put one dependency on a compute stream instead of one
+        dependency per tensor.  Pageable sources are copied into temporary
+        pinned bounces before the foreach launch and released with the handle.
+        Pass ``assume_pinned=True`` only when the caller has already verified
+        every source tensor is pinned.
+        """
+        sources, destinations = self._filter_batch_pairs(sources, destinations, cpu_is_source=True)
+        if not sources:
+            event = torch_npu.npu.Event()
+            event.record(self.stream if stream is None else stream)
+            return TransferHandle(event)
+
+        target = self.stream if stream is None else stream
+        transfer_sources, _, bounces = self._prepare_batch_host_tensors(
+            sources, assume_pinned=assume_pinned, copy_in=True
+        )
+        try:
+            with torch.no_grad(), torch_npu.npu.stream(target):
+                torch._foreach_copy_(list(destinations), transfer_sources, non_blocking=True)
+                for destination in destinations:
+                    destination.record_stream(target)
+                complete = torch_npu.npu.Event()
+                complete.record(target)
+        except Exception:
+            with suppress(Exception):
+                target.synchronize()
+            self._free_bounces(bounces, self.owner)
+            self._recover_transfer_error()
+            raise
+
+        finalize = None
+        if bounces:
+            finalize = lambda: self._free_bounces(bounces, self.owner)
+        handle = TransferHandle(complete, finalize)
+        if bounces:
+            self._batch_bounce_handles.append(handle)
+        if track:
+            self._pending.append(handle)
+        return handle
+
     def submit_d2h(
         self,
         source: torch.Tensor,
@@ -228,16 +363,92 @@ class CpuStaging:
             self._pending.append(handle)
         return handle
 
+    def submit_d2h_batch(
+        self,
+        sources: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        destinations: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        *,
+        producer_stream: Any | None = None,
+        stream: Any | None = None,
+        track: bool = True,
+        assume_pinned: bool = False,
+    ) -> TransferHandle:
+        """Queue one foreach NPU→CPU copy for a collection of tensors.
+
+        Pass ``assume_pinned=True`` only when the caller has already verified
+        every destination tensor is pinned.
+        """
+        sources, destinations = self._filter_batch_pairs(sources, destinations, cpu_is_source=False)
+        if not sources:
+            event = torch_npu.npu.Event()
+            event.record(self.stream if stream is None else stream)
+            return TransferHandle(event)
+
+        target = self.stream if stream is None else stream
+        producer = producer_stream if producer_stream is not None else torch_npu.npu.current_stream(self.device)
+        transfer_destinations, pageable, bounces = self._prepare_batch_host_tensors(
+            destinations, assume_pinned=assume_pinned, copy_in=False
+        )
+        try:
+            with torch.no_grad(), torch_npu.npu.stream(target):
+                if producer is not target:
+                    ready = torch_npu.npu.Event()
+                    ready.record(producer)
+                    target.wait_event(ready)
+                torch._foreach_copy_(transfer_destinations, list(sources), non_blocking=True)
+                for source in sources:
+                    source.record_stream(target)
+                complete = torch_npu.npu.Event()
+                complete.record(target)
+        except Exception:
+            with suppress(Exception):
+                target.synchronize()
+            self._free_bounces(bounces, self.owner)
+            self._recover_transfer_error()
+            raise
+
+        finalize = None
+        if bounces:
+
+            def commit_batch() -> None:
+                complete.synchronize()
+                try:
+                    with torch.no_grad():
+                        torch._foreach_copy_(pageable, [view for _raw, view in bounces])
+                finally:
+                    self._free_bounces(bounces, self.owner)
+
+            try:
+                future = self._completion_executor.submit(commit_batch)
+            except Exception:
+                with suppress(Exception):
+                    complete.synchronize()
+                self._free_bounces(bounces, self.owner)
+                raise
+            finalize = future.result
+        handle = TransferHandle(complete, finalize)
+        if bounces:
+            self._batch_bounce_handles.append(handle)
+        if track:
+            self._pending.append(handle)
+        return handle
+
     def wait(self) -> None:
         """Finish all pending transfers and pageable host commits."""
         for handle in self._pending:
             handle.wait()
         self._pending.clear()
+        # Tracked batch bounces were finalized above; keep unwaited track=False
+        # handles decoupled from wait() per the ownership contract.
+        self._prune_batch_bounce_handles()
         self._release_bounces()
 
     def close(self) -> None:
         """Terminal release: join transfers, free bounces, stop the executor."""
         self.wait()
+        for handle in self._batch_bounce_handles:
+            handle.wait()
+        self._batch_bounce_handles.clear()
         if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
@@ -267,9 +478,14 @@ class CpuStaging:
 
     def _recover_transfer_error(self) -> None:
         if self._stream is not None:
-            self.stream.synchronize()
+            with suppress(Exception):
+                self.stream.synchronize()
         for handle in self._pending:
             with suppress(Exception):
                 handle.wait()
         self._pending.clear()
+        for handle in self._batch_bounce_handles:
+            with suppress(Exception):
+                handle.wait()
+        self._batch_bounce_handles.clear()
         self._release_bounces()
