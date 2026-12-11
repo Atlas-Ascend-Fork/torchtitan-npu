@@ -251,6 +251,16 @@ def _fake_cann_ops():
     for fn_name in _FAKE_FUNCTIONS:
         setattr(ct.ops, fn_name, _make(fn_name))
 
+    # DeepEP imports these types at module level; CPU tests only need the symbols.
+    class _ElasticBuffer:
+        pass
+
+    class _EPHandle:
+        pass
+
+    ct.ElasticBuffer = _ElasticBuffer
+    ct.EPHandle = _EPHandle
+
     # Registration submodule for the fused partial-RoPE mutator: the ops
     # module imports ``cann_ops_transformer.ops.inplace_partial_rotary_mul``
     # at module level, so a bare importable module keeps the CPU suite green.

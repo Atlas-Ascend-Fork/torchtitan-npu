@@ -94,7 +94,8 @@ def _dispatch_op_impl(
     return (
         cast("torch.Tensor", recv_x),
         cast("torch.Tensor", recv_scores),
-        handle.num_recv_tokens_per_expert,
+        # Clone so Inductor's dead-buffer reuse cannot overwrite the EPHandle-owned counts.
+        handle.num_recv_tokens_per_expert.clone(),
         DispatchHandle(value=handle),
     )
 
@@ -146,7 +147,8 @@ def _dispatch_quantized_op_impl(
         recv_qdata,
         recv_scale,
         cast("torch.Tensor", recv_scores),
-        handle.num_recv_tokens_per_expert,
+        # Clone so Inductor's dead-buffer reuse cannot overwrite the EPHandle-owned counts.
+        handle.num_recv_tokens_per_expert.clone(),
         DispatchHandle(value=handle),
     )
 
