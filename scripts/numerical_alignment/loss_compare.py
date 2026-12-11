@@ -90,14 +90,15 @@ native 侧由本工具的训练入口构造 DCP checkpointer，不修改模型 r
         --baseline-options='--override baseline.factory' \
         --test-options='--override candidate.factory'
 
-    runner 通过环境变量选择 override 组时，可用 --baseline-env / --test-env
-    为两侧注入不同环境（例如 debug_deepseek_v4_1p.sh 的 USE_GOLDEN）：
+    需要通过环境变量在两侧切换不同的 Python 配方（各自在 config.override.imports
+    中声明参考/融合 override 组合）时，可用 --baseline-env / --test-env 为
+    scripts/run_train.sh 注入不同的 MODULE / CONFIG：
 
     python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
         --mode close \
         --no-deterministic \
-        --baseline-env USE_GOLDEN=1 \
-        --test-env USE_GOLDEN=0
+        --baseline-env CONFIG=baseline_recipe \
+        --test-env CONFIG=fused_recipe
 
 常用参数：
 

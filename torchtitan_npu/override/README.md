@@ -5,9 +5,12 @@
 它不是算子级 override API；PyTorch backend 缺口及必须随包导入生效的临时适配放在
 `torchtitan_npu.patches`。
 
-DeepSeek-V4 的 tests 配方在 `config.override.imports` 中显式选择融合算子；DeepSeek-V4.1
-的训练配方（`torchtitan_npu_recipes/models/deepseek_v4_1.py`）按 `USE_GOLDEN` 在融合组合
-与数值参考组合间切换。`scripts/run_train.sh` 负责进程启动与原生参数透传。
+DeepSeek-V4 与 DeepSeek-V4.1 的 Flash 生产及测试配方在 Python 配置的 `config.override.imports`
+中显式声明各自启用的 override（V4.1 Flash CPT/SFT/QAT 与 4K LoRA 通过
+`torchtitan_npu_recipes/tests/models/deepseek_v4_1.py` 的 `_flash_overrides()` 按硬件与任务组合；
+A3 64K Packed LoRA 在 recipe 构建期将模型 override 直接应用到 `config.model`，最终
+`config.override.imports` 仅保留 `common.fp32_master_adamw.novaswap`；debugmodel 等调试基线仅保留
+`common.rope.workaround`）。`scripts/run_train.sh` 负责进程启动与原生参数透传。
 
 ## 启用方式
 
@@ -89,6 +92,8 @@ torchtitan_npu/override/
 │   ├── compressor/
 │   │   ├── __init__.py
 │   │   └── ascendc.py
+│   ├── context_parallel.py
+│   ├── cp_metadata.py
 │   ├── lightning_indexer/
 │   │   ├── __init__.py
 │   │   ├── ascendc.py
@@ -129,8 +134,10 @@ torchtitan_npu/override/deepseek_v4_1/
 ├── mhc.py
 ├── sparse_attn/
 │   ├── __init__.py
+│   ├── a3_csa.py
 │   └── ascendc.py
 ├── tilelang.py
+├── vision.py
 └── vision_language_dataloader.py
 ```
 
@@ -258,6 +265,7 @@ config.checkpointer.extensions.verify_hash_manifest = True
 
 | 入口 | Target | Replacement | 说明 |
 | --- | --- | --- | --- |
+| `fp32_master_adamw.novaswap` | `OptimizerConfig`（精确匹配） | `FP32MasterOptimizers.Config` | 为设备驻留的标准 AdamW 参数启用 FP32 master weights 的 NovaSwap 优化器（如 A3 64K Packed LoRA 使用）；要求 optimizer 组非空且全部为标准 AdamW（`moment_dtype="parameter"`），且未启用 `enable_cpu_offload` |
 | `optimizer.virtual` | `OptimizersContainer.Config` | `VirtualOptimizersContainer.Config` / `VirtualHostSparseOptimizersContainer.Config` | 将 Adam/AdamW 的 `exp_avg` 和 `exp_avg_sq` 放入 NPU swap memory；HostSparse 输入派生 `VirtualHostSparseOptimizersContainer.Config` |
 | `optimizer.cpu_offload` | `OptimizersContainer.Config` | `CpuOffloadOptimizersContainer.Config` / `CpuOffloadHostSparseOptimizersContainer.Config` | optimizer 规范状态保留在 CPU，更新在 NPU 上执行；要求在 Python recipe 中设置 `config.training.enable_cpu_offload = True`（HostSparse 输入派生 `CpuOffloadHostSparseOptimizersContainer.Config`） |
 | `optimizer.swap_optimizer` | `OptimizersContainer.Config` | `OptimizerStateSwapContainer.Config` / `HostSparseOptimizerStateSwapContainer.Config` | 统一 offload 策略入口：已设 `config.training.enable_cpu_offload = True` 时转发 `cpu_offload`，否则将 optimizer state 放入 NPU swap memory |
@@ -444,7 +452,8 @@ MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
 CONFIG=deepseek_v4_flash_1p_2k NGPU=1 bash scripts/run_train.sh
 ```
 
-DeepSeek-V4 的 tests 配方在 Python 中显式启用融合组合，不通过 `USE_GOLDEN` 切换；
+DeepSeek-V4 的 Flash 生产与测试配方在 Python 中显式声明融合组合（A3/A5 与 BF16/FP8/QAT 各自声明；
+`deepseek_v4_debugmodel` 等调试配方仅保留 `common.rope.workaround`）；
 `deepseek_v4_flash_43layers_16experts_eager_bf16` / `deepseek_v4_flash_1p_2k` 默认启用：
 
 ```text
@@ -458,16 +467,28 @@ torchtitan_npu.override.common.token_dispatcher.asc
 torchtitan_npu.override.common.optimizer.swap_optimizer
 ```
 
-DeepSeek-V4.1 训练配方（`torchtitan_npu_recipes/models/deepseek_v4_1.py` 的 `_overrides()`）
-读取 `USE_GOLDEN`。`USE_GOLDEN=1` 时数值内核仅替换 RoPE：
+DeepSeek-V4.1 的 Flash CPT/SFT/QAT 与 4K LoRA 配方（`torchtitan_npu_recipes/models/deepseek_v4_1.py`、
+`torchtitan_npu_recipes/tests/models/deepseek_v4_1.py`）通过 `_flash_overrides()` 在 Python 中显式组合
+融合入口，不再依赖 `USE_GOLDEN` / `USE_TILELANG` 环境变量：公开 A3 4K CPT/SFT 默认关闭 V4.1 fused
+attention/LI 与 `mhc.asc_hc_premix`，A5 4K/1M CPT 及 A5 4K SFT 默认开启（A5 4K QAT 仅开启 fused
+attention/LI，关闭 `mhc.asc_hc_premix`）；4K LoRA 配方（`deepseek_v4_1_flash_lora_4k_a3`）
+经该入口显式关闭 `swap_optimizer`。
+
+其他 V4.1 配方不调用 `_flash_overrides()`：
+
+- packed LoRA（`deepseek_v4_1_flash_text_lora_packed`、`deepseek_v4_1_flash_text_lora_legacy_packed`）
+  继承 `_make_trainer_config` 默认的 `common.rope.workaround`（`legacy_packed` 另追加
+  `common.fp32_master_adamw.novaswap`，传入的 `model_overrides` 在 LoRA 之前直接应用到 `config.model`）；
+- A3 64K Packed LoRA（`torchtitan_npu_recipes/models/deepseek_v4_1_packed_64k.py`）在构建期将
+  `_MODEL_OVERRIDES` 直接应用到 `config.model`，最终 `config.override.imports` 仅保留
+  `common.fp32_master_adamw.novaswap`；
+- 2K 文本 LoRA（`deepseek_v4_1_flash_40layers_16experts_text_lora`）与 4K 多模态 LoRA
+  （`deepseek_v4_1_flash_40layers_24experts_multimodal_lora`）同样仅保留 `common.rope.workaround`；
+- 调试与数值对照基线配方（如 `deepseek_v4_1_debugmodel_*`）仅保留：
 
 ```text
 torchtitan_npu.override.common.rope.workaround
 ```
-
-经 `_full()` 生成的非 LoRA 配方（`deepseek_v4_1_flash_cpt_4k_*` / `..._sft_4k_*`，`lora=False`）
-还会在此之上追加 `optimizer.swap_optimizer`；LoRA 配方不追加。`deepseek_v4_1_flash_cpt_1m_a5`
-直接写死 override 列表、不读取 `USE_GOLDEN`。
 
 参考 recipe 只替换 RoPE：RMSNorm 使用模型配置中的 Torch 实现，MoE 使用当前模型
 路径中经过 package patch 修正的 BF16 实现，attention 使用模型目录默认内核
@@ -501,6 +522,7 @@ kernel；使用它需要额外安装与当前 CANN 匹配的 `pypto` runtime，�
 | `engram.host_offload` | `HostEngramTable.Config`（精确匹配） | `HostOffloadEngramTable.Config` | CANN EngramFetch/EngramFetchGrad |
 | `engram.host_offload_mxfp8` | `HostEngramTable.Config`（精确匹配） | `MXFP8HostOffloadEngramTable.Config` | MXFP8 数据与 E8M0 scale |
 | `engram.shard_over_efsdp` | `HostEngramTable.Config`（精确匹配） | `HostEngramTable.Config` | 将 Host Engram 表与 SparseAdam 状态按 EFSDP 与 EP 联合分片 |
+| `vision.asc_unmasked_sdpa` | `UnmaskedVisionSDPA.Config`（精确匹配） | `AscUnmaskedVisionSDPA.Config` | 通过 `torch_npu.npu_fusion_attention` 支持符号动态 patch 数的视觉无掩码注意力（用于多模态 GraphTrainer 配方） |
 | `vision_language_dataloader.sft` | `GrainDataLoader.Config`（`fqns=["dataloader"]`，精确匹配） | `GrainDataLoader.Config` | V4.1 结构化多模态 SFT dataloader（`image_root` / `thinking_mode` / `drop_thinking` / `add_default_bos_token` / `reasoning_effort` 可配） |
 
 ```text
@@ -534,7 +556,7 @@ torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc
 torchtitan_npu.override.deepseek_v4_1.sparse_attn.asc={"num_heads":8,"head_dim":64,"index_topk":32,"index_num_heads":8,"index_head_dim":32}
 ```
 
-参数默认值为 `num_heads=64, head_dim=512, index_topk=512, index_num_heads=32, index_head_dim=128`，
+参数默认值为 `num_heads=64, head_dim=512, index_topk=512, index_num_heads=32, index_head_dim=128`（另支持可选参数 `a3_csa_reference: bool = False` 与 `a3_query_tile: int = 32`，用于在 A3 64K Packed LoRA 等场景下将 CSA 切换为分块重算参考路径 `a3_csa.py`），
 即 V4.1-Flash 的发布形状；端口自己的 config 顶层则是**必填、无默认值**，所以一层一定会读到
 按它自己那五个数构建的 metadata。**没有 inline 回退**：这些 metadata 是内核的唯一来源，因此
 

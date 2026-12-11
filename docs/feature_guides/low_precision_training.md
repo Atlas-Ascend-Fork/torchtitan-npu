@@ -288,7 +288,7 @@ dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。c
 
 启动日志中的 `Applied TorchAO-NPU recipe=...` 表示 recipe 已应用；同时检查 `mxfp4_qat`、`li_quantization`、`sparse_attention_quantization` 和 `enable_fsdp_prequantize` 是否符合预期。预量化白名单的生效来源由 `fsdp_prequantize whitelist = recipe default ...`（默认白名单）或 `fsdp_prequantize whitelist = user ...`（用户白名单）日志行确认。该日志用于确认配置应用情况，不能替代训练精度和性能验证。
 
-需要采集性能信息时，可增加 `--profiler.enable-profiling`。示例脚本中的 `USE_GOLDEN=1` 用于选择参考 recipe（模型目录默认 attention，attn-gym 的 `gather_attn`），默认使用 Ascend 融合路径；该变量不控制低精度训练总开关。
+需要采集性能信息时，可增加 `--profiler.enable-profiling`。参考实现（模型目录默认 attention，attn-gym 的 `gather_attn`）与 Ascend 融合路径在 Python recipe 的 `config.override.imports` 中显式声明（V4.1 Flash 配方通过 `_flash_overrides()` 组合），与低精度训练总开关相互独立。
 
 ## 实现与验证入口
 

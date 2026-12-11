@@ -131,11 +131,14 @@ DeepSeek-V4.1 使用 `scripts/run_train.sh`，通过 `MODULE`、`CONFIG` 选择�
 
 #### 数值近似对比
 
-同一提交下比较 Golden 实现与融合算子，只需覆盖 test 的环境变量：
+同一提交下比较小算子参考实现与融合算子时，需先通过 `--baseline-env` / `--test-env` 为 `scripts/run_train.sh` 显式指定不含待测融合入口的参考 `CONFIG`（如 `deepseek_v4_debugmodel`，避免与默认融合配方重复注册同一 override），再在 test 侧经 `--test-options` 追加目标 `--override` 工厂（或直接为两侧指定声明了不同 `config.override.imports` 的 `CONFIG`，如 V4.1 通过 `_flash_overrides()` 组合）：
 
 ```bash
 python scripts/numerical_alignment/loss_compare.py HEAD HEAD \
-    --mode close --test-env USE_GOLDEN=0
+    --mode close \
+    --baseline-env CONFIG=deepseek_v4_debugmodel \
+    --test-env CONFIG=deepseek_v4_debugmodel \
+    --test-options='--override torchtitan_npu.override.common.rms_norm.asc'
 ```
 
 若融合算子不支持确定性算法，可加 `--no-deterministic`。

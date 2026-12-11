@@ -87,7 +87,7 @@ Routed expert 在 `w2` 投影前乘 router score，并回到 BF16；将乘法延
 - 分别运行小算子基线和被测实现的前向计算；
 - 判断两种实现的 `logits` 和 `loss` 是否满足对应的精度要求，若被测实现为对小算子路径的修改，需满足 `比特一致`。
 
-示例：[DeepSeek-V4 小算子基线与被测实现训练指标对齐方法](../../scripts/numerical_alignment/README.md#数值近似对比)，通过 runner 的 `USE_GOLDEN` 比较参考实现（模型默认 attention）和融合实现的 `loss`、`grad_norm`。
+示例：[DeepSeek-V4 小算子基线与被测实现训练指标对齐方法](../../scripts/numerical_alignment/README.md#数值近似对比)，通过在 Python 配方中配置 `config.override.imports`（V4.1 Flash 配方通过 `_flash_overrides()` 组合）或命令行 `--override` 比较参考实现（模型默认 attention）和融合实现的 `loss`、`grad_norm`。
 
 V4 和 V4.1 的参考与融合路径都使用 `SparseIndexerLoss` 的质量加权 KL。比较 indexer 梯度或 `grad_norm` 时，固定辅助损失的系数、全局有效 routing token 分母和参与更新的参数，并核对两侧实际选中的槽位。参考路径从前向 LSE 构造 teacher，融合路径在 SMLAG backward 取得 teacher。
 
