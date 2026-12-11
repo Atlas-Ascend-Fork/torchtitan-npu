@@ -6,10 +6,10 @@
 
 FullAC 使用 `activation-checkpoint:full` 和 `--training.enable-activation-offload`。已有的 SAC 策略使用 `activation-checkpoint:selective` 和相同的训练开关。SAC 卸载要求 PyTorch 的非重入 checkpoint 提供 `respect_saved_tensors_hooks` 参数。
 
-在 DeepSeek-V4 Flash 的 BF16、普通 EP 路径上，下列命令使用 Ascend all-to-all dispatcher、普通 SwiGLU 和 `moe_gmm` 策略。运行前设置 `HF_ASSETS_PATH` 并准备 A3 配方要求的数据和 CANN 环境。对照实验使用同一条命令，移除 `--training.enable-activation-offload`。
+在 DeepSeek-V4 Flash 的 BF16、普通 EP 路径上，下列命令使用 Ascend all-to-all dispatcher、普通 SwiGLU，并通过 `update_save_ops` 开启 `save_moe_gmm_w1_w3` 保存 MoE 前两路 grouped matmul 输出。运行前设置 `HF_ASSETS_PATH` 并准备 A3 配方要求的数据和 CANN 环境。对照实验使用同一条命令，移除 `--training.enable-activation-offload`。
 
 ```bash
-export CLI_OVERRIDES="torchtitan_npu.override.common.rope.asc_complex torchtitan_npu.override.common.token_dispatcher.asc torchtitan_npu.override.common.activation_checkpoint.moe_gmm"
+export CLI_OVERRIDES='torchtitan_npu.override.common.rope.asc_complex torchtitan_npu.override.common.token_dispatcher.asc torchtitan_npu.override.common.activation_checkpoint.update_save_ops={"save_moe_gmm_w1_w3":true}'
 GBS=8 SEQ_LEN=1024 STEPS=100 bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a3.sh \
   --compile.no-enable --debug.seed 42 --debug.deterministic \
   --training.enable-activation-offload activation-checkpoint:selective
@@ -17,16 +17,19 @@ GBS=8 SEQ_LEN=1024 STEPS=100 bash examples/deepseek_v4/debug/deepseek_v4_flash_8
 
 ## SAC 保存什么
 
-当前 `moe_gmm` 将 GMM13 定义为每层第一次和第二次 GMM，也就是 W1 和 W3。策略按 grouped matmul 的调用顺序保存前两次 GMM 的输出，因此卸载的是 W1、W3 输出，不保存 reroute 输入，也不保存 GMM3/W2 输出。反向重放时直接复用这两个输出，并按需重新计算 GMM3、SwiGLU 和 combine 相关中间结果。GMM 的梯度计算仍然执行。
+在 `update_save_ops` 中设置 `save_moe_gmm_w1_w3=true` 时，策略按每层 `aten::_grouped_mm` 的调用顺序保存前两次输出（对应 W1 和 W3），跳过第三次输出（W2），不保存 reroute 输入。反向重放时直接复用 W1、W3 输出，并按需重新计算 W2、SwiGLU 和 combine 相关中间结果，GMM 的梯度计算仍然执行。
 
-该策略要求普通 EP 路径实际调用 `aten::_grouped_mm`，并要求保留默认的 `force_recompute_mm_shapes_by_fqns` 配置。其他 SAC 策略可以独立选择 SAVE 的算子，卸载调度器根据保存的 Tensor 工作。DeepEP、量化专家和使用其他激活算子的配方需要匹配各自的生产算子。
+该选项要求 MoE 专家路径实际调用 `aten::_grouped_mm`，并可与 `edits`、`save_mm_shapes_by_fqns` 自由组合。其他 SAC 策略可以独立选择 SAVE 的算子，卸载调度器根据保存的 Tensor 工作。DeepEP、量化专家和使用其他激活算子的配方需要匹配各自的生产算子。
 
 ## 指定 MUST_SAVE 算子
 
 启用 `activation-checkpoint:selective` 与 `--training.enable-activation-offload` 时，卸载调度器自动处理任意 `SelectiveAC.Config` 策略保存的激活。除默认 `SelectiveAC` 保存集合外，可通过以下方式指定 `MUST_SAVE` 算子：
 
-- **命令行增删（BF16 与量化通用）**：导入 `torchtitan_npu.override.common.activation_checkpoint.update_save_ops`，在默认保存集合上按顺序应用 `+torch.ops.<ns>.<op>.<overload>`（加入 `MUST_SAVE`）或 `-torch.ops.<ns>.<op>.<overload>`（移除）。算子名必须精确到 overload（如 `.default`）；`edits` 支持逗号分隔字符串或 JSON 数组；通过 `CLI_OVERRIDES` 传入时 JSON 内不要包含空格，并保留原脚本所需的其他 override。该 override 与同 target 的 `activation_checkpoint.moe_gmm` 互斥。
-- **按调用次序或条件自定义**：参考 `torchtitan_npu/override/common/activation_checkpoint.py` 中的 `MoEGmmSelectiveAC`，继承 `SelectiveAC`（`Config` 继承 `SelectiveAC.Config`），重写 `_contexts()` 与 `_wrap_block()` 动态返回 `CheckpointPolicy.MUST_SAVE`，并以 `@override(target=SelectiveAC.Config)` 注册。
+- **命令行增删与细粒度白名单（BF16 与量化通用）**：导入 `torchtitan_npu.override.common.activation_checkpoint.update_save_ops`，支持三个可组合的类型化参数（通过 `CLI_OVERRIDES` 传入时 JSON 内不要包含空格，并保留原脚本所需的其他 override）：
+  - `edits`：在默认保存集合上按顺序应用 `+torch.ops.<ns>.<op>.<overload>`（加入 `MUST_SAVE`）或 `-torch.ops.<ns>.<op>.<overload>`（移除）；算子名必须精确到 overload（如 `.default`），支持逗号分隔字符串或 JSON 数组。
+  - `save_mm_shapes_by_fqns`：按 `nn.Linear` 模块的 FQN 子串列表在模块包装期推导目标权重形状，强制保存对应形状的 `aten.mm`/`aten.addmm`/`aten.linear` 输出。该参数是**附加白名单规则**，不会自动关闭默认集合里已包含的 `aten.mm`/`aten.linear`——若需只保留白名单中的线性层而重算其余线性层（例如跳过 `wq_b`），须同时在 `edits` 中移除 `-torch.ops.aten.mm.default,-torch.ops.aten.addmm.default,-torch.ops.aten.linear.default`。此外，若 `save_mm_shapes_by_fqns` 与 `SelectiveAC.Config.force_recompute_mm_shapes_by_fqns` 命中同一权重形状，将在包装阶段直接抛出 `ValueError`。
+  - `save_moe_gmm_w1_w3`（默认 `false`）：开启后每层保存前两次 MoE grouped-matmul（BF16/`all_block_fp8`/`mxfp8` 下的 `aten._grouped_mm.default` 或 `all_hif8` 下的 `npu.npu_grouped_matmul.default`）输出（W1/W3），跳过 W2，并可与 `edits`、`save_mm_shapes_by_fqns` 组合启用（不可在 `edits` 中同时编辑 grouped-matmul 算子）。
+- **按调用次序或条件自定义**：参考 `torchtitan_npu/override/common/activation_checkpoint.py` 中的 `SelectiveACWithSaveOpEdits` 与 `_FineGrainedSavePolicy`，继承 `SelectiveAC`（`Config` 继承 `SelectiveAC.Config`），重写 `_wrap_block()` 动态返回 `CheckpointPolicy.MUST_SAVE`，并以 `@override(target=SelectiveAC.Config)` 注册。
 - **量化训练分级开关**：仅在开启 `--extension.quantization.enable-quantized-training` 时生效，可通过 `--extension.quantization.save-block-ops-level`（`1` 为 MoE routing、`2` 追加 attention、`3` 追加 mHC，逐级累加）和 `--extension.quantization.enable-save-quant-codes`（`all_hif8` 下的 `npu.npu_grouped_matmul.default`）向默认保存集合追加 NPU 算子；BF16 路径使用前两种方式。
 
 在 A5 脚本上通过 `update_save_ops` 增删算子的示例（需配合 `HF_ASSETS_PATH` 与 CANN 环境）：
