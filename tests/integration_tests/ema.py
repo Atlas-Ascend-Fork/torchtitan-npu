@@ -4,7 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Opt-in EMA checkpoint coverage, gated while native NPU EMA is unsupported."""
+"""EMA checkpoint smoke coverage for the DeepSeek-V4 optional integration suite."""
 
 from pathlib import Path
 
@@ -12,11 +12,11 @@ import torch.distributed.checkpoint as dcp
 
 from tests.integration_tests import OverrideDefinitions
 
-_EMA_CHECKPOINT_PREFIX = "ema_optimizer."
+_EMA_CHECKPOINT_PREFIX = "ema."
 
 
 def build_ema_test_list() -> list[OverrideDefinitions]:
-    """Keep the EMA case behind the runner's existing migration gate."""
+    """Return the EMA CPU-offload checkpoint smoke case."""
 
     return [
         OverrideDefinitions(
@@ -30,7 +30,6 @@ def build_ema_test_list() -> list[OverrideDefinitions]:
             expected_steps=((1, 2),),
             check_loss=False,
             verify_ema_checkpoint=True,
-            skip_reason="EMA migration is pending",
         )
     ]
 
@@ -40,9 +39,7 @@ def assert_ema_checkpoint_written(test_run_dir: Path) -> None:
 
     checkpoint_root = test_run_dir / "checkpoint"
     checkpoint_dirs = sorted(
-        path
-        for path in checkpoint_root.glob("step-*")
-        if path.is_dir() and (path / ".metadata").is_file()
+        path for path in checkpoint_root.glob("step-*") if path.is_dir() and (path / ".metadata").is_file()
     )
     if not checkpoint_dirs:
         raise AssertionError(f"EMA smoke did not write a complete DCP checkpoint under {checkpoint_root}")

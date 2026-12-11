@@ -14,15 +14,37 @@ from torchtitan_npu.config import (
     OptimizerConfig,
 )
 from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer import GraphTrainerEx, NPUGraphTrainingEngine
-from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
+from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx, TrainingEngineEx
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
 from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import GraphTrainerCompileConfig
 
 
+def _validate_engram_ema(config: object) -> None:
+    """Reject Engram+EMA combinations across config build, direct Trainer init, and overrides."""
+    optim = getattr(config, "optim", None)
+    model = getattr(config, "model", None)
+    if (
+        getattr(optim, "ema", None) is not None
+        and isinstance(model, DeepSeekV41Model.Config)
+        and any(layer.engram is not None for layer in model.layers)
+    ):
+        raise NotImplementedError("EMA is not supported when DeepSeek-V4.1 Engram layers are enabled")
+
+
+class DeepSeekV41TrainingEngine(TrainingEngineEx):
+    def __init__(self, config, *args, **kwargs) -> None:
+        # Re-validate after Trainer.__init__ applies config.override.imports
+        # and before initializing distributed runtime or building optimizers/EMA.
+        _validate_engram_ema(config)
+        super().__init__(config, *args, **kwargs)
+
+
 class DeepSeekV41Trainer(TrainerEx):
     """Build the V4.1 optimizer for the configured Engram tables."""
+
+    engine_cls = DeepSeekV41TrainingEngine
 
     @dataclass(kw_only=True, slots=True)
     class Config(TrainerEx.Config):
@@ -44,10 +66,15 @@ class DeepSeekV41Trainer(TrainerEx):
                 optimizer.optimizers = [
                     group for group in optimizer.optimizers if not isinstance(group, EngramTableOptimizerConfig)
                 ]
+            _validate_engram_ema(self)
             TrainerEx.Config.__post_init__(self)
 
+    def __init__(self, config: Config) -> None:
+        _validate_engram_ema(config)
+        super().__init__(config)
 
-class DeepSeekV41GraphTrainingEngine(NPUGraphTrainingEngine):
+
+class DeepSeekV41GraphTrainingEngine(DeepSeekV41TrainingEngine, NPUGraphTrainingEngine):
     def _initialize_forward_backward(self) -> None:
         # Optimizer groups must claim the trainable host weights first. Graph
         # replay then differentiates gate anchors while SparseAdam continues to

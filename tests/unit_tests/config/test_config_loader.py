@@ -39,11 +39,15 @@ def test_trainer_rejects_model_compile_added_after_config_construction():
         TrainerEx(config)
 
 
-def test_trainer_rejects_ema_until_npu_state_is_adapted():
-    from torchtitan.components.optim import EMA
+def test_loader_preserves_upstream_ema_config(monkeypatch):
+    from torchtitan.components.optim import EMA, Optim
 
-    config = TrainerEx.Config(model=None)
-    config.optim.ema = EMA.Config(decays=[0.9])
+    module = types.ModuleType("_npu_config_loader_ema_recipe")
+    module.recipe = lambda: Trainer.Config(model=None, optim=Optim.Config(ema=EMA.Config(decays=[0.9])))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
 
-    with pytest.raises(NotImplementedError, match="NPU EMA"):
-        TrainerEx(config)
+    config = ConfigLoader().load(["--module", module.__name__, "--config", "recipe"])
+
+    assert isinstance(config, TrainerEx.Config)
+    assert type(config.optim.ema) is EMA.Config
+    assert config.optim.ema.decays == [0.9]

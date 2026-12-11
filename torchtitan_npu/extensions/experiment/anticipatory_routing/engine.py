@@ -253,9 +253,6 @@ class AnticipatoryTrainingEngine:
         runtime = self.runtime
         runtime.checkpointer.maybe_wait_for_staging()
         runtime.checkpointer.maybe_wait_for_saving()
-        ema = getattr(runtime.optim, "ema", None)
-        if ema is not None:
-            ema.wait_for_param_reads()
         if not runtime.checkpointer.load(step=step) or runtime.num_completed_steps != step:
             raise RuntimeError(f"Failed to restore checkpoint step {step}")
         self.data.reset()

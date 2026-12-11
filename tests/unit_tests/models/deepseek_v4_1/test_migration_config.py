@@ -5,12 +5,12 @@
 
 import pytest
 import torch
-
-from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41MultimodalModel
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import (
     _make_trainer_config,
     deepseek_v4_1_debugmodel_multimodal,
 )
+
+from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model, DeepSeekV41MultimodalModel
 
 
 @pytest.mark.parametrize(
@@ -43,3 +43,42 @@ def test_debug_recipe_builds_with_token_budget_and_selective_fp32_parameters(fac
     assert config.training.mixed_precision_param == "bfloat16"
     assert config.training.mixed_precision_reduce == "float32"
     assert config.training.extension.allow_hf32 is True
+
+
+@pytest.mark.parametrize("graph_mode", (False, True), ids=("eager", "graph"))
+def test_engram_ema_validation(graph_mode: bool) -> None:
+    from dataclasses import replace
+
+    from torchtitan.components.optim.ema import EMA
+    from torchtitan.config import derive
+
+    from torchtitan_npu.models.deepseek_v4_1.trainer import (
+        DeepSeekV41GraphTrainer,
+        DeepSeekV41GraphTrainingEngine,
+        DeepSeekV41Trainer,
+        DeepSeekV41TrainingEngine,
+    )
+
+    base = _make_trainer_config("deepseek_v4_1_debugmodel_text")
+    if graph_mode:
+        base = derive(base, DeepSeekV41GraphTrainer.Config)
+        trainer_cls, engine_cls = DeepSeekV41GraphTrainer, DeepSeekV41GraphTrainingEngine
+    else:
+        trainer_cls, engine_cls = DeepSeekV41Trainer, DeepSeekV41TrainingEngine
+    assert isinstance(base, trainer_cls.Config)
+
+    ema_cfg = EMA.Config(decays=[0.999])
+    with pytest.raises(NotImplementedError, match="Engram"):
+        replace(base, engram_enabled=True, optim=replace(base.optim, ema=ema_cfg))
+
+    allowed = replace(base, engram_enabled=False, optim=replace(base.optim, ema=ema_cfg))
+    assert allowed.optim.ema is not None
+    assert isinstance(allowed.model, DeepSeekV41Model.Config)
+    assert all(layer.engram is None for layer in allowed.model.layers)
+
+    # Post-init mutation (direct Trainer init / apply_overrides) must also fail fast.
+    base.optim.ema = ema_cfg
+    with pytest.raises(NotImplementedError, match="Engram"):
+        trainer_cls(base)
+    with pytest.raises(NotImplementedError, match="Engram"):
+        engine_cls(base, model_config=base.model, max_num_documents=None, output_dir="/tmp")

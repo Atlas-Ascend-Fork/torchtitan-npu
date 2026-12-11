@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 
 _EMA_STATE_PREFIX = "ema_optimizer.state."
 _EMA_STATE_SUFFIX = ".ema_params"
+_UPSTREAM_040_EMA_STATE_PREFIX = "ema.state."
 logger = logging.getLogger(__name__)
 
 
@@ -121,6 +122,8 @@ def _load_ema_state_dict(model_state_dict, trainable_fqns, input_dir, read_threa
     disabled during training, or the checkpoint predates EMA support).
     """
     metadata = dcp.FileSystemReader(input_dir).read_metadata()
+    if any(k.startswith(_UPSTREAM_040_EMA_STATE_PREFIX) for k in metadata.state_dict_metadata):
+        raise NotImplementedError("TorchTitan 0.4.0 EMA-to-HF offline export (ema.state.*) is not supported yet.")
     if not any(k.startswith(_EMA_STATE_PREFIX) for k in metadata.state_dict_metadata):
         return None
 

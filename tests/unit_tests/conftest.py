@@ -35,7 +35,6 @@ import torchtitan_npu  # noqa: F401
 # Keep their tests out of collection until the feature itself is migrated;
 # skip marks cannot prevent imports of removed upstream symbols.
 collect_ignore = [
-    "ema",
     # Qwen runtime migration is deferred. Upstream eagerly imports CUDA-only
     # CuTeDSL code, which is not installed in the NPU test image.
     "override/qwen3_5/test_gated_delta.py",
@@ -52,8 +51,6 @@ collect_ignore = [
     "models/deepseek_v4_1/test_vision_language_sft.py",
     "models/deepseek_v4_1/test_grain_metadata.py",
     "models/qwen3_5/test_qwen3_5_npu_adapter.py",
-    # EMA is rejected by the eager NPU trainer.
-    "extensions/torchtitan/components/optimizer/test_ema.py",
 ]
 
 

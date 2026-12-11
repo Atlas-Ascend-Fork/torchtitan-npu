@@ -64,7 +64,8 @@ python -m tests.integration_tests.run_tests \
 * **`deepseek_v4_1_quantized`**：DeepSeek-V4.1 Block-FP8 LoRA 专项验证，需支持的设备和运行时；
 * **`deepseek_v4_1_golden`**：DeepSeek-V4.1 golden 用例，30 步参考 Loss 逐值比对；同时纳入默认 `models` suite；
 * **`deepseek_v4_1_fused`**：DeepSeek-V4.1 多模态打包/融合与 Muon 冒烟，需 vision fixture，单独运行；
-* **`deepseek_v4_1_engram_hf`**：DeepSeek-V4.1 四卡 Engram DCP/HF 导出加载与三步训练回环验证，见[Engram HF 专项验证](#engram-hf-专项验证)。
+* **`deepseek_v4_1_engram_hf`**：DeepSeek-V4.1 四卡 Engram DCP/HF 导出加载与三步训练回环验证，见[Engram HF 专项验证](#engram-hf-专项验证)；
+* **`ema`**：DeepSeek-V4 双卡 EP2/FSDP2 + EMA CPU Offload 冒烟，校验 DCP Checkpoint Metadata 完整包含 `ema.*`；单独运行（默认不在 `models` suite 中）。
 
 本轮 Router / MoE 重构的 NPU golden 验收范围为 `TP=1 / CP=1 / PP=1`、两卡 `FSDP2 / EP2`。保留的 Gloo TP2 CPU 测试只验证通用布局与计数合同，不表示 NPU TP2 支持。当前 NPU runtime 对非 gather 维度分片的 DTensor 存在 gather backward 全局形状未局部化及输入形状缓存键遗漏问题；其修复与 NPU TP2 复现测试已拆出，本轮不包含该修复。
 
@@ -79,7 +80,7 @@ python -m tests.integration_tests.run_tests ./test_reports/v41-reference-mm \
 
 #### 核心用例清单矩阵
 
-表格说明用例设计；迁移门禁会跳过部分多模态、Muon LoRA/CP、原生 CPU-offload 和 EMA 用例。是否注册、是否被跳过与是否运行通过是不同状态，按 `run_tests.py` 的实际输出判断。
+表格说明用例设计；迁移门禁会跳过部分多模态、Muon LoRA/CP 和原生 CPU-offload 用例。是否注册、是否被跳过与是否运行通过是不同状态，按 `run_tests.py` 的实际输出判断。
 
 | Case 名称 | 对应模型 | 并行配置 | 卡数 (ngpu) | Check Loss | 核心校验点与说明 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
@@ -97,7 +98,7 @@ python -m tests.integration_tests.run_tests ./test_reports/v41-reference-mm \
 | **`dsv4_smla_ep2_fsdp2`** | DeepSeek-V4 | EP2 + FSDP2，`aot_eager` | 2 | 否 | SMLA 算子在 EP+FSDP 分布式环境下的执行与 MoE Dispatcher 验证 |
 | **`dsv4_smla_cp2_ep2_fsdp2`** | DeepSeek-V4 | CP2 + EP2 + FSDP2 | 4 | 否 | 混合并行（Context Parallel + Expert Parallel）算子冒烟 |
 | **`dsv4_mtp_smla_cp2`** | DeepSeek-V4 MTP | CP2（连续切片） | 2 | 否 | 覆盖 MTP forward、chunked loss 及 backward 算子路径 |
-| **`dsv4_ema_ep2_fsdp2`** | DeepSeek-V4 | Golden + EP2/FSDP2 + EMA CPU Offload | 2 | 否 | 校验 DCP Checkpoint Metadata 完整包含 `ema_optimizer.*` |
+| **`dsv4_ema_ep2_fsdp2`** | DeepSeek-V4 | Golden + EP2/FSDP2 + EMA CPU Offload | 2 | 否 | 校验 DCP Checkpoint Metadata 完整包含 `ema.*`（支持 EMA DCP 存/读，暂不含 0.4.0 EMA→HF 离线导出与 Engram+EMA） |
 
 ---
 

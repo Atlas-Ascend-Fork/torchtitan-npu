@@ -7,6 +7,7 @@ from . import (
     assert_async,  # noqa: F401
     determinism,  # noqa: F401
     device_copy,  # noqa: F401
+    ema_empty_shard,  # noqa: F401
     inductor_runtime_estimation,  # noqa: F401
     multiprocessing_reductions,  # noqa: F401
 )

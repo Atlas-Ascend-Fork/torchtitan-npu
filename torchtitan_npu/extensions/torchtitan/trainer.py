@@ -220,8 +220,6 @@ class TrainerEx(Trainer):
     def __init__(self, config: Config):
         if config.compile is not None and not config._supports_graph_compile:
             raise NotImplementedError("NPU model compilation is not supported in the eager upgrade")
-        if getattr(getattr(config, "optim", None), "ema", None) is not None:
-            raise NotImplementedError("NPU EMA is not supported in the eager upgrade")
         _validate_expert_replication(config)
         self.activation_offload: ActivationBoundaryOffload | None = None
         if getattr(config.training, "enable_activation_offload", False):
