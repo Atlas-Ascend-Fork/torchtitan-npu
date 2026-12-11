@@ -127,6 +127,49 @@ def test_deepep_dispatch_fake_uses_shared_dynamic_receive_count(deepep, quantize
     assert isinstance(handle, deepep.DispatchHandle)
 
 
+def _require_dispatch_impl(deepep_module):
+    dispatch_impl = getattr(deepep_module._dispatch_op_impl, "_init_fn", None)
+    assert dispatch_impl is not None, (
+        "CustomOpDef._init_fn is required for this CPU regression test; "
+        "update the test when the pinned torch version changes"
+    )
+    return dispatch_impl
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_deepep_dispatch_returns_handle_counts_copy(deepep, quantized):
+    class _HandleValue:
+        pass
+
+    counts = torch.tensor([2, 2], dtype=torch.int64)
+    handle_value = _HandleValue()
+    handle_value.num_recv_tokens_per_expert = counts
+
+    class _BufferValue:
+        @staticmethod
+        def dispatch(payload, **kwargs):
+            del kwargs
+            recv_payload = payload if isinstance(payload, tuple) else payload[0]
+            return recv_payload, None, torch.tensor([0.2, 0.3, 0.4, 0.5]), handle_value
+
+    dispatch_impl = _require_dispatch_impl(deepep)
+    buffer = deepep.ElasticBufferHandle(value=_BufferValue())
+    if quantized:
+        payload = [torch.ones((2, 3), dtype=torch.uint8), torch.ones((2, 1), dtype=torch.uint8)]
+    else:
+        payload = [torch.ones((2, 3))]
+    topk_idx = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.2, 0.8], [0.3, 0.7]])
+    _, _, returned_counts, returned_handle = dispatch_impl(payload, topk_idx, topk_weights, 2, 2, buffer)
+
+    assert returned_handle.value is handle_value
+    assert returned_counts.data_ptr() != counts.data_ptr()
+    assert returned_counts.dtype == counts.dtype
+    torch.testing.assert_close(returned_counts, counts)
+    returned_counts.fill_(9)
+    torch.testing.assert_close(counts, torch.tensor([2, 2]))
+
+
 @pytest.fixture
 def cpu_dispatch_kernels(deepep):
     """Two tokens, each sent to experts 0 and 1, in expert-major order."""
