@@ -20,7 +20,9 @@ if TYPE_CHECKING:
 def _to_graph_config(base: TrainerEx.Config) -> TrainerEx.Config:
     """Convert the training recipe with the existing NPU graph policy and guard."""
     from torchtitan.config import derive
-    from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig, GraphTrainerCompileConfig
+    from torchtitan.experiments.graph_trainer.configs import EpOverlapConfig
+
+    from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import GraphTrainerCompileConfig
 
     try:
         from torchtitan_npu.extensions.torchtitan.experiments.graph_trainer import GraphTrainerEx

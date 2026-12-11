@@ -12,7 +12,6 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.experiments.graph_trainer.configs import (
     MOE_BLOCK_FQN,
     EpOverlapConfig,
-    GraphTrainerCompileConfig,
     to_graph_trainer_config,
 )
 from torchtitan.trainer import Trainer
@@ -23,7 +22,10 @@ from torchtitan_npu.models.deepseek_v4_1.model import (
     GraphTrainerDeepSeekV41MultimodalModel,
 )
 from torchtitan_npu.models.deepseek_v4_1.trainer import DeepSeekV41GraphTrainer
-from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import functionalize_recompute_mutations
+from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import (
+    GraphTrainerCompileConfig,
+    functionalize_recompute_mutations,
+)
 from torchtitan_npu.patches.torchtitan.experiments.graph_trainer.chunked_loss import CoalescedChunkedLoss
 from torchtitan_npu_recipes.tests.models.deepseek_v4_1 import _make_trainer_config
 

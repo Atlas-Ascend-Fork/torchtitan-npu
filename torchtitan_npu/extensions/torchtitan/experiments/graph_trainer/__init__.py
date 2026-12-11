@@ -17,14 +17,16 @@ from typing import Any, ClassVar, cast
 import torch
 import torch.distributed as dist
 from torch.utils import _pytree as pytree
-from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer, GraphTrainingEngine
 
 from torchtitan_npu.config import manager as config_manager
 from torchtitan_npu.config.configs import OptimConfig, OptimizerConfig, TrainingConfig
 from torchtitan_npu.config.converters import TrainerConfigConverter
 from torchtitan_npu.extensions.torchtitan.components.checkpoint import CheckpointManager
-from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import graph_trainer_runtime_context
+from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import (
+    GraphTrainerCompileConfig,
+    graph_trainer_runtime_context,
+)
 
 from ...tools.profiler import CANNProfiler
 from ...trainer import TrainerEx, TrainingEngineEx
@@ -49,7 +51,6 @@ class NPUGraphTrainingEngine(TrainingEngineEx, GraphTrainingEngine):
     """Keep GraphTrainingEngine ownership when adding NPU trainer features."""
 
     def __init__(self, config: "GraphTrainerEx.Config", *args: Any, **kwargs: Any) -> None:
-        # Must run after apply_overrides and before GraphTrainingEngine captures config.
         apply_graph_sdc_compile_config(config)
         super().__init__(cast("GraphTrainer.Config", config), *args, **kwargs)
 

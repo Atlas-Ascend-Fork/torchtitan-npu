@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import ClassVar
 
 from torchtitan.config import derive
-from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 
 from torchtitan_npu.config import (
@@ -19,6 +18,7 @@ from torchtitan_npu.extensions.torchtitan.trainer import TrainerEx
 from torchtitan_npu.models.deepseek_v4_1.engram.host import HostEngramTable
 from torchtitan_npu.models.deepseek_v4_1.model import DeepSeekV41Model
 from torchtitan_npu.models.deepseek_v4_1.optimizer import EngramTableOptimizerConfig
+from torchtitan_npu.patches.torchtitan.experiments.graph_trainer import GraphTrainerCompileConfig
 
 
 class DeepSeekV41Trainer(TrainerEx):
