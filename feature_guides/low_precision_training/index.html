@@ -157,6 +157,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
@@ -550,7 +552,7 @@ def deepseek_v4_flash_cpt_4k_a5_mxfp8():
 </table>
 <p>布尔开关可通过对应的 <code>no-</code> 形式显式关闭，例如 <code>--extension.quantization.no-enable-mxfp4-qat</code>、<code>--extension.quantization.no-enable-fsdp-prequantize</code>。使用 <code>--extension.quantization.no-enable-quantized-training</code> 可关闭量化训练总开关。</p>
 <p>启动日志中的 <code>Applied TorchAO-NPU recipe=...</code> 表示 recipe 已应用；同时检查 <code>mxfp4_qat</code>、<code>li_quantization</code>、<code>sparse_attention_quantization</code> 和 <code>enable_fsdp_prequantize</code> 是否符合预期。预量化白名单的生效来源由 <code>fsdp_prequantize whitelist = recipe default ...</code>（默认白名单）或 <code>fsdp_prequantize whitelist = user ...</code>（用户白名单）日志行确认。该日志用于确认配置应用情况，不能替代训练精度和性能验证。</p>
-<p>需要采集性能信息时，可增加 <code>--profiler.enable-profiling</code>。示例脚本中的 <code>USE_GOLDEN=1</code> 用于选择参考 recipe（模型目录默认 attention，attn-gym 的 <code>gather_attn</code>），默认使用 Ascend 融合路径；该变量不控制低精度训练总开关。</p>
+<p>需要采集性能信息时，可增加 <code>--profiler.enable-profiling</code>。参考实现（模型目录默认 attention，attn-gym 的 <code>gather_attn</code>）与 Ascend 融合路径在 Python recipe 的 <code>config.override.imports</code> 中显式声明（V4.1 Flash 配方通过 <code>_flash_overrides()</code> 组合），与低精度训练总开关相互独立。</p>
 <h2 id="_6">实现与验证入口</h2>
 <p>量化入口根据模型类型选择匹配规则，通过 converter 转换模型配置节点，并在模块构建时应用 TorchAO-NPU 量化。本文依据当前配置、转换逻辑和启动脚本整理，未在本文档重构中执行 NPU 训练；不同并行配置的精度与性能需在目标环境中验证。</p>
 <ul>

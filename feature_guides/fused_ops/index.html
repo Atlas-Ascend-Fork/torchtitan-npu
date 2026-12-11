@@ -147,6 +147,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
@@ -399,7 +401,10 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
   config 自己构建；训练 indexer 时还必须同时启用 selector：CANN 路径用 <code>lightning_indexer.asc</code>，
   PyPTO 路径用 <code>lightning_indexer.pypto</code>。前者在 SMLAG 反向产出 teacher，后者消费它。</li>
 <li>DeepSeek-V4 MHC 的 AscendC 入口声明 <code>HcPre.Config</code>/<code>HcPost.Config</code>，Triton 入口还包含
-  <code>HcHead.Config</code>；同一节点只能选择一个实现。</li>
+  <code>HcHead.Config</code>；同一节点只能选择一个实现。V4.1 的 pre 侧另有 <code>mhc.asc_hc_premix</code>：它把
+  系数推导、Sinkhorn 与压流交给统一算子的 <code>pre_mix</code> 路径一次算完，与 <code>mhc.asc_sinkhorn</code>
+  同 target，需 CANN 提供带 <code>pre_mix</code> 的 <code>mhc_pre_sinkhorn</code> 与反向 v2。A5 非 QAT 配方
+  默认启用 <code>mhc.asc_hc_premix</code>。</li>
 <li>两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 <code>fqns</code> 缩小范围。</li>
 </ul>
@@ -472,6 +477,7 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
 <li><a href="../../torchtitan_npu/override/common/rope.py"><code>torchtitan_npu/override/common/rope.py</code></a>：<code>rope.asc_partial</code> 整体替换 partial-RoPE 站点，含可选 CANN 依赖的惰性加载。</li>
 <li><a href="../../torchtitan_npu/ops/ascendc/inplace_partial_rotary_mul.py"><code>torchtitan_npu/ops/ascendc/inplace_partial_rotary_mul.py</code></a>：原生 mutator 算子的 functional autograd 包装（clone + 前向/反向原地旋转）。</li>
 <li><a href="../../torchtitan_npu/ops/ascendc/moe_token_unpermute.py"><code>ops/ascendc/moe_token_unpermute.py</code></a>：custom op、Fake 和 Autograd 注册示例。</li>
+<li><a href="../../torchtitan_npu/override/common/mega_moe.py"><code>torchtitan_npu/override/common/mega_moe.py</code></a>：<code>mega_moe.asc</code> 整体替换 <code>MoE.Config</code>，把 routed/shared experts 的 dispatch、专家 FFN 和 combine 融合为一次 <code>torchtitan_npu::npu_mega_moe</code> 调用，并沿用上游权重命名和 checkpoint 布局。启用时必须在 <code>override.imports</code> 中提供 <code>num_max_tokens_per_rank</code>（每卡一次 forward 的最大输入 token 数，用于确定 vendor <code>SymmBuffer</code> 和通信缓冲容量）。支持 A3 与 A5，要求 EP &gt; 1、TP == 1（含 SP）、A16W16、单个与 routed 同模型维度和中间维度的 shared expert；不支持 LoRA、低精度量化和 shared bias。完整约束和启用示例见 <a href="../../torchtitan_npu/override/README.md#common-megamoe"><code>override/README.md</code> 的 Common MegaMoE 章节</a>。</li>
 </ul>
               
             </div>

@@ -115,6 +115,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
@@ -135,6 +137,8 @@
     <li class="toctree-l2"><a class="reference internal" href="#qwen-27b-sft">Qwen 27B 文本 SFT</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#deepseek-v41-flash">查看 DeepSeek-V4.1-Flash 多模态配置</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#deepseek-v4-flash-torchft">DeepSeek-V4 Flash 的 TorchFT 故障保存</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_3">集成和数值验证</a>
     </li>
@@ -200,6 +204,8 @@ CONFIG=deepseek_v4_1_debugmodel_multimodal NGPU=1 \
   bash scripts/run_train.sh --print-config
 </code></pre>
 <p>命令打印配置后退出。检查 <code>hf_assets_path</code> 指向所选资产目录；需要启动训练时，去掉 <code>--print-config</code>。</p>
+<h2 id="deepseek-v4-flash-torchft">DeepSeek-V4 Flash 的 TorchFT 故障保存</h2>
+<p>DeepSeek-V4 Flash 的同步 TorchFT 作业可在 Python recipe 中开启遗言保存。启动 Lighthouse、遗言 service 和各 replica 的步骤见<a href="../../feature_guides/torchft_last_words/#启动方式">TorchFT 遗言指南</a>。</p>
 <h2 id="_3">集成和数值验证</h2>
 <p>集成测试入口及用例定义见<a href="../../tests/integration_tests/README.md">集成测试指南</a>。训练组合的验证状态以实际执行结果为准；按<a href="../../developer_guides/numerical_alignment/">数值验证要求</a>比较固定 checkpoint 下未截断的 loss 与 grad_norm。</p>
               

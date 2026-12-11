@@ -149,6 +149,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
@@ -307,7 +309,7 @@ Routed expert 在 <code>w2</code> 投影前乘 router score，并回到 BF16；�
 <li>分别运行小算子基线和被测实现的前向计算；</li>
 <li>判断两种实现的 <code>logits</code> 和 <code>loss</code> 是否满足对应的精度要求，若被测实现为对小算子路径的修改，需满足 <code>比特一致</code>。</li>
 </ul>
-<p>示例：<a href="../../scripts/numerical_alignment/README.md#数值近似对比">DeepSeek-V4 小算子基线与被测实现训练指标对齐方法</a>，通过 runner 的 <code>USE_GOLDEN</code> 比较参考实现（模型默认 attention）和融合实现的 <code>loss</code>、<code>grad_norm</code>。</p>
+<p>示例：<a href="../../scripts/numerical_alignment/README.md#数值近似对比">DeepSeek-V4 小算子基线与被测实现训练指标对齐方法</a>，通过在 Python 配方中配置 <code>config.override.imports</code>（V4.1 Flash 配方通过 <code>_flash_overrides()</code> 组合）或命令行 <code>--override</code> 比较参考实现（模型默认 attention）和融合实现的 <code>loss</code>、<code>grad_norm</code>。</p>
 <p>V4 和 V4.1 的参考与融合路径都使用 <code>SparseIndexerLoss</code> 的质量加权 KL。比较 indexer 梯度或 <code>grad_norm</code> 时，固定辅助损失的系数、全局有效 routing token 分母和参与更新的参数，并核对两侧实际选中的槽位。参考路径从前向 LSE 构造 teacher，融合路径在 SMLAG backward 取得 teacher。</p>
 <p>训练对比默认使用 <code>seq_len=4096</code>；其他长度通过 <code>--seq-len</code> 统一指定。</p>
 <h3 id="34">3.4 修改前后训练精度对比</h3>

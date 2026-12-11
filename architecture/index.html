@@ -141,6 +141,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/torchft_preemption/">TorchFT 计划抢占</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../feature_guides/virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
@@ -265,6 +267,7 @@ tests/           CPU UT、NPU ST 与 tooling 自测
 <h3 id="torchft-engine">TorchFT engine</h3>
 <p>TorchFT 通过现有 FT recipe 按需导入 <code>torchtitan_npu.extensions.torchtitan.experiments.torchft</code>，不加入根包自动导入链。<a href="../torchtitan_npu/extensions/torchtitan/experiments/torchft/__init__.py">该包入口</a> 是上游 <code>FaultTolerantTrainingEngine.__new__</code> 的唯一 owner（sole owner）：先检查可选 <code>torchft</code> 依赖，再加载 TorchFT 设备补丁与上游兼容补丁入口，最后由 <code>apply()</code> 安装配置分派的实例分配 hook，在构造 FT trainer 前完成。直接构造上游 engine 且配置为 <code>FaultTolerantTrainerEx.Config</code> 时，分配 <code>FaultTolerantTrainingEngineEx</code> 实例；原生配置和显式子类保留原来的类型。hook 不调用初始化，Python 仍只执行一次 <code>__init__</code>。上游类符号保持不变，重复激活不会叠加包装。</p>
 <p>该绑定针对上游 FT 构造函数运行时读取的 engine 符号；上游 FT 构造函数不使用普通 Trainer 的 <code>engine_cls</code>。它不替换已被 dataclass 捕获的 <code>.Config</code>，其他模块不得再次直接替换该目标。现有 recipe 名称和模块路径不变。</p>
+<p>遗言 worker 在训练进程内维护心跳和安全边界，独立 service 为一次故障选择一个完整健康 replica 保存。部署入口和恢复约束见<a href="../feature_guides/torchft_last_words/">TorchFT 遗言保存</a>。</p>
 <h2 id="_4">目标子层</h2>
 <h3 id="patches">patches</h3>
 <p><code>patches/torchtitan/</code> 镜像上游模块路径。新增实际 patch 模块在许可证头后的固定头部区域使用 <code>Upstream-PR:</code> 记录上游依据；<code>__init__.py</code> 与 <code>patches/torch_npu/</code> runtime compatibility patch 不适用该要求。当前 architecture ratchet 同时兼容历史 <code>Pending upstream PR</code>/<code>Upstream PR</code> 标记，并允许基线中已登记的缺失项，因此它只阻止新增元数据债务。上游合入并升级 pinned 依赖后删除该 patch 和激活入口。强制 eager 的上游行为兼容放 <code>extensions/torchtitan/</code>。</p>
