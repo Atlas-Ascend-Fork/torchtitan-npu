@@ -129,6 +129,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../hmc_megamoe/">HyperMulticore MegaMoE 安装说明</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
@@ -194,21 +196,32 @@
 <tbody>
 <tr>
 <td>A3 八卡</td>
-<td><a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L103"><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3</code></a></td>
+<td><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3</code></td>
+<td style="text-align: right;">100</td>
+</tr>
+<tr>
+<td>A3 八卡</td>
+<td><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a3_hmc_megamoe</code></td>
 <td style="text-align: right;">100</td>
 </tr>
 <tr>
 <td>A5 八卡</td>
-<td><a href="../../torchtitan_npu_recipes/tests/graph_trainer/deepseek_v4.py#L119"><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5</code></a></td>
+<td><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5</code></td>
+<td style="text-align: right;">20</td>
+</tr>
+<tr>
+<td>A5 八卡</td>
+<td><code>graph_trainer_deepseek_v4_flash_8p_cpt_4k_a5_hmc_megamoe</code></td>
 <td style="text-align: right;">20</td>
 </tr>
 <tr>
 <td>A5 多机（128 卡）</td>
-<td><a href="../../torchtitan_npu_recipes/graph_trainer/deepseek_v4.py#L49"><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code></a></td>
+<td><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code></td>
 <td style="text-align: right;">20</td>
 </tr>
 </tbody>
 </table>
+<p>两条 MegaMoE 配方使用 BF16 专家计算，关闭 EP overlap，使用 <code>pass_pipeline="mutation-functionalization"</code>。依赖安装和适用范围见 <a href="../hmc_megamoe/">MegaMoE 安装说明</a>。</p>
 <p>训练步数由 Python 配方中的 <code>training.steps</code> 设置，配置方法见 <a href="../../torchtitan_npu_recipes/README.md">recipe 指南</a>。TorchTitan v0.4.0 的 SPMD 路径不支持将梯度累积与 EP overlap 或自定义 pass pipeline 组合。</p>
 <h2 id="graphtrainer">上游 GraphTrainer 特性</h2>
 <p>设计动机见上游 <a href="https://github.com/pytorch/torchtitan/blob/main/torchtitan/experiments/graph_trainer/MANIFESTO.md">MANIFESTO</a>：CPU 侧 kernel 启动开销随算力增长成为瓶颈，分布式训练需要编译器提供对性能、数值和可调试性的显式控制。核心能力：</p>
@@ -222,7 +235,7 @@
 <p>NPU recipe 通过 <code>disable_passes=["cudagraph_pass"]</code> 禁用 CUDA Graph capture。</p>
 <h2 id="_2">本仓实现</h2>
 <h3 id="_3">配置入口</h3>
-<p>图训练 recipe 复用对应的 Flash 配置，经 <code>to_graph_trainer_config</code> 转换后返回 <code>GraphTrainerEx.Config</code>。CP=1 时，模型配置使用 <code>GraphTrainerDeepSeekV4Model.Config</code>。三个示例均选择 <code>mutation-functionalization+npu_auto_overlap</code>。A5 八卡示例默认使用 <code>dsv4-mhc-moe-save</code> 选重策略，其余两个使用 <code>full</code>。</p>
+<p>图训练 recipe 复用对应的 Flash 配置，经 <code>to_graph_trainer_config</code> 转换后返回 <code>GraphTrainerEx.Config</code>。CP=1 时，模型配置使用 <code>GraphTrainerDeepSeekV4Model.Config</code>。三条普通配方均选择 <code>mutation-functionalization+npu_auto_overlap</code>。普通 A5 八卡配方使用 <code>dsv4-mhc-moe-save</code> 选重策略，其余配方使用 <code>full</code>。MegaMoE 将路由专家的 W13 计算封装在融合算子内，图上没有供该选重策略匹配的独立 W13 节点。</p>
 <p>CP&gt;1 时，模型先经 <code>configure_context_parallel</code> 转换，再由 <code>_to_graph_config</code> 选择 <code>GraphTrainerV4DocumentCPModel.Config</code>。该分支默认 <code>enable_passes=False</code>、<code>memory_policy="none"</code>，关闭 EP overlap 和 CUDA Graph capture。文档边界、窗口索引和交换 split 作为动态运行时输入，训练图可跨文档布局复用；静态输入结构变化仍会重新构图。</p>
 <h3 id="_4">模型变体</h3>
 <p><code>GraphTrainerDeepSeekV4Model</code>（<code>model.py</code>）继承 eager 模型，仅在 <code>init_states</code> 外包一层 <code>disable_active_parametrization()</code>：懒初始化 parametrization（如 RoPE 频率缓冲）必须在 FX tracer 记录图之前物化，否则录制到的图不完整。</p>
