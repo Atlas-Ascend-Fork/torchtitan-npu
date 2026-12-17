@@ -407,6 +407,10 @@ replacement 只支持具体 Config 类型时设置 <code>exact=True</code>；需
   系数推导、Sinkhorn 与压流交给统一算子的 <code>pre_mix</code> 路径一次算完，与 <code>mhc.asc_sinkhorn</code>
   同 target，需 CANN 提供带 <code>pre_mix</code> 的 <code>mhc_pre_sinkhorn</code> 与反向 v2。A5 非 QAT 配方
   默认启用 <code>mhc.asc_hc_premix</code>。</li>
+<li>DeepSeek-V4.1 的 <code>tilelang.tilelang_hc_pre</code> 与 <code>mhc.asc_sinkhorn</code> / <code>mhc.asc_hc_premix</code> 互斥，
+  <code>tilelang.tilelang_hc_post</code> 与 <code>mhc.asc_hc_post</code> 互斥。<code>--override</code> / <code>override.imports</code> 只追加
+  不移除既有条目，在 Flash 配方中启用需替换 <code>_flash_overrides()</code> 中对应的 <code>mhc.asc_*</code> 入口；
+  硬件、形状与 <code>tile_kernels</code> 依赖约束见 <code>torchtitan_npu/override/README.md#deepseek-v41</code>。</li>
 <li>两个 override 声明同一节点，或一个声明另一个的祖先/后代节点时会冲突；可移除互斥入口，
   或使用 <code>fqns</code> 缩小范围。</li>
 </ul>
