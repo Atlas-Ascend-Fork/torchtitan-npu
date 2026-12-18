@@ -307,7 +307,7 @@ bash scripts/run_train_multinodes.sh
 </tr>
 <tr>
 <td>注意力</td>
-<td>逐文档 CP，CSA query 分块 128，滑动窗口仅处理有效 query 行。</td>
+<td>逐文档 CP，CSA 默认按 128 个 query 分块，滑动窗口仅处理有效 query 行。可在模型 override 中<a href="../../torchtitan_npu/override/README.md#a3-pypto-csa">启用 PyPTO CSA</a>。</td>
 </tr>
 <tr>
 <td>激活与优化器</td>
