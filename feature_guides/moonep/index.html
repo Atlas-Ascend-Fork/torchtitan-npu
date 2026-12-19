@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <link rel="shortcut icon" href="../../img/favicon.ico" />
+    <title>MoonEP - torchtitan-npu</title>
+    <link rel="stylesheet" href="../../css/theme.css" />
+    <link rel="stylesheet" href="../../css/theme_extra.css" />
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
+    
+      <script>
+        // Current page data
+        var mkdocs_page_name = "MoonEP";
+        var mkdocs_page_input_path = "feature_guides/moonep.md";
+        var mkdocs_page_url = null;
+      </script>
+    
+    <!--[if lt IE 9]>
+      <script src="../../js/html5shiv.min.js"></script>
+    <![endif]-->
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+      <script>hljs.highlightAll();</script> 
+</head>
+
+<body class="wy-body-for-nav" role="document">
+
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side stickynav">
+    <div class="wy-side-scroll">
+      <div class="wy-side-nav-search">
+          <a href="../.." class="icon icon-home"> torchtitan-npu
+        </a>
+      </div>
+
+      <div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../AGENTS/">文档规则</a>
+                </li>
+              </ul>
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../architecture/">torchtitan-npu 架构边界</a>
+                </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Community</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../community/governance/">社区治理</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Developer guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/checkpoint/">Checkpoint 使用指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Feature guides</span></p>
+              <ul class="current">
+                  <li class="toctree-l1"><a class="reference internal" href="../activation_offload/">FullAC 激活卸载</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer_recompute/">DeepSeek-V4 GraphTrainer 激活重计算</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_lora/">DeepSeek-V4 LoRA 微调</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fused_ops/">融合算子接入指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../hmc_megamoe/">HyperMulticore MegaMoE 安装说明</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
+                  </li>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">MoonEP</a>
+    <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_1">背景与挑战</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">特性概述</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">启用方式</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">架构</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_5">组件清单</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_6">数据路径</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#1-plan">1. plan</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#2-prefetch_weight">2. prefetch_weight</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#3-dispatch">3. dispatch 与专家计算</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#4-combine">4. combine</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#5-reduce_grad">5. reduce_grad</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#6">6. 激活重算</a>
+    </li>
+        </ul>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_7">通信域与容量</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_8">支持组合</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_9">与其他特性的关系</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_10">限制</a>
+    </li>
+    </ul>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">User guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/installation/">软件安装</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/quickstart/">快速上手</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+              </ul>
+      </div>
+    </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap">
+      <nav class="wy-nav-top" role="navigation" aria-label="Mobile navigation menu">
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../..">torchtitan-npu</a>
+        
+      </nav>
+      <div class="wy-nav-content">
+        <div class="rst-content"><div role="navigation" aria-label="breadcrumbs navigation">
+  <ul class="wy-breadcrumbs">
+    <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
+          <li class="breadcrumb-item">Feature guides</li>
+      <li class="breadcrumb-item active">MoonEP</li>
+    <li class="wy-breadcrumbs-aside">
+    </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+            <div class="section" itemprop="articleBody">
+              
+                <h1 id="moonep">MoonEP</h1>
+<p>MoonEP 是 DeepEP token dispatch 路径上的专家副本扩展。它在 EP 组内按路由计数为各 rank 规划
+远程专家副本（虚拟专家空间为 2E），把副本权重预取到消费 rank，使部分 token 在本地副本上
+完成专家计算；副本产生的权重梯度在反向归并回 home rank。该路径用于专家路由倾斜明显、
+跨 rank token 流量集中在少数专家时的 EP 训练。</p>
+<p>MoonEP 不改变 router、SwiGLU 和专家 GEMM 的数学定义，只改变 token 与专家权重的放置和传输
+方式；专家计算仍由 PyTorch 侧的 grouped experts 完成。当前实现直接使用 CANN
+<code>cann_ops_transformer.ops.mc2.moonep.Buffer</code> 作为传输后端：plan、权重预取、<strong>MoonEP 自己的
+dispatch/combine</strong> 和梯度归并都由该后端提供（其内部使用 ElasticBuffer），不再复用 DeepEP
+dispatcher 的 <code>deepep::dispatch/combine</code>。</p>
+<h2 id="_1">背景与挑战</h2>
+<p>EP 把每个 token 按路由结果发送到持有目标专家的 rank。路由倾斜时，持有热门专家的 rank 会同时
+成为 token 接收、专家计算和通信的热点，EP 组的步进时间由最慢的 rank 决定。仅靠 token
+all-to-all 无法消除这种结构性不均衡。</p>
+<p>一种处理方式是把热门专家复制到消费 rank：如果某个 rank 本来就要接收大量发往同一远程专家的
+token，就让该 rank 持有一份该专家的副本，token 直接落到本地虚拟专家上，减少跨 rank token
+流量。这个方案引入三类额外工作：</p>
+<ul>
+<li>需要根据全局每专家 token 计数决定「每个 rank 复制哪些远程专家」，并让所有 rank 得到一致的
+  虚拟专家 id 映射；</li>
+<li>副本权重需要从 home rank 传输到消费 rank；</li>
+<li>副本行产生的权重梯度需要归并回 home rank，否则专家权重更新会丢梯度。</li>
+</ul>
+<p>MoonEP 把这三部分封装为 <code>moonep_plan</code>、<code>moonep_prefetch_weight</code>、<code>moonep_reduce_grad</code> 三个
+算子；token 分发与回收使用 CANN MoonEP Buffer 自身的 <code>dispatch</code> / <code>combine</code>（底层复用
+ElasticBuffer，但不再经过 DeepEP dispatcher 的虚拟专家参数拼接）。</p>
+<h2 id="_2">特性概述</h2>
+<ul>
+<li><strong>虚拟专家规划</strong>：<code>moonep_plan</code> 输入每专家 token 计数和 top-k 专家 id，输出虚拟专家 id
+  （扩展空间 2E）、接收区累计偏移 <code>cu_seqlens</code> 和副本清单 <code>experts_to_copy</code>。</li>
+<li><strong>权重预取</strong>：<code>moonep_prefetch_weight</code> 将本地专家和副本专家的 W13、W2 权重写入 Buffer 的
+  私有 window，返回 <code>2 × 本地专家数</code> 行的 BF16 快照；快照是独立存储，后续层可以复用同一个
+  通信槽。</li>
+<li><strong>副本梯度归并</strong>：预取算子的反向调用 <code>moonep_reduce_grad</code>，把副本行的梯度跨 rank 加回
+  home 行，返回原始本地专家形状的权重梯度。</li>
+<li><strong>MoonEP 自有 token 传输</strong>：dispatch/combine 走 <code>Buffer.dispatch</code> / <code>Buffer._combine_cached</code>，
+  使用 <code>plan.vtopk</code> 与虚拟专家空间 <code>2E</code>；不再把 <code>num_experts=2E</code> 塞进 DeepEP dispatcher。</li>
+<li><strong>score absorption 兼容</strong>：保留 <code>absorb_router_scores</code> 开关，pre-W2 和 post-W2 两条路径
+  都可用。</li>
+</ul>
+<h2 id="_3">启用方式</h2>
+<p>在 <code>override.imports</code> 中为同一组专家选择一个 dispatcher。MoonEP 使用 <code>asc_moonep</code>，DeepEP 使用
+<code>asc_deepep</code>。两个 override 独立启用，共用上游的 <code>DeepEPTokenDispatcher.Config</code>。</p>
+<table>
+<thead>
+<tr>
+<th>配置 / override</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TokenDispatcherTransform(dispatcher=DeepEPTokenDispatcher, ...)</code></td>
+<td>为各层专家生成 <code>DeepEPTokenDispatcher.Config</code>，由所选 override 决定通信实现</td>
+</tr>
+<tr>
+<td><code>MoonEPExpertsTransform()</code></td>
+<td>将各层 <code>RoutedExperts.Config</code> 转为 <code>MoonEPRoutedExperts.Config</code>，保留原有投影和激活配置</td>
+</tr>
+<tr>
+<td><code>torchtitan_npu.override.common.token_dispatcher.asc_moonep</code></td>
+<td>把 dispatcher 换成使用 CANN MoonEP Buffer 的 <code>AscMoonEPTokenDispatcher</code></td>
+</tr>
+<tr>
+<td><code>expert_hidden_dim</code></td>
+<td>专家 FFN 宽度，用于 Buffer 的权重视图/梯度区定型；<code>MoonEPRoutedExperts</code> 在构建 dispatcher 时从 <code>w13.out_features</code> 填入</td>
+</tr>
+<tr>
+<td><code>absorb_router_scores</code></td>
+<td>沿用 DeepEP 语义；MoonEP 不修改该开关</td>
+</tr>
+<tr>
+<td><code>hidden_dim</code>、<code>num_max_tokens_per_rank</code>、<code>top_k</code></td>
+<td>由 recipe（或 <code>TokenDispatcherTransform</code>）按模型宽度和 token budget 填写；<code>S</code>/<code>H</code>/<code>Hp</code>/<code>K</code>/<code>E</code>/<code>R</code> 一起决定 Buffer 形状</td>
+</tr>
+</tbody>
+</table>
+<p>0.4.0 的 8 卡 BF16 recipe：</p>
+<pre><code class="language-bash">MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
+CONFIG=deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep \
+NGPU=8 bash scripts/run_train.sh
+</code></pre>
+<p>要验证 8 卡 BF16 分块编译，请将 <code>CONFIG</code> 改为
+<code>deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep_compile</code>。
+该配置使用 Inductor 编译 Transformer block，运行 10 步，其中前 2 步预热学习率。</p>
+<p>两个 MoonEP recipe 都通过 <code>apply_transforms</code> 依次应用 <code>TokenDispatcherTransform</code> 和
+<code>MoonEPExpertsTransform</code>，再分别对 dispatcher 和激活函数应用 override。
+自定义 recipe 需同时选择 <code>MoonEPExpertsTransform</code> 和 <code>asc_moonep</code>。
+<code>dispatcher_capacity</code> 根据每个 DP rank 的微批 token 数和并行配置计算 <code>num_max_tokens_per_rank</code>。
+DeepSeek-V4.1 通过 <code>kwargs={"absorb_router_scores": True}</code> 保留 W2 投影前的路由分数加权。
+启用 MoonEP 时，在 <code>override.imports</code> 中选择 <code>asc_moonep</code>，保留 fused SwiGLU override，并关闭量化训练。</p>
+<p>MoonEP 要求 <code>expert_parallel_degree &gt; 1</code>，不满足时 <code>init_buffer()</code> 会抛出 <code>ValueError</code>。
+MoonEP 仅支持普通 BF16 专家权重：<code>asc_moonep</code> 会拒绝带 MXFP8 通信配置的 dispatcher，
+<code>MoonEPRoutedExperts</code> 构建和 <code>prefetch_expert_weights</code> 会拒绝量化专家配置、量化张量子类以及
+FP32 等非 BF16 权重。启用 MoonEP 的 recipe 需要关闭量化训练。</p>
+<h2 id="_4">架构</h2>
+<pre><code class="language-text">TokenDispatcherTransform → DeepEPTokenDispatcher.Config
+  → MoonEPExpertsTransform → MoonEPRoutedExperts.Config
+  → asc_moonep override
+  → AscMoonEPTokenDispatcher
+      ├─ init_buffer()
+      │    ├─ get_deepep_group(ep_mesh) → 专用 EP HCCL group
+      │    └─ moonep.Buffer(S=..., H=..., Hp=..., K=..., E=..., num_ep_ranks=R,
+      │                     group=..., weight_dtype=&quot;bf16&quot;, grad_dtype=&quot;bf16&quot;)
+      │         （进程级单例；含 MoonEP context 与 ElasticBuffer）
+      ├─ dispatch()
+      │    ├─ moonep.plan(...) → vtopk / cu_seqlens / experts_to_copy
+      │    ├─ prefetch_expert_weights(...) → staged_weights（2×本地专家行快照）
+      │    └─ moonep.dispatch(...) → recv / recv_scores / dispatch handle
+      ├─ MoonEPRoutedExperts（w13/w2 使用 functional_call 替换为 staged_weights）
+      └─ combine() → moonep.combine(...)（MoonEP 自己的 combine）
+</code></pre>
+<p>0.4.0 的 <code>RoutedExperts</code> 保留融合的 gate/up 投影。MoonEP 将 <code>w13.weight</code> 和
+<code>w2.weight</code> 作为两组权重传输。各层串行复用进程级 <code>Buffer</code>，每次调用单独保存
+plan 和 dispatch handle。</p>
+<h2 id="_5">组件清单</h2>
+<table>
+<thead>
+<tr>
+<th>模块</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>override/common/token_dispatcher.py</code></td>
+<td><code>AscMoonEPTokenDispatcher</code>、<code>MoonEPDispatchState</code>、<code>asc_moonep</code> override、Buffer 进程级单例</td>
+</tr>
+<tr>
+<td><code>ops/ascendc/moonep.py</code></td>
+<td><code>torchtitan_npu::moonep_plan</code> / <code>moonep_dispatch</code> / <code>moonep_combine</code> / <code>moonep_prefetch_weight</code> / <code>moonep_reduce_grad</code>、<code>MoonEPBufferHandle</code>、<code>MoonEPPlanHandle</code>、<code>MoonEPDispatchHandle</code>、fake/meta 与反向</td>
+</tr>
+<tr>
+<td><code>override/common/moonep.py</code></td>
+<td><code>MoonEPExpertsTransform</code> 选择专家子类。<code>MoonEPRoutedExperts</code> 从 <code>w13</code> 提取权重维度，向 dispatcher 传递 W13/W2，并用 <code>functional_call</code> 执行副本计算</td>
+</tr>
+<tr>
+<td><code>torchtitan_npu_recipes/tests/models/deepseek_v4_1.py</code></td>
+<td>8 卡 24 专家 BF16 MoonEP recipe</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_6">数据路径</h2>
+<h3 id="1-plan">1. plan</h3>
+<p><code>moonep.plan(counts, ids, num_ranks, buffer)</code> 调用 <code>Buffer._plan</code>，在 Buffer 的 context 上执行
+跨 rank 的每专家计数交换和贪心副本分配，返回：</p>
+<ul>
+<li><code>vtopk</code>：与输入 top-k id 同 shape 的 int32 张量，值落在扩展空间 <code>[0, 2E)</code>；</li>
+<li><code>cu_seqlens</code>：虚拟专家升序的接收区累计偏移，长度为 <code>2 × 本地专家数</code>；</li>
+<li><code>experts_to_copy</code>：<code>[num_ranks, num_local_experts]</code> 的副本清单，<code>-1</code> 表示空槽。</li>
+</ul>
+<p>算子内部把后端返回的视图 <code>reshape_as</code>/<code>clone</code> 成独立张量，避免 graph 持有的结果被后续调用
+覆盖；同时把未克隆的原始 <code>MoonepPlan</code> 放进 <code>MoonEPPlanHandle</code>，供 <code>prefetch_weight</code> /
+<code>reduce_grad</code> 使用（CANN <code>reduce_grad</code> 要求 <code>experts_to_copy</code> 必须是 <code>_plan</code> 返回的同一
+view）。CANN <code>_plan</code> 每次调用分配独立 <code>gm_io</code>，<code>plan_ws_slots</code> 也按 plan 保留独立 <code>gm_ws</code>，
+因此 handle 跨层保存不会与后续层覆盖。<code>Buffer._plan</code> 仍记录 <code>context.last_plan_shape</code> 与延迟
+溢出检查；<code>MoonEPDispatchState</code> 保存三个 clone 结果、plan handle 以及本次分发状态。</p>
+<h3 id="2-prefetch_weight">2. prefetch_weight</h3>
+<p><code>prefetch_expert_weights</code> 对 DTensor 调用 <code>to_local()</code>。算子从 <code>MoonEPPlanHandle</code>
+取出原始 plan，将连续的本地权重传给 <code>Buffer.prefetch_weight</code>。设 <code>L</code> 为本地专家数、
+<code>F</code> 为专家中间维度、<code>D</code> 为模型隐藏维度。</p>
+<table>
+<thead>
+<tr>
+<th>权重</th>
+<th>CANN 参数</th>
+<th>本地形状</th>
+<th>预取快照形状</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>w13.weight</code></td>
+<td><code>local_gate_up_weight</code></td>
+<td><code>[L, 2, F, D]</code></td>
+<td><code>[2L, 2, F, D]</code></td>
+</tr>
+<tr>
+<td><code>w2.weight</code></td>
+<td><code>local_down_weight</code></td>
+<td><code>[L, D, F]</code></td>
+<td><code>[2L, D, F]</code></td>
+</tr>
+</tbody>
+</table>
+<p>CANN 按专家展平每行。算子恢复各组的尾部维度并调用 <code>clone()</code>，防止下一层复用通信槽时
+覆盖快照。前 <code>L</code> 行存放本地权重，后 <code>L</code> 行预留给副本。<code>functional_call</code> 直接使用两组
+快照执行专家计算，保留 W13 的 gate/up 顺序。</p>
+<h3 id="3-dispatch">3. dispatch 与专家计算</h3>
+<p><code>AscMoonEPTokenDispatcher.dispatch</code> 用 plan 结果调用 <code>moonep.dispatch</code>，后者走
+<code>Buffer.dispatch(..., plan=...)</code>（MoonEP 自己的传输，虚拟专家空间 <code>2E</code>）。返回：</p>
+<ul>
+<li><code>recv</code>：按虚拟专家槽位排列的接收 token；</li>
+<li><code>recv_scores</code>：每接收行的路由权重（float32）；</li>
+<li>dispatch handle：供 combine 与其反向复用。</li>
+</ul>
+<p><code>Buffer</code> 返回 <code>cu_seqlens</code>（累计偏移），dispatcher 直接把它交给配对的 grouped experts 作为
+cumulative offsets，避免每层 counts/cumsum 往返；<code>MoonEPDispatchState</code> 保留 plan 三件套、handle 和
+staged weights。</p>
+<p>专家计算仍走现有 routed experts：<code>routed_scores_R</code> 在 <code>absorb_router_scores=True</code> 时于
+SwiGLU 之后、W2 之前乘 score，否则由 combine 前加权。</p>
+<h3 id="4-combine">4. combine</h3>
+<p><code>AscMoonEPTokenDispatcher.combine</code> 在非 absorb 模式下先乘 <code>recv_scores</code>，再调用
+<code>moonep.combine</code>；后者走 <code>Buffer._combine_cached</code>（显式 handle，纯 gather，不在传输层重复
+加权）。反向通过 <code>Buffer._dispatch_cached</code> 把 combined 梯度按同一 handle 散回接收行。
+combine 同时保存 dispatch 返回的 <code>recv_scores</code>，仅从其 shape 恢复反向接收行数，不依赖重算的
+专家中间结果，也不在 combine 内读取其数值。</p>
+<h3 id="5-reduce_grad">5. reduce_grad</h3>
+<p><code>moonep_prefetch_weight</code> 的反向调用 <code>moonep_reduce_grad</code>。算子将 W13 和 W2 的梯度
+分别复制到独立的连续存储，通过 <code>local_gate_up_grad</code> 和 <code>local_down_grad</code> 传给
+<code>Buffer.reduce_grad</code>。CANN 按原始 plan 将副本梯度原位归并到对应的本地行。
+算子将返回的前 <code>L</code> 行恢复为原始权重形状。某组没有本地梯度时，该 rank 以零梯度参与归并。</p>
+<h3 id="6">6. 激活重算</h3>
+<p>0.4.0 使用 <code>torch_remat</code> 与 recipe 的 <code>activation_remat</code> 策略（例如
+<code>FullActivationRematConfig</code>），不使用 0.3.0 的 <code>SelectiveAC</code> save-op 编辑。MoonEP 的
+plan/dispatch/combine 是带 autograd 的 custom op，遵循 recipe 的激活重算策略；重放会重新执行
+跨 rank 通信，需要与 recipe 的重算策略一起评估。</p>
+<h2 id="_7">通信域与容量</h2>
+<p>MoonEP 使用一个专用 EP HCCL group（<code>get_deepep_group(ep_mesh)</code>）。<code>Buffer</code> 的 MoonEP
+context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 group；这是 CANN 新接口
+的明确设计（token 传输与权重预取各自使用独立的内存区域，不共享 heap）。</p>
+<ul>
+<li><code>Buffer</code> 构造时按 <code>(S, H, Hp, K, E, R, weight_dtype, grad_dtype, slots)</code> 精算 workspace；
+  当前 <code>weight_dtype=bf16</code>、<code>grad_dtype=bf16</code>、<code>slots=1</code>，两组权重对应 W13 和 W2。
+  首次预取后，Buffer 固定组数和每组行宽，后续各层须保持一致。</li>
+<li>workspace 是本 rank 私有的注册内存，不受 <code>HCCL_BUFFSIZE</code> / <code>hccl_buffer_size</code> 约束；
+  容量不足由 <code>check_heap_capacity()</code> 在初始化阶段报错。</li>
+<li><code>Buffer</code> 按进程级单例复用（<code>_moonep_buffer_cache</code>）：同一进程内的 <code>deepep_group</code>、
+  device、<code>S</code>、<code>H</code>、<code>Hp</code>、<code>K</code>、<code>E</code> 必须一致。当前 Trainer/HSDP 的一进程一模型、
+  一个 EP group 拓扑满足该条件；同进程多模型或多 EP mesh 不属于当前支持范围。</li>
+<li><code>grad_dtype="bf16"</code> 与模型专家梯度一致；重构前 grad-slot view 也使用 <code>grad.dtype</code>
+  （<code>grad_bytes_per_elem=4</code> 只用于 heap 预留），<code>Buffer.reduce_grad</code> 内部以 fp32 累加后写回。</li>
+<li>plan 约束：<code>E &lt;= 1024</code>、<code>R &lt;= 128</code>、<code>E % R == 0</code>，且 <code>2 * R * E * 4 &lt;= 192 KiB</code>
+  （dem/order 的 UB 预算）。</li>
+<li>权重行宽 <code>W = H × Hp</code> 须为 64 的倍数（reduce 尾块约束）。</li>
+</ul>
+<h2 id="_8">支持组合</h2>
+<table>
+<thead>
+<tr>
+<th>组合</th>
+<th>状态</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DP shard + EP（EP&gt;1）</td>
+<td>支持</td>
+<td>DeepSeek-V4/V4.1 8 卡 recipe 可启用 <code>asc_moonep</code></td>
+</tr>
+<tr>
+<td>AC / activation remat</td>
+<td>支持</td>
+<td>遵循 recipe 的 <code>activation_remat</code> 策略；重放会重复通信</td>
+</tr>
+<tr>
+<td>fused SwiGLU</td>
+<td>支持</td>
+<td>与 MoonEP 是独立的 override，recipe 同时启用</td>
+</tr>
+<tr>
+<td>torch.compile</td>
+<td>支持</td>
+<td>ops 提供 fake/meta；dispatch 接收行数保持动态符号</td>
+</tr>
+<tr>
+<td>PP / TP</td>
+<td>不支持</td>
+<td>当前没有 PP/TP 组合的验证路径</td>
+</tr>
+<tr>
+<td>量化权重 / 量化通信</td>
+<td>不支持</td>
+<td><code>asc_moonep</code> 检测到 MXFP8 通信配置时直接报错</td>
+</tr>
+<tr>
+<td>A3</td>
+<td>不支持</td>
+<td>仅 Ascend 950 支持</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_9">与其他特性的关系</h2>
+<table>
+<thead>
+<tr>
+<th>特性</th>
+<th>关系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DeepEP</td>
+<td>MoonEP 使用 CANN MoonEP Buffer 的 <code>dispatch/combine</code>（内部 ElasticBuffer），不再复用 DeepEP dispatcher 的 token 传输；见 <a href="../ep_process_group/">EP 通信域分离</a></td>
+</tr>
+<tr>
+<td>EP 通信域分离</td>
+<td>Buffer 与 DeepEP 共用 <code>get_deepep_group()</code> 创建的专用 EP group；见 <a href="../ep_process_group/">EP 通信域分离</a></td>
+</tr>
+<tr>
+<td>fused SwiGLU</td>
+<td>独立 override，需要和 <code>asc_moonep</code> 同时选择；见 <a href="../fused_ops/">融合算子</a></td>
+</tr>
+<tr>
+<td>score absorption</td>
+<td>沿用 <code>absorb_router_scores</code>，两种模式均可运行</td>
+</tr>
+<tr>
+<td>激活重算</td>
+<td>遵循 0.4.0 recipe 的 <code>activation_remat</code> 策略，重放时重新执行 MoonEP 通信</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_10">限制</h2>
+<ul>
+<li>需要 Ascend 950 和提供 <code>cann_ops_transformer.ops.mc2.moonep.Buffer/MoonepPlan</code> 的
+  <code>cann_ops_transformer</code>；接口按 CANN 9.3.0 适配，使用 <code>Buffer._plan</code>、<code>_combine_cached</code>、
+  <code>_dispatch_cached</code> 等私有接口。缺少 <code>EPHandle</code> 或 <code>ops.mc2.moonep</code> 时在
+  <code>AscMoonEPTokenDispatcher.__init__</code> 导入 <code>torchtitan_npu.ops.ascendc.moonep</code> 处失败。</li>
+<li>同进程多配置不支持：<code>Buffer</code> 按进程级单例复用，要求 EP group、device、S/H/Hp/K/E
+  一致；详见「通信域与容量」。</li>
+<li>要求 <code>expert_parallel_degree &gt; 1</code>。不支持 PP、TP。</li>
+<li>只支持 BF16 专家权重传输；量化 dispatch/combine 会被拒绝。</li>
+<li>权重传输只有一个可复用通信槽，下一层的预取会覆盖该槽；快照必须 clone。</li>
+<li>plan/dispatch/combine 重放会重复跨 rank 通信；使用 activation remat 时需评估通信开销。</li>
+</ul>
+              
+            </div>
+          </div><footer>
+    <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
+        <a href="../low_precision_training/" class="btn btn-neutral float-left" title="低精度训练"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../mtp/" class="btn btn-neutral float-right" title="DeepSeek-V4 MTP">Next <span class="icon icon-circle-arrow-right"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <!-- Copyright etc -->
+  </div>
+
+  Built with <a href="https://www.mkdocs.org/">MkDocs</a> using a <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+</footer>
+          
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <div class="rst-versions" role="note" aria-label="Versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    
+    
+      <span><a href="../low_precision_training/" style="color: #fcfcfc">&laquo; Previous</a></span>
+    
+    
+      <span><a href="../mtp/" style="color: #fcfcfc">Next &raquo;</a></span>
+    
+  </span>
+</div>
+    <script src="../../js/jquery-3.6.0.min.js"></script>
+    <script>var base_url = "../..";</script>
+    <script src="../../js/theme_extra.js"></script>
+    <script src="../../js/theme.js"></script>
+    <script>
+        jQuery(function () {
+            SphinxRtdTheme.Navigation.enable(true);
+        });
+    </script>
+
+</body>
+</html>

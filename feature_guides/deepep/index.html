@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <link rel="shortcut icon" href="../../img/favicon.ico" />
+    <title>DeepEP - torchtitan-npu</title>
+    <link rel="stylesheet" href="../../css/theme.css" />
+    <link rel="stylesheet" href="../../css/theme_extra.css" />
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
+    
+      <script>
+        // Current page data
+        var mkdocs_page_name = "DeepEP";
+        var mkdocs_page_input_path = "feature_guides/deepep.md";
+        var mkdocs_page_url = null;
+      </script>
+    
+    <!--[if lt IE 9]>
+      <script src="../../js/html5shiv.min.js"></script>
+    <![endif]-->
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+      <script>hljs.highlightAll();</script> 
+</head>
+
+<body class="wy-body-for-nav" role="document">
+
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side stickynav">
+    <div class="wy-side-scroll">
+      <div class="wy-side-nav-search">
+          <a href="../.." class="icon icon-home"> torchtitan-npu
+        </a>
+      </div>
+
+      <div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../AGENTS/">文档规则</a>
+                </li>
+              </ul>
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../architecture/">torchtitan-npu 架构边界</a>
+                </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Community</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../community/governance/">社区治理</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Developer guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/checkpoint/">Checkpoint 使用指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Feature guides</span></p>
+              <ul class="current">
+                  <li class="toctree-l1"><a class="reference internal" href="../activation_offload/">FullAC 激活卸载</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
+                  </li>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">DeepEP</a>
+    <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_1">背景与挑战</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">特性概述</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">启用方式</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">架构</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_5">组件清单</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#score-absorption">数据路径与 score absorption</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_6">通信域与容量</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_7">支持组合</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_8">与其他特性的关系</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_9">限制</a>
+    </li>
+    </ul>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer_recompute/">DeepSeek-V4 GraphTrainer 激活重计算</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_lora/">DeepSeek-V4 LoRA 微调</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fused_ops/">融合算子接入指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../hmc_megamoe/">HyperMulticore MegaMoE 安装说明</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">User guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/installation/">软件安装</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/quickstart/">快速上手</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+              </ul>
+      </div>
+    </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap">
+      <nav class="wy-nav-top" role="navigation" aria-label="Mobile navigation menu">
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../..">torchtitan-npu</a>
+        
+      </nav>
+      <div class="wy-nav-content">
+        <div class="rst-content"><div role="navigation" aria-label="breadcrumbs navigation">
+  <ul class="wy-breadcrumbs">
+    <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
+          <li class="breadcrumb-item">Feature guides</li>
+      <li class="breadcrumb-item active">DeepEP</li>
+    <li class="wy-breadcrumbs-aside">
+    </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+            <div class="section" itemprop="articleBody">
+              
+                <h1 id="deepep">DeepEP</h1>
+<h2 id="_1">背景与挑战</h2>
+<p>MoE 的专家并行（EP）把 token 按路由结果发送到持有目标专家的 rank，再把各专家的输出还原到原 token 顺序。dispatch 和 combine 同时承担数据重排、跨 rank 通信以及 routing score 的传递，任一处的张量顺序或 metadata 不一致都可能导致输出错位。</p>
+<p>仓库已有标准 all-to-all 路径：dispatch 先使用 <code>npu_moe_token_permute</code> 重排 token，交换 token 计数并执行 token all-to-all，再使用 <code>npu_moe_re_routing</code> 将收到的 rank-major 布局重排为 expert-major；EP&gt;1 时，combine 依次执行两次 <code>npu_moe_token_unpermute</code>，中间执行一次返回方向的 all-to-all。标准路径语义完整，在中小 EP 或通信阶段不构成瓶颈时足够使用，也是默认路径。DeepEP 要解决的是标准路径在每层都要付出的通信与 host 侧准备成本：</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>标准 all-to-all</th>
+<th>DeepEP / ElasticBuffer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>token 计数与 split</td>
+<td>每层先交换 token 计数，再通过阻塞 D2H 得到 <code>input_splits</code>/<code>output_splits</code> 两个 host 列表，据此执行 token all-to-all</td>
+<td>由 CANN <code>ElasticBuffer</code> 协议完成计数；host 只等待接收 token 数，不生成两个 split 列表</td>
+</tr>
+<tr>
+<td>forward 通信（EP&gt;1）</td>
+<td>dispatch 执行计数和 token all-to-all；开启 score absorption 时再单独执行 score all-to-all。combine 在两次 <code>npu_moe_token_unpermute</code> 之间执行一次 all-to-all，将专家输出传回 token 所在 rank；关闭 score absorption 时在 token 所在 rank 使用本地保留的 score 加权</td>
+<td>一次 <code>deepep::dispatch</code> 将 token 与 score 发送到专家所在 rank，一次 <code>deepep::combine</code> 将专家输出传回 token 所在 rank</td>
+</tr>
+<tr>
+<td>backward 通信（EP&gt;1）</td>
+<td>combine 的梯度经 all-to-all 传向专家所在 rank；dispatch 的 token 梯度经 all-to-all 传回 token 所在 rank。开启 score absorption 且 score 需要求导时，再经单独的 score 梯度 all-to-all 传回；关闭时 score 梯度在 token 所在 rank 本地计算</td>
+<td><code>deepep::combine_backward</code> 调用 cached dispatch 向专家所在 rank 发送梯度；<code>deepep::dispatch_backward</code> 调用 cached combine 传回 token 梯度及所需的 score 梯度。cached handle 复用路由和接收计数等 metadata</td>
+</tr>
+<tr>
+<td>接收容量</td>
+<td>根据本层路由结果动态确定接收 token 数，运行时构造接收 token tensor 并生成 split 列表</td>
+<td>使用 <code>num_max_tokens_per_rank</code> 约定每 rank 的输入 token 上限，作为 <code>ElasticBuffer</code> 申请 buffer 空间的入参；本仓不另行分配 HCCL 通信 buffer</td>
+</tr>
+<tr>
+<td>选择方式</td>
+<td><code>AscAllToAllTokenDispatcher</code> 配合 <code>asc</code> override</td>
+<td><code>DeepEPTokenDispatcher.Config</code> 配合 <code>asc_deepep</code> override</td>
+</tr>
+</tbody>
+</table>
+<p>这些成本在大 EP、token 数大、每层重复计数与 split 准备以及 score 通信时累积。DeepEP 将计数、score 传递和 token 交换收进带容量上限的 CANN <code>ElasticBuffer</code>：dispatch 直接携带 topk score 发出，combine 执行 reduction，backward 复用同一 handle 中的 metadata 完成梯度通信。代价是需要提供 <code>num_max_tokens_per_rank</code> 上限、依赖 <code>cann_ops_transformer.ElasticBuffer</code>，并接受进程级 buffer 生命周期与容量配置约束。</p>
+<p>上游 TorchTitan 的 <code>DeepEPTokenDispatcher</code> 通过 CUDA DeepEP 包创建通信 buffer，这条初始化路径不能在 Ascend NPU 上直接复用。NPU 适配以 CANN <code>cann_ops_transformer.ElasticBuffer</code> 替换 buffer 和通信算子，同时保留上游 <code>DeepEPTokenDispatcher</code> 约定的 dispatch/combine metadata，以接入现有 MoE 和反向路径。</p>
+<h2 id="_2">特性概述</h2>
+<p>DeepEP 是 MoE 专家并行训练中的 token dispatch/combine 路径。TorchTitan 0.4.0 通过模型配置中的 <code>token_dispatcher</code> 节点选择 <code>DeepEPTokenDispatcher.Config</code>，再由 <code>torchtitan_npu.override.common.token_dispatcher.asc_deepep</code> 将配置转换为 <code>AscDeepEPTokenDispatcher.Config</code>。<code>AscDeepEPTokenDispatcher</code> 使用 <code>cann_ops_transformer.ElasticBuffer</code>，由 <code>deepep::dispatch</code>、<code>deepep::combine</code> 及其反向自定义算子完成 NPU 侧 token 收发交换。</p>
+<ul>
+<li><strong>CANN ElasticBuffer 实现</strong>：<code>AscDeepEPTokenDispatcher</code> 在进程级单例 <code>ElasticBuffer</code> 上执行 compact（非缓存、可反向）训练 dispatch/combine。</li>
+<li><strong>Pre-W2 score absorption</strong>：默认 <code>absorb_router_scores=True</code>，routed experts 在 SwiGLU 之后、W2 之前乘 routing score，combine 不再重复加权。</li>
+<li><strong>专用 EP 通信域</strong>：<code>get_deepep_group()</code> 为 DeepEP 创建独立 HCCL group，并与其他通信域隔离；详见 <a href="../ep_process_group/">EP 通信域分离</a>。</li>
+<li><strong>MXFP8 通信</strong>：<code>all_to_all_quant_format="mxfp8"</code> 时，TorchAO-NPU converter 可选择支持 MXFP8 的 CANN DeepEP dispatcher；详见 <a href="../low_precision_training/#moe-专家激活-mxfp8-通信">低精度训练</a>。</li>
+<li><strong>MoonEP 关系</strong>：MoonEP dispatcher 复用 <code>get_deepep_group()</code> 创建的 EP 通信域；MoonEP 的 token dispatch/combine 由 CANN MoonEP <code>Buffer</code> 自己的实现完成，还提供专家副本规划、权重预取和梯度归并；详见 <a href="../moonep/">MoonEP</a>。</li>
+<li><strong>训练 recipe</strong>：DeepSeek-V4 的 A5 完整配方 <code>deepseek_v4_flash_cpt_4k_a5</code>（含 <code>deepseek_v4_flash_qat_4k_a5</code>、<code>deepseek_v4_flash_cpt_1024k_a5</code> 派生）和 8 卡 A5 调试配方 <code>deepseek_v4_flash_43layers_16experts_eager_fp8</code> 选择 DeepEP；DeepSeek-V4.1 的 8 卡 A5 配方 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_bf16</code>（及其 <code>block_fp8</code>、<code>block_fp8_compile</code>、<code>qat</code>、<code>sft</code> 派生）、<code>deepseek_v4_1_flash_4layers_24experts_text_a5</code> 通过 <code>TokenDispatcherTransform</code> 选择 DeepEP。A3 的 <code>deepseek_v4_flash_43layers_16experts_eager_bf16</code> 和 <code>deepseek_v4_1_flash_40layers_16experts_text</code> 等默认走标准 all-to-all dispatcher。</li>
+</ul>
+<h2 id="_3">启用方式</h2>
+<p>DeepEP 由模型 dispatcher 配置和 override 两处共同选择：</p>
+<table>
+<thead>
+<tr>
+<th>配置</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>DeepEPTokenDispatcher.Config</code></td>
+<td>通过 <code>TokenDispatcherTransform(dispatcher=DeepEPTokenDispatcher, num_max_tokens_per_rank=..., kwargs={"absorb_router_scores": True})</code> 写入各层 <code>RoutedExperts.Config</code>，或在 recipe 中直接构造该配置</td>
+</tr>
+<tr>
+<td><code>torchtitan_npu.override.common.token_dispatcher.asc_deepep</code></td>
+<td>将 <code>DeepEPTokenDispatcher.Config</code> 替换为 <code>AscDeepEPTokenDispatcher.Config</code>；未启用时保留上游配置，NPU 上无法使用 CUDA DeepEP 初始化</td>
+</tr>
+</tbody>
+</table>
+<p>DeepEP 要求 <code>expert_parallel_degree &gt; 1</code>。<code>hidden_dim</code> 取 routed experts 的 <code>w13.in_features</code>，<code>num_max_tokens_per_rank</code> 取 <code>training.num_tokens_per_microbatch_per_dp_rank // (context_parallel_degree * tensor_parallel_degree)</code>；<code>torchtitan_npu_recipes/tests/models/deepseek_v4_1.py::_apply_dispatcher_transforms</code> 计算该容量并构造 <code>TokenDispatcherTransform</code>，手工构造 <code>DeepEPTokenDispatcher.Config</code> 时必须自行提供。token budget 必须能被 <code>CP × TP</code> 整除；容量不足会在并行化前的配置校验中报错，规则见下文「通信域与容量」。</p>
+<p>模型配置默认选择的标准 all-to-all dispatcher 不需要 <code>asc_deepep</code>。要切换到 DeepEP，在 recipe 中对 routed experts 应用 DeepEP 的 <code>TokenDispatcherTransform</code>（或直接设置 <code>DeepEPTokenDispatcher.Config</code>），并把 <code>asc_deepep</code> 加入 <code>config.override.imports</code>；CLI 上可通过 <code>--override</code> 显式启用：</p>
+<pre><code class="language-bash">--override \
+  torchtitan_npu.override.common.token_dispatcher.asc_deepep
+</code></pre>
+<p>启动日志中的 <code>[Override] torchtitan_npu.override.common.token_dispatcher.asc_deepep: DeepEPTokenDispatcher.Config -&gt; AscDeepEPTokenDispatcher.Config</code> 表示 override 命中；配置打印中 <code>token_dispatcher.__class__</code> 为 <code>AscDeepEPTokenDispatcher.Config</code>。</p>
+<h2 id="_4">架构</h2>
+<pre><code class="language-text">TokenDispatcherTransform(dispatcher=DeepEPTokenDispatcher,
+                         num_max_tokens_per_rank=capacity,
+                         kwargs={&quot;absorb_router_scores&quot;: True})
+  → DeepEPTokenDispatcher.Config
+      ├─ absorb_router_scores（当前 recipe 默认 True）
+      ├─ hidden_dim 由 routed experts.w13.in_features 填入
+      └─ num_max_tokens_per_rank / EP&gt;1 由 recipe 与并行化前校验保证
+  → asc_deepep override
+  → AscDeepEPTokenDispatcher
+      ├─ get_deepep_group(ep_mesh) ── 独立 HCCL group（按源 group 缓存）
+      ├─ ElasticBuffer(group, num_max_tokens_per_rank=..., hidden=..., num_topk=...)
+      ├─ dispatch → deepep::dispatch ── hidden_states / recv_scores / counts / DispatchHandle
+      ├─ routed experts ── SwiGLU 后、W2 前乘 score（absorb_router_scores=True）
+      └─ combine → deepep::combine ── 纯 reduction
+</code></pre>
+<p><code>AscDeepEPTokenDispatcher</code> 不调用上游 <code>DeepEPTokenDispatcher.__init__</code>（该构造函数会导入 CUDA DeepEP 包），而是直接初始化 <code>BaseEPTokenDispatcher</code>，设置 <code>_uses_custom_ep_process_group = True</code>，并通过 <code>ElasticBuffer</code> 接入 CANN 通信路径。<code>deepep::*</code> 的反向复用 ElasticBuffer 的 cached dispatch/combine。</p>
+<h2 id="_5">组件清单</h2>
+<table>
+<thead>
+<tr>
+<th>模块</th>
+<th>职责</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>override/common/token_dispatcher.py</code></td>
+<td><code>AscDeepEPTokenDispatcher</code>、<code>DispatchState</code>、进程级 <code>ElasticBuffer</code> 生命周期、<code>asc_deepep</code>；同时承载标准 all-to-all 和 MoonEP 派生类</td>
+</tr>
+<tr>
+<td><code>patches/torchtitan/models/common/token_dispatcher.py</code></td>
+<td>为 Local/AllToAll/DeepEP 配置增加 <code>absorb_router_scores</code>；扩展 metadata 的 <code>routed_scores_R</code>；缓存 EP submesh</td>
+</tr>
+<tr>
+<td><code>patches/torchtitan/models/common/moe.py</code></td>
+<td><code>_RouterScoreAbsorbingRoutedExperts</code>（pre-W2 score 乘法）、<code>make_routed_experts_config</code> 的 score absorption 与 SwiGLU clamp 包装</td>
+</tr>
+<tr>
+<td><code>ops/ascendc/deepep.py</code></td>
+<td><code>deepep::dispatch</code>、<code>dispatch_quantized</code>、<code>dispatch_quantized_cached</code>、<code>combine</code>、<code>dispatch_backward</code>、<code>combine_backward</code>、opaque handles、fake/meta 与 autograd</td>
+</tr>
+<tr>
+<td><code>extensions/torchtitan/ep_process_group.py</code></td>
+<td><code>get_deepep_group()</code>、独立 EP 通信组的创建与缓存</td>
+</tr>
+<tr>
+<td><code>extensions/adaptor/torchao/token_dispatcher.py</code></td>
+<td><code>all_to_all_quant_format="mxfp8"</code> 时的 <code>MXFP8DeepEPTokenDispatcher</code> 选择与量化 payload 通信</td>
+</tr>
+<tr>
+<td><code>torchtitan_npu_recipes/models/deepseek_v4.py</code>、<code>torchtitan_npu_recipes/tests/models/deepseek_v4.py</code>、<code>torchtitan_npu_recipes/tests/models/deepseek_v4_1.py</code>、<code>tests/integration_tests/v4_optional_recipes.py</code></td>
+<td>选择 DeepEP 的 V4/V4.1 recipe 与集成配置</td>
+</tr>
+</tbody>
+</table>
+<h2 id="score-absorption">数据路径与 score absorption</h2>
+<p><strong>dispatch</strong>：<code>AscDeepEPTokenDispatcher.dispatch</code> 将 top-k expert ids 转为 <code>int32</code>、top-k scores 转为 <code>float32</code>，调用 <code>dispatch_activation_exchange</code> → <code>torch.ops.deepep.dispatch</code>。算子调用 <code>ElasticBuffer.dispatch(..., do_cpu_sync=True)</code> 的 compact 非缓存路径：在 host 上等待接收 token 数，再分配接收 token tensor，返回 <code>hidden_states_RD</code>、<code>recv_scores</code>、每专家 token 数和 <code>DispatchHandle</code>。实现额外 clone <code>handle.num_recv_tokens_per_expert</code>，避免 Inductor 的 dead-buffer reuse 覆盖 EPHandle 持有的计数。<code>DispatchState</code> 保存 <code>recv_scores</code>、<code>handle</code>，并在 <code>absorb_router_scores=True</code> 时将 <code>recv_scores</code> 放入 <code>routed_scores_R</code> 传给专家。</p>
+<p><strong>score absorption</strong>：当前模型配置和 recipe 默认 <code>absorb_router_scores=True</code>，<code>_RouterScoreAbsorbingRoutedExperts</code> 把 <code>routed_scores_R</code> 在 SwiGLU 之后、W2 之前乘到激活上。<code>AscDeepEPTokenDispatcher.combine</code> 在吸收模式下只调用 <code>deepep::combine</code> 做纯 reduction（<code>topk_weights=None</code>），不再重复加权；<code>recv_scores</code> 复用 dispatch 已收到的数据，不增加额外通信或拷贝。<code>absorb_router_scores=False</code> 时保留在 combine 前按 <code>recv_scores</code> 加权的路径。</p>
+<p><strong>反向路径</strong>：<code>deepep::dispatch</code> 和 <code>deepep::combine</code> 均注册 fake/meta 与 autograd，并复用同一个 handle。<code>deepep::combine_backward</code> 调用 <code>ElasticBuffer.dispatch(..., handle=..., do_cpu_sync=False)</code> 的 cached dispatch，把 combine 梯度送回专家所在 rank；<code>deepep::dispatch_backward</code> 调用 <code>ElasticBuffer.combine(..., topk_weights=...)</code>，传回 token 梯度和所需的 score 梯度。cached 路径复用路由与接收计数 metadata，并跳过非缓存 dispatch 中等待接收计数的 host 同步。<code>deepep::combine</code> 额外接收 <code>num_permuted_tokens_src</code>（当前传入 <code>metadata.recv_scores</code>），仅用于反向恢复 routed 行数，combine 前向 kernel 不读取其值。</p>
+<p><strong>MXFP8 通信路径</strong>：当 <code>config.extension.quantization.all_to_all_quant_format="mxfp8"</code> 且训练启用量化时，TorchAO-NPU converter 通过 <code>resolve_mxfp8_deepep_dispatcher_factory</code> 解析 <code>asc_deepep</code> 并生成 <code>MXFP8DeepEPTokenDispatcher</code>。dispatch 前向量化激活并调用 <code>deepep::dispatch_quantized</code> 传输 E4M3 数据与 E8M0 scale；combine 前向和 dispatch 反向保持高精度；combine 反向量化梯度后调用 <code>deepep::dispatch_quantized_cached</code>。该路径要求 <code>torchao_npu</code> 及支持 tuple <code>(qdata, scale)</code> 普通/cached dispatch 的 CANN 环境，详见 <a href="../low_precision_training/#moe-专家激活-mxfp8-通信">低精度训练</a>。</p>
+<h2 id="_6">通信域与容量</h2>
+<p><code>get_deepep_group(ep_mesh)</code> 为 DeepEP 创建独立 HCCL group：要求 EP&gt;1，使用与源 EP group 相同的 ranks，设置 <code>group_desc="asc_deepep"</code>、<code>use_local_synchronization=True</code>，并按源 group 的 <code>group_name</code> 缓存。<code>AscDeepEPTokenDispatcher</code> 设置 <code>_uses_custom_ep_process_group = True</code>，避免通用 EP wiring 在获取 buffer 前替换该 group。详见 <a href="../ep_process_group/">EP 通信域分离</a>。</p>
+<p><code>ElasticBuffer</code> 按进程级单例复用：<code>AscDeepEPTokenDispatcher.get_buffer_and_group()</code> 在 <code>ClassVar</code> <code>_buffer</code> 为空时根据首次 dispatcher 的 <code>ep_mesh</code>、<code>hidden_dim</code>、<code>num_max_tokens_per_rank</code> 和 <code>top_k</code> 创建 <code>ElasticBuffer</code>，后续 dispatcher 实例复用已有 buffer。当前 trainer 为一进程一模型、一个 EP mesh；同进程多模型、多 EP mesh 或不同容量配置不属于当前支持范围。构造参数 <code>hidden</code>、<code>num_topk</code>、<code>num_max_tokens_per_rank</code> 传给底层算子，用于计算并申请 buffer 空间；本仓不另行分配通信 buffer，<code>HCCL_BUFFSIZE</code>/<code>hccl_buffer_size</code> 不是这条路径的容量入口，<code>get_moe_ep_ccl_buffer_size()</code> 的默认值也不代表实际窗口大小。</p>
+<p><code>num_max_tokens_per_rank</code> 的当前赋值链为：</p>
+<pre><code class="language-text">training.num_tokens_per_microbatch_per_dp_rank
+  + parallelism.context_parallel_degree / tensor_parallel_degree
+  → dispatcher_capacity(num_tokens=..., parallelism=...)
+  → capacity = num_tokens // (CP * TP)
+  → TokenDispatcherTransform(dispatcher=DeepEPTokenDispatcher,
+                             num_max_tokens_per_rank=capacity,
+                             kwargs={&quot;absorb_router_scores&quot;: True})
+  → RoutedExperts.Config.token_dispatcher.num_max_tokens_per_rank
+  → validate_dispatcher_capacity()（并行化前校验）
+</code></pre>
+<p><code>dispatcher_capacity</code> 要求 token budget 为正且能被 <code>CP × TP</code> 整除；<code>validate_dispatcher_capacity</code> 在模型并行化前重新计算所需容量，要求 DeepEP 配置的 <code>num_max_tokens_per_rank &gt;= required</code> 且 <code>expert_parallel_degree &gt; 1</code>。例如：</p>
+<ul>
+<li>A5 8 卡 V4.1 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_bf16</code>：<code>seq_len=4096</code>、<code>num_tokens=4096</code>、CP=TP=1 → 容量 4096</li>
+</ul>
+<h2 id="_7">支持组合</h2>
+<table>
+<thead>
+<tr>
+<th>组合</th>
+<th>状态</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>DP shard + EP（EP&gt;1）</td>
+<td>已实现并测试</td>
+<td>8 卡 V4/V4.1 recipe 使用 EP8/DP8</td>
+</tr>
+<tr>
+<td>GraphTrainer + DeepEP</td>
+<td>配置入口提供</td>
+<td><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code> 复用 <code>deepseek_v4_flash_cpt_4k_a5</code> 的 DeepEP 配置；EP overlap 关系见 <a href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap</a></td>
+</tr>
+<tr>
+<td>TP &gt; 1 / PP &gt; 1</td>
+<td>不支持</td>
+<td>当前 DeepSeek-V4/V4.1 模型并行化路径要求 TP=PP=1</td>
+</tr>
+<tr>
+<td><code>torch.compile</code></td>
+<td>支持</td>
+<td><code>deepep::*</code> 提供 fake/meta 与 autograd</td>
+</tr>
+<tr>
+<td><code>absorb_router_scores</code></td>
+<td>支持</td>
+<td>保留 combine 前按 <code>recv_scores</code> 加权的路径；当前 recipe 默认 <code>True</code></td>
+</tr>
+<tr>
+<td>MXFP8 all-to-all 通信</td>
+<td>已实现（需额外依赖）</td>
+<td>依赖 <code>torchao_npu</code> 和对应 CANN ops；<code>all_to_all_quant_format="mxfp8"</code> 仅支持 Standard AllToAll 与 CANN DeepEP</td>
+</tr>
+</tbody>
+</table>
+<h2 id="_8">与其他特性的关系</h2>
+<table>
+<thead>
+<tr>
+<th>特性</th>
+<th>关系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>EP 通信域分离</td>
+<td>DeepEP 使用 <code>get_deepep_group</code> 创建的独立 HCCL group；见 <a href="../ep_process_group/">EP 通信域分离</a></td>
+</tr>
+<tr>
+<td>MoonEP</td>
+<td>仅复用 <code>get_deepep_group</code> 创建的 EP 通信域；MoonEP 使用 CANN MoonEP <code>Buffer</code> 自己的 dispatch/combine，并提供专家副本规划、权重预取和副本梯度归并；见 <a href="../moonep/">MoonEP</a></td>
+</tr>
+<tr>
+<td>低精度训练</td>
+<td><code>all_to_all_quant_format="mxfp8"</code> 时为 DeepEP 选择 MXFP8 dispatcher 和量化 payload 通信；见 <a href="../low_precision_training/#moe-专家激活-mxfp8-通信">低精度训练</a></td>
+</tr>
+<tr>
+<td>标准 all-to-all</td>
+<td>A3 与默认路径使用 <code>AscAllToAllTokenDispatcher</code> 和 <code>asc</code> override；DeepEP 仅在显式选择时替换 dispatcher</td>
+</tr>
+<tr>
+<td>GraphTrainer / EP overlap</td>
+<td>DeepEP ops 可用于图捕获并提供 fake/meta；具体并行与重叠配置见 <a href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap</a></td>
+</tr>
+</tbody>
+</table>
+<h2 id="_9">限制</h2>
+<ul>
+<li>需要 Ascend 950、<code>torch_npu</code> 和 CANN <code>cann_ops_transformer</code>（<code>ElasticBuffer</code>、<code>EPHandle</code>）；缺失时导入失败，A3 配方默认走标准 all-to-all，暂不支持。</li>
+<li>要求 <code>expert_parallel_degree &gt; 1</code>；<code>num_tokens_per_microbatch_per_dp_rank</code> 必须能被 CP×TP 整除；<code>num_max_tokens_per_rank</code> 不足会在并行化前报错。</li>
+<li>只实现 compact 训练 dispatch/combine；不支持上游 expand / CUDA Graph inference 布局。</li>
+<li><code>ElasticBuffer</code> 按进程级单例复用，要求同一进程内 EP group、device、<code>hidden_dim</code>、<code>num_max_tokens_per_rank</code> 和 <code>top_k</code> 一致；同进程多模型或多配置不在当前支持范围。</li>
+<li>compact 非缓存 dispatch 需要 host 等待接收 token 数（<code>do_cpu_sync=True</code>），存在 host 同步开销。</li>
+</ul>
+              
+            </div>
+          </div><footer>
+    <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
+        <a href="../cpu_offload/" class="btn btn-neutral float-left" title="CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../deepseek_sft/" class="btn btn-neutral float-right" title="DeepSeek V4 系列 SFT">Next <span class="icon icon-circle-arrow-right"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <!-- Copyright etc -->
+  </div>
+
+  Built with <a href="https://www.mkdocs.org/">MkDocs</a> using a <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+</footer>
+          
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <div class="rst-versions" role="note" aria-label="Versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    
+    
+      <span><a href="../cpu_offload/" style="color: #fcfcfc">&laquo; Previous</a></span>
+    
+    
+      <span><a href="../deepseek_sft/" style="color: #fcfcfc">Next &raquo;</a></span>
+    
+  </span>
+</div>
+    <script src="../../js/jquery-3.6.0.min.js"></script>
+    <script>var base_url = "../..";</script>
+    <script src="../../js/theme_extra.js"></script>
+    <script src="../../js/theme.js"></script>
+    <script>
+        jQuery(function () {
+            SphinxRtdTheme.Navigation.enable(true);
+        });
+    </script>
+
+</body>
+</html>
