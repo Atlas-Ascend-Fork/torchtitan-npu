@@ -122,6 +122,10 @@
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">torch.compile 与 AscendC AutoFuse 特性</a>
     <ul class="current">
     <li class="toctree-l2"><a class="reference internal" href="#deepseek-v4">原生 DeepSeek-V4 局部编译</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#deepseek-v4-block-modelblock_compile">DeepSeek-V4 按 Block 编译（model.block_compile）</a>
+    </li>
+        </ul>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#1">1. 特性背景</a>
     </li>
@@ -231,6 +235,19 @@
 <li>空列表使用 eager；<code>["loss"]</code> 仅编译 loss。实际捕获取决于模型调用的组件。</li>
 <li>配方通过现有 override 选择 NPU 算子。GraphTrainer 的整步编译使用其独立配置。</li>
 <li>A3 可复用 <code>deepseek_v4_flash_43layers_16experts_eager_bf16</code>，选择相同的局部编译区域。</li>
+</ul>
+<h3 id="deepseek-v4-block-modelblock_compile">DeepSeek-V4 按 Block 编译（<code>model.block_compile</code>）</h3>
+<p>除函数级 <code>model.local_compile_regions</code> 外，<code>DeepSeekV4Model.Config</code> 提供 <code>block_compile: ModelCompileConfig | None = None</code>，用于在 activation remat 之后、FSDP 之前按 Transformer block（含 MTP 层）执行 <code>torch.compile</code>。A5 8 卡 block-FP8 编译示例配方如下（启用 <code>block_compile</code>、<code>RoundRobinDeepSeekV4Router</code> 与选择性 GEMM 重计算，用于 4K 性能基准与验证；真实收敛训练需保留原始路由）：</p>
+<pre><code class="language-bash">NGPU=8 HF_ASSETS_PATH=/path/to/DeepSeekV4_tokenizer \
+  MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4 \
+  CONFIG=deepseek_v4_flash_43layers_16experts_block_fp8_compile \
+  TORCHINDUCTOR_NPU_BACKEND=ascendc \
+  bash scripts/run_train.sh
+</code></pre>
+<ul>
+<li><code>inductor</code> 后端下，仅在非 Round-Robin 路由且存在 <code>EP &gt; 1</code> 的 <code>AllToAllTokenDispatcher</code> 时降为 <code>fullgraph=False</code>，并将 <code>AllToAll</code> 的 <code>dispatch</code> 和 <code>combine</code> 保留在 eager；<code>RoundRobinDeepSeekV4Router</code>、<code>DeepEP</code>（<code>AscDeepEPTokenDispatcher</code>）与 <code>EP = 1</code> 保持 <code>fullgraph=True</code>。</li>
+<li>在 arch22 上启用 <code>CP &gt; 1</code> 时，<code>compiles_under_cp</code> 返回 <code>False</code>，模型跳过 <code>block_compile</code>、输出告警并回退 eager。</li>
+<li>普通 <code>TrainerEx</code> 仍要求 <code>config.compile</code> 为 <code>None</code>；<code>model.block_compile</code> 配方默认将 <code>model.local_compile_regions</code> 置空，与 GraphTrainer 整步编译分属独立路径。</li>
 </ul>
 <h2 id="1">1. 特性背景</h2>
 <p>PyTorch eager 模式按算子执行模型。训练图中大量 pointwise、reduction、view 和 cast 等小算子会产生重复的
@@ -501,6 +518,11 @@ Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子�
 <td>原生局部编译</td>
 <td><code>model.local_compile_regions</code> 选择已注册的名称</td>
 <td>空列表使用 eager。选择 <code>loss</code> 编译已注册的 loss 函数。选择 <code>rope</code> 或 <code>fp32_to_bf16_split</code> 后，在实际调用对应函数时捕获图</td>
+</tr>
+<tr>
+<td>DeepSeek-V4 按 Block 编译</td>
+<td><code>model.block_compile = ModelCompileConfig()</code></td>
+<td>在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 <code>TrainerEx</code> 仍要求 <code>config.compile</code> 为 <code>None</code>，配方默认将 <code>model.local_compile_regions</code> 置空。<code>inductor</code> 下仅非 Round-Robin 路由且使用 <code>EP &gt; 1</code> 的 <code>AllToAllTokenDispatcher</code> 时降为 <code>fullgraph=False</code>；<code>DeepEP</code> 与 <code>EP = 1</code> 保持 <code>fullgraph=True</code>；arch22 上 <code>CP &gt; 1</code> 自动跳过编译并告警回退 eager</td>
 </tr>
 <tr>
 <td>AscendC AutoFuse</td>
