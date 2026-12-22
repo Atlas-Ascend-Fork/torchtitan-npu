@@ -5,14 +5,14 @@
     <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <link rel="shortcut icon" href="../../img/favicon.ico" />
-    <title>FullAC 激活卸载 - torchtitan-npu</title>
+    <title>激活卸载（Remat 异步按层预取与末层驻留） - torchtitan-npu</title>
     <link rel="stylesheet" href="../../css/theme.css" />
     <link rel="stylesheet" href="../../css/theme_extra.css" />
         <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
     
       <script>
         // Current page data
-        var mkdocs_page_name = "FullAC \u6fc0\u6d3b\u5378\u8f7d";
+        var mkdocs_page_name = "\u6fc0\u6d3b\u5378\u8f7d\uff08Remat \u5f02\u6b65\u6309\u5c42\u9884\u53d6\u4e0e\u672b\u5c42\u9a7b\u7559\uff09";
         var mkdocs_page_input_path = "feature_guides/activation_offload.md";
         var mkdocs_page_url = null;
       </script>
@@ -71,17 +71,23 @@
               </ul>
               <p class="caption"><span class="caption-text">Feature guides</span></p>
               <ul class="current">
-                  <li class="toctree-l1 current"><a class="reference internal current" href="#">FullAC 激活卸载</a>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">激活卸载（Remat 异步按层预取与末层驻留）</a>
     <ul class="current">
     <li class="toctree-l2"><a class="reference internal" href="#_1">适用范围</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_2">启用方式</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#1-fullac-block-input-npu">1. FullAC 模式（默认卸载 block input，末层驻留 NPU）</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_3">工作方式</a>
+    <li class="toctree-l3"><a class="reference internal" href="#2-defaultac-selectiveac-blockrematoverride">2. DefaultAC / SelectiveAC 与逐层覆写（BlockRematOverride）</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_4">限制</a>
+        </ul>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_5">代码与验证</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">工作原理</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#torchtitan_npuconfigconfigspy">配置字段（torchtitan_npu/config/configs.py）</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">代码与验证</a>
     </li>
     </ul>
                   </li>
@@ -164,7 +170,7 @@
   <ul class="wy-breadcrumbs">
     <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
           <li class="breadcrumb-item">Feature guides</li>
-      <li class="breadcrumb-item active">FullAC 激活卸载</li>
+      <li class="breadcrumb-item active">激活卸载（Remat 异步按层预取与末层驻留）</li>
     <li class="wy-breadcrumbs-aside">
     </li>
   </ul>
@@ -173,17 +179,18 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
             <div class="section" itemprop="articleBody">
               
-                <h1 id="fullac">FullAC 激活卸载</h1>
-<p>激活卸载为 eager 执行的 FullAC 训练提供逐层边界卸载：前向结束后把满足条件的层边界激活通过 NovaSwap 异步发送到 CPU，反向重计算需要该激活时再异步搬回 NPU。该能力默认关闭，当前实现面向 Ascend NPU 的 eager 训练路径。</p>
+                <h1 id="remat">激活卸载（Remat 异步按层预取与末层驻留）</h1>
+<p>激活卸载基于 <code>torch_remat</code> / PyTorch autograd 的 <code>saved_tensors_hooks</code>，为 eager 与 <code>block_compile</code> 训练提供<strong>双流异步 D2H/H2D、前向延迟释放、反向按层预取与计算流掩盖，以及正向末层驻留不卸载</strong>能力。该能力默认关闭，面向 Ascend NPU（<code>torch_npu.npu</code>）。</p>
 <h2 id="_1">适用范围</h2>
-<p>启用激活卸载时必须同时满足以下条件：</p>
+<p>启用激活卸载时需满足以下条件：</p>
 <ul>
-<li>使用 完整重计算策略 <code>FullActivationRematConfig</code>；</li>
-<li>使用 eager 执行，不能启用 <code>compile</code>；</li>
-<li>不使用 pipeline parallelism；</li>
-<li>运行环境提供 <code>torch_npu</code>、CANN 和可用的 Ascend NPU。</li>
+<li>配置了内置 <code>ActivationRematConfig</code> 策略（<code>FullActivationRematConfig</code>、<code>DefaultActivationRematConfig</code>，或显式指定 <code>save_regions</code> / <code>recompute_regions</code> 的基类 <code>ActivationRematConfig</code>；不支持覆写 <code>apply()</code> 的自定义子类）；</li>
+<li>使用 eager 执行（<code>compile=None</code> 且 <code>local_compile_regions</code> 为空），或使用 <code>block_compile</code>；</li>
+<li>不支持流水线并行（<code>parallelism.pipeline_parallel_degree == 1</code>）；</li>
+<li>当前作用域覆盖主干 decoder <code>layers</code>，多模态模型中的 Vision Tower 暂不参与激活卸载（开启时会输出 warning 并保持设备驻留）；</li>
+<li>运行环境提供 Ascend NPU（<code>torch_npu</code> + CANN）。</li>
 </ul>
-<p>未启用 <code>--training.enable-activation-offload</code> 时，训练仍走原有路径，不安装激活卸载 hook。</p>
+<p>未启用 <code>--training.enable-activation-offload</code> 时，训练走原有路径，不安装激活卸载 hook。</p>
 <table>
 <thead>
 <tr>
@@ -196,47 +203,70 @@
 </thead>
 <tbody>
 <tr>
-<td>FullAC 层边界激活 D2H/H2D</td>
+<td>FullAC / DefaultAC / 内置 <code>ActivationRematConfig</code> 激活异步卸载 + 反向按层预取 + 末层驻留</td>
 <td><code>--training.enable-activation-offload</code></td>
-<td>NPU、需梯度、连续且覆盖完整 storage 的 Tensor；默认至少 1 MiB</td>
-<td><code>tests/unit_tests/extensions/cpu_offload/test_activation_offload.py</code> 的 CPU 逻辑单测；NPU 传输需在目标环境验证</td>
-<td>有限支持</td>
+<td>plain NPU 基础格式 Tensor（跳过参数、model-part 输入、共轭/取反视图、私有格式和 <code>&lt; min_bytes</code> 的小 Tensor，默认 1 MiB）</td>
+<td>CPU 逻辑单测 + NPU 实机 smoke / 精度验证</td>
+<td>支持</td>
 </tr>
 </tbody>
 </table>
 <h2 id="_2">启用方式</h2>
-<p>以 DeepSeek-V4 的 FullAC 配置为例：</p>
+<h3 id="1-fullac-block-input-npu">1. FullAC 模式（默认卸载 block input，末层驻留 NPU）</h3>
 <pre><code class="language-python">from torchtitan.distributed.activation_remat import FullActivationRematConfig
 
 config.activation_remat = FullActivationRematConfig()
 config.training.enable_activation_offload = True
 config.training.activation_offload_min_bytes = 1 &lt;&lt; 20
+# 默认配置：
+# config.training.activation_offload_block_input = True
+# config.training.activation_offload_keep_last_n_blocks = 1
 </code></pre>
-<p><code>activation-offload-min-bytes</code> 用于过滤小 Tensor；调大该值可以缩小卸载范围。配置字段定义在 <code>torchtitan_npu/config/configs.py</code>，Trainer 接入和约束检查位于 <code>torchtitan_npu/extensions/torchtitan/trainer.py</code>。</p>
-<h2 id="_3">工作方式</h2>
-<p><code>ActivationBoundaryOffload</code> 在上游 FullAC 的 transformer block 上安装 hook，不改变模型层级。每个 block 的前向执行期间，saved-tensor hook 收集候选 Tensor；前向返回后选择最大的安全候选，并提交一次 NovaSwap <code>D2H</code>。复制使用 NovaSwap 的 pinned memory、copy stream、事件和存储回收机制。</p>
-<p>反向重计算由 autograd 触发 <code>unpack</code>。<code>unpack</code> 对当前 token 提交 <code>H2D</code>，同时尝试预取前一层已经卸载的 token；在读取前提交 <code>WAIT_DEVICE</code>，随后从 NovaSwap 取回 Tensor。未预取的 token 在使用时按需提交 H2D。传输错误会向上传播。激活被消费后释放其 swap 注册，避免把所有重载 Tensor 保留到整个 backward 结束。</p>
-<h2 id="_4">限制</h2>
+<h3 id="2-defaultac-selectiveac-blockrematoverride">2. DefaultAC / SelectiveAC 与逐层覆写（<code>BlockRematOverride</code>）</h3>
+<pre><code class="language-python">from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+from torchtitan_npu.extensions.cpu_offload.activation_offload import BlockRematOverride
+
+config.activation_remat = DefaultActivationRematConfig()
+config.training.enable_activation_offload = True
+config.training.activation_offload_block_input = True
+config.training.activation_offload_regions = [&quot;*&quot;]
+config.training.activation_offload_block_overrides = [
+    BlockRematOverride(blocks=[&quot;layers.38&quot;, &quot;layers.39&quot;], offload_block_input=False, offload_regions=[]),
+]
+</code></pre>
+<blockquote>
+<p>说明：当前仓库锁定的 <code>torch_remat==0.2.2</code> 未暴露 <code>SavedTensorInfo.region</code>，因此 <code>activation_offload_regions</code> 当前仅支持 <code>[]</code> 或 <code>["*"]</code>；配置非通配符模式会在建模阶段报错，待上游 <code>torch_remat</code> 提供 <code>SavedTensorInfo.region</code> 后自动支持细粒度 glob 匹配。</p>
+</blockquote>
+<h2 id="_3">工作原理</h2>
+<ol>
+<li><strong>双拷贝流 + 复用仓内 <code>PinnedCpuStorage</code> Slab 池</strong>：</li>
+<li>独立 <code>_offload_stream</code>（D2H）与 <code>_reload_stream</code>（H2D），全部跨流同步通过设备侧 <code>Event</code> 完成；</li>
+<li>按底层 <code>UntypedStorage</code>（<code>data_ptr()</code>）去重，使用 <code>torch.empty(0, dtype=uint8).set_(storage)</code> 保留设备侧 storage 视图，确保 <code>non_blocking=True</code> 异步生效；</li>
+<li><code>_PinnedBufferPool</code> 底层复用仓内共享的 <code>PinnedCpuStorage</code>（1 GiB slab + 512B 对齐 best-fit 分配，消除 <code>torch_npu</code> 按 2 的幂次向上取整造成的锁页内存膨胀），外层维护支持精确/有界余量（≤25%）复用的 <code>reload_event</code> 非阻塞流序缓存，跨轮次自动非阻塞回收过期尺寸 buffer 归还池内，并在异常中断或退出时同步归还全部 buffer。</li>
+<li><strong>前向延迟 1 层释放</strong>：Block <code>i</code> 的 D2H 重叠在 Block <code>i + 1</code> 的前向计算内，Block <code>i + 1</code> 结束时等待 <code>copy_done_event</code> 后释放 Block <code>i</code> 的设备引用。</li>
+<li><strong>反向按层预取（<code>grad_fn.register_prehook</code>）</strong>：Block <code>i</code> 输出的 autograd 节点 pre-hook 触发 <code>group_{i-1}</code> 异步 H2D，重叠在 Block <code>i</code> 反向计算内。在 eager 模式下 <code>_group_post_forward</code>（<code>prepend=True</code>）早于 <code>FSDP._post_forward</code> 执行，pre-hook 严格晚于 FSDP2 pre-backward 触发；在 <code>block_compile</code> 模式下 <code>compiled_block_call</code> 包裹在 <code>FSDP._post_forward</code> 外侧，捕获的 <code>output.grad_fn</code> 位于 <code>FSDP._post_forward</code> 之后，两种模式均通过 <code>_reload_stream.wait_stream(all_gather_copy_in_stream)</code> 保证流序安全。</li>
+<li><strong>正向末层驻留</strong>：默认 <code>keep_last_n_blocks=1</code> 让末层激活常驻设备端，反向第一层零等待复用并立即预取倒数第二层（设为 <code>0</code> 时末层同样卸载并在模型输出 <code>grad_fn</code> 预取）。</li>
+<li><strong>原地修改保护</strong>：<code>_pack</code> 记录 <code>tensor._version</code>，<code>_unpack</code> 显式校验版本。</li>
+</ol>
+<h2 id="torchtitan_npuconfigconfigspy">配置字段（<code>torchtitan_npu/config/configs.py</code>）</h2>
 <ul>
-<li>当前策略每个 FullAC 层最多选择一个最大的安全候选；它不是通用的“保存了什么就全部卸载”。参数、非连续或部分 storage view、内部 overlap、无梯度和低于阈值的 Tensor 会被跳过。</li>
-<li>只覆盖 FullAC 的 eager 路径，不覆盖 SelectiveAC、pipeline parallelism 或 compile 图路径。</li>
-<li>未针对 MoE 专家、路由和 combine 做独立选择策略；它们只有在其 Tensor 满足通用候选条件并被 FullAC wrapper 保存时才可能参与卸载。</li>
-<li>对无法由 PyTorch pytree 展开的输出容器采取保守策略，保持候选驻留在 NPU，避免错误地释放 autograd 可见别名。</li>
-<li>本次 CPU 单测验证调度、预取、生命周期、FSDP 输入 view 和边界过滤；没有把 CPU 单测结果当作 NPU 传输或性能结论。</li>
+<li><code>--training.enable-activation-offload</code>（默认 <code>False</code>）：总开关。</li>
+<li><code>--training.activation-offload-min-bytes</code>（默认 <code>1048576</code>）：最小卸载 storage 字节数。</li>
+<li><code>--training.activation-offload-block-input</code>（默认 <code>True</code>）：是否卸载 <code>CHECKPOINT_INPUT</code>。</li>
+<li><code>--training.activation-offload-regions</code>（默认 <code>[]</code>）：卸载保留区域配置，当前 <code>torch_remat==0.2.2</code> 及 <code>block_compile</code> 下均仅支持 <code>[]</code> 或 <code>["*"]</code>（非通配符 glob 需 <code>torch_remat</code> 提供 <code>SavedTensorInfo.region</code>）。</li>
+<li><code>--training.activation-offload-keep-last-n-blocks</code>（默认 <code>1</code>）：保留在设备端不卸载的末尾层数（设为 <code>0</code> 表示全部层均卸载）。</li>
+<li><code>training.activation_offload_block_overrides</code>（默认 <code>[]</code>，Python recipe 配置项）：按块 FQN（如 <code>layers.38</code>）传入 <code>BlockRematOverride</code> 列表，单独覆写指定层的 <code>save_regions</code> / <code>recompute_regions</code> / <code>offload_block_input</code> / <code>offload_regions</code>；若包含不存在的 FQN 会在 <code>apply()</code> 时立即报错。</li>
 </ul>
-<h2 id="_5">代码与验证</h2>
+<h2 id="_4">代码与验证</h2>
 <ul>
-<li>实现：<code>torchtitan_npu/extensions/cpu_offload/activation_offload.py</code></li>
+<li>实现与策略入口：<code>torchtitan_npu/extensions/cpu_offload/activation_offload.py</code></li>
 <li>Trainer 接入：<code>torchtitan_npu/extensions/torchtitan/trainer.py</code></li>
-<li>配置：<code>torchtitan_npu/config/configs.py</code></li>
+<li>配置字段：<code>torchtitan_npu/config/configs.py</code></li>
 <li>CPU 单测：<code>tests/unit_tests/extensions/cpu_offload/test_activation_offload.py</code></li>
 </ul>
-<p>在仓库根目录运行：</p>
-<pre><code class="language-bash">python -m pytest tests/unit_tests/extensions/cpu_offload/test_activation_offload.py
+<p>在仓库根目录运行 CPU 单测（不占用 NPU）：</p>
+<pre><code class="language-bash">TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest tests/unit_tests/extensions/cpu_offload/test_activation_offload.py
 </code></pre>
-<p>A3 64K 配方依赖 #1389 中的 packed LoRA 和 NovaSwap FP32 AdamW。
-<code>owner</code> 和 <code>five_replicas</code> 可传入训练数据加载器；使用默认加载器时通过 <code>TRAIN_DATA_FILES</code> 指定数据。
-两个入口默认只读取检查点，传入 <code>load_only=False</code> 即可按配置保存适配器和训练状态。</p>
               
             </div>
           </div><footer>
