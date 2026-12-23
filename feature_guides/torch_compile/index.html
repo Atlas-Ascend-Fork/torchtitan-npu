@@ -432,8 +432,10 @@ Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子�
     → 训练中首次调用选定的函数时捕获图
 </code></pre>
 <p><code>apply_local_compile()</code> 按进程绑定实现。训练中的 loss 函数和模型辅助函数使用同一注册机制，由各自的区域名
-独立启用。普通 <code>TrainerEx</code> 要求 <code>config.compile</code> 为 <code>None</code>，区域选择通过
-<code>config.model.local_compile_regions</code> 完成。GraphTrainer 使用独立的整步编译配置。</p>
+独立启用。普通 <code>TrainerEx</code> 接受 <code>config.compile.model</code>，初始化时将其桥接到模型的 <code>block_compile</code>
+（DeepSeek-V4 / V4.1），在激活重算之后、FSDP 之前对 TransformerBlock 应用编译；函数级区域选择通过
+<code>config.model.local_compile_regions</code>
+完成。GraphTrainer 使用独立的整步编译配置。</p>
 <h3 id="53-ascendc-autofuse-fallback">5.3 AscendC AutoFuse 与 fallback</h3>
 <p>选择 <code>ascendc</code> 后，<code>torch_npu</code> 向 Inductor 注册 NPU scheduling、wrapper Codegen、lowering、decomposition
 和图优化。后端根据 op、SoC、dtype、shape、stride、layout、数据依赖和 mutation/alias 判断节点能否 lowering
@@ -586,7 +588,7 @@ Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子�
 <tr>
 <td>本仓</td>
 <td><code>torchtitan_npu/extensions/torchtitan/trainer.py</code></td>
-<td>NPU Trainer、量化转换与原生训练的 <code>config.compile</code> 校验</td>
+<td>NPU Trainer、量化转换与原生训练的 <code>config.compile</code> 应用</td>
 </tr>
 <tr>
 <td>上游 TorchTitan</td>
