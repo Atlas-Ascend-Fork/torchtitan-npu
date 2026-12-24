@@ -77,6 +77,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../cpu_affinity/">CPU affinity 扩展</a>
+                  </li>
                   <li class="toctree-l1 current"><a class="reference internal current" href="#">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
     <ul class="current">
     <li class="toctree-l2"><a class="reference internal" href="#_1">背景与挑战</a>
@@ -272,9 +274,10 @@
 <li>前向 FSDP unshard（单 rank 与多 rank）对全 CPU pinned 参数组直接 copy-in：跳过逐参数 <code>.to(device)</code> 临时张量与 <code>all_gather_copy_in</code> 二次拷贝，同 dtype 参数直接异步 H2D 写入通信缓冲，需要 storage→compute dtype 转换的参数先异步 H2D 至按流隔离的 NPU <code>_CAST_SCRATCH</code>，再在 NPU 侧按 <code>(src.dtype, dst.dtype)</code> 批量 <code>torch._foreach_copy_</code> 转换（混合目标 dtype 下对齐切片直接转入通信缓冲，仅未对齐切片经输出 scratch + byte-pack）；<code>_CAST_SCRATCH</code> 为按 <code>(device, stream)</code> 只增不减缓存（常规/对齐路径上界约等于单组最大待转换源参数字节数 + 对齐填充；含未对齐混合目标切片时需额外容纳对应转换后输出张量，均乘以活跃 copy-in 流数），在 <code>grad_accum.clear()</code> 时释放。</li>
 <li>AdamW 将有梯度的参数组织成多个有界子 batch，并通过两个乒乓 work 槽复用显存：计算当前子 batch 前先提交下一子 batch 的 H2D，当前子 batch 计算后将 D2H 提交到独立流（<code>_d2h_stream</code>），实现下一批 H2D、当前批计算与上一批 D2H 重叠；work buffer 总量上限约为 <code>2 * _BATCH_BYTES</code>（单个超过阈值的 entry 会更大）。clip 已缓存的 NPU gradient 会直接复用，不会再次申请梯度 work buffer。</li>
 <li>Muon 按 FlexShard bucket 预取权重和 momentum：准备、通信、本地项与收尾拆分独立流（<code>_prep_stream</code> / <code>transfer_stream</code> / <code>_local_stream</code> / <code>_finalize_stream</code>），参数与 momentum 的 D2H 在每个 bucket finalize 末尾按 <code>(dtype, producer_stream)</code> 合并提交（<code>step()</code> 尾部仅做兜底收尾 flush）；CPU 常驻 <code>momentum_buffer</code> 分配在 <code>PinnedFlatPool("muon-momentum")</code>（最小 chunk 256 MiB），跳过 pageable bounce 拷贝。</li>
-<li>梯度累积继续按 <code>_CHUNK_BYTES = 64 MiB</code> 分块执行单张量 <code>submit_h2d</code> / <code>submit_d2h</code> 累加，避免因 reduce group 较大而申请整组大小的 NPU slab。</li>
+<li>梯度累积按 dtype 分组批量执行 H2D/D2H（双流分离，<code>_BATCH_ACCUM_CHUNK_BYTES = 256 MiB</code>，每 dtype 维护 2 个只增不减 slab，上界约为 <code>2 * 256 MiB = 512 MiB</code> 乘以活跃梯度 dtype 数，在 <code>grad_accum.clear()</code> 时释放；pinned 源走 <code>assume_pinned=True</code>），首 microbatch 满足 pinned/连续条件的槽位批量 D2H 落 CPU。</li>
+<li>梯度裁剪（cached 模式）按 dtype 与 pin 状态分批提交 H2D（pinned 批上限 <code>_CLIP_BATCH_BYTES = 256 MiB</code> / <code>_CLIP_BATCH_MAX_TENSORS = 128</code>，走 <code>assume_pinned=True</code>；小 pageable 批按 <code>_CHUNK_BYTES = 64 MiB</code> 分批、大 pageable 张量按 <code>64 MiB</code> 单张量分片，均以 <code>track=True</code> 在 <code>_cached_local_norm</code> 退出时回收 bounce）。</li>
 </ul>
-<p>cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成，因此峰值显存仍与全部参与 clip 的梯度规模相关；AdamW 和梯度累积的临时工作区则分别受子 batch 和 64 MiB chunk 限制。</p>
+<p>cached clip 模式会让工作梯度在 NPU 上保持到 optimizer 消费完成，因此峰值显存仍与全部参与 clip 的梯度规模相关；AdamW、梯度累积（回退路径每 <code>(dtype, chunk)</code> 约 <code>2 * 64 MiB</code>，批量路径每 dtype 约 <code>2 * 256 MiB</code>）与 bounded clip（<code>64 MiB</code> chunk）的临时工作区则分别受对应上限约束。</p>
 <h2 id="_6">组件清单</h2>
 <table>
 <thead>
@@ -302,11 +305,11 @@
 </tr>
 <tr>
 <td><code>extensions/distributed/grad_accum.py</code></td>
-<td>梯度累加 + 参数批量 copy-in 预取（单 rank 与多 rank）</td>
+<td>批量双流梯度累加 + 参数批量 copy-in 预取（单 rank 与多 rank）与批量 D2H</td>
 </tr>
 <tr>
 <td><code>extensions/distributed/grad_clip.py</code></td>
-<td>clip 补丁：NPU 侧范数计算（cached / bounded 双模式）</td>
+<td>clip 补丁：批量 H2D 与 NPU 侧范数计算（cached / bounded 双模式）</td>
 </tr>
 <tr>
 <td><code>patches/torch_npu/cpu_dtensor_init.py</code></td>
@@ -362,9 +365,9 @@
 </table>
 <h2 id="_8">显存与带宽权衡</h2>
 <p><strong>cached clip 模式</strong>（默认，有 consumer 时）：clip 时全量梯度 H2D 一次，NPU 上算范数后<strong>驻留</strong>，优化器直接消费——每个梯度每 step 只 H2D 一次，代价是 NPU 峰值显存 <code>O(全部梯度)</code>。</p>
-<p>AdamW 和梯度累积的临时工作区使用有界子 batch 和 64 MiB chunk；cached clip 的工作梯度仍按参与 clip 的梯度总量增长，实际可用显存需要结合模型规模和 clip 配置评估。</p>
+<p>AdamW（<code>64 MiB</code> 子 batch）与梯度累积（批量路径每 dtype 双槽 <code>2 * 256 MiB</code>，逐参数回退 <code>2 * 64 MiB</code>）的临时工作区均受有界上限约束；cached clip 的工作梯度仍按参与 clip 的梯度总量增长，实际可用显存需要结合模型规模和 clip 配置评估。</p>
 <p><strong>bounded fallback</strong>（无 consumer 时自动退化）：64MB 分块算范数，NPU 峰值 <code>O(64MB)</code> 常数，代价是梯度 H2D 两次（clip 一次 + 优化器一次）。实测性能下降明显（全量梯度二次 H2D 为每步秒级），故未暴露为用户选项；如未来超大模型确有需求，可低成本启用。</p>
-<p>Chunk 大小（64 MiB）为内部调优常量，非用户配置。</p>
+<p>内部调优常量按模块划分：<code>64 MiB</code> 用于 AdamW 子 batch（<code>_BATCH_BYTES</code>）、梯度累积逐参数回退（<code>_CHUNK_BYTES</code>）及 bounded/pageable clip 分片；<code>256 MiB</code> 用于批量梯度累积（<code>_BATCH_ACCUM_CHUNK_BYTES</code>）与 pinned clip 批次上限（<code>_CLIP_BATCH_BYTES</code>），均为内部常量，非用户配置。</p>
 <h2 id="_9">与其他特性的关系</h2>
 <table>
 <thead>
@@ -402,7 +405,7 @@
             </div>
           </div><footer>
     <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
-        <a href="../context_parallel/" class="btn btn-neutral float-left" title="DeepSeek-V4 系列上下文并行"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../cpu_affinity/" class="btn btn-neutral float-left" title="CPU affinity 扩展"><span class="icon icon-circle-arrow-left"></span> Previous</a>
         <a href="../deepep/" class="btn btn-neutral float-right" title="DeepEP">Next <span class="icon icon-circle-arrow-right"></span></a>
     </div>
 
@@ -426,7 +429,7 @@
   <span class="rst-current-version" data-toggle="rst-current-version">
     
     
-      <span><a href="../context_parallel/" style="color: #fcfcfc">&laquo; Previous</a></span>
+      <span><a href="../cpu_affinity/" style="color: #fcfcfc">&laquo; Previous</a></span>
     
     
       <span><a href="../deepep/" style="color: #fcfcfc">Next &raquo;</a></span>

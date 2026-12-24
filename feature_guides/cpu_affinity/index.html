@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" >
+<head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <link rel="shortcut icon" href="../../img/favicon.ico" />
+    <title>CPU affinity 扩展 - torchtitan-npu</title>
+    <link rel="stylesheet" href="../../css/theme.css" />
+    <link rel="stylesheet" href="../../css/theme_extra.css" />
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/styles/github.min.css" />
+    
+      <script>
+        // Current page data
+        var mkdocs_page_name = "CPU affinity \u6269\u5c55";
+        var mkdocs_page_input_path = "feature_guides/cpu_affinity.md";
+        var mkdocs_page_url = null;
+      </script>
+    
+    <!--[if lt IE 9]>
+      <script src="../../js/html5shiv.min.js"></script>
+    <![endif]-->
+      <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.8.0/highlight.min.js"></script>
+      <script>hljs.highlightAll();</script> 
+</head>
+
+<body class="wy-body-for-nav" role="document">
+
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side stickynav">
+    <div class="wy-side-scroll">
+      <div class="wy-side-nav-search">
+          <a href="../.." class="icon icon-home"> torchtitan-npu
+        </a>
+      </div>
+
+      <div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../AGENTS/">文档规则</a>
+                </li>
+              </ul>
+              <ul>
+                <li class="toctree-l1"><a class="reference internal" href="../../architecture/">torchtitan-npu 架构边界</a>
+                </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Community</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../community/governance/">社区治理</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Developer guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/checkpoint/">Checkpoint 使用指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/config_extensions/">NPU 配置扩展指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/lint_guide/">Lint 指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/local_testing/">本地运行测试</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/low-value-ut-principles/">低价值 UT 原则</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/metrics_and_debugging/">调试支持特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/numerical_alignment/">精度对齐开发指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/python_recipes/">Python 训练配置</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../developer_guides/unit-test-architecture/">Unit Test 架构与迁移方案</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">Feature guides</span></p>
+              <ul class="current">
+                  <li class="toctree-l1"><a class="reference internal" href="../activation_offload/">激活卸载（Remat 异步按层预取与末层驻留）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../anticipatory_routing/">Loss spike 检测与路由重放（Anticipatory Routing）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../context_parallel/">DeepSeek-V4 系列上下文并行</a>
+                  </li>
+                  <li class="toctree-l1 current"><a class="reference internal current" href="#">CPU affinity 扩展</a>
+    <ul class="current">
+    <li class="toctree-l2"><a class="reference internal" href="#_1">启用与关闭</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">探测与设备映射</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">局部性与独占边界</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">生命周期与异常</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_5">验证边界</a>
+    </li>
+    </ul>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepep/">DeepEP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_sft/">DeepSeek V4 系列 SFT</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_graph_trainer/">DeepSeek-V4.1 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_1_lora/">DeepSeek-V4.1 LoRA</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer/">DeepSeek-V4 GraphTrainer 编译路径适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_graph_trainer_recompute/">DeepSeek-V4 GraphTrainer 激活重计算</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_lora/">DeepSeek-V4 LoRA 微调</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../deepseek_v4_tnd/">DeepSeek-V4 TND 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../ep_process_group/">EP 通信域分离</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../expert_replication/">单副本内 Dense 副本与路由专家分片</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fsdp_compute_stream_allocation/">FSDP 通信缓冲的计算流内存复用</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../fused_ops/">融合算子接入指南</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_auto_overlap/">GraphTrainer NPU Auto Overlap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap 适配</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../hmc_megamoe/">HyperMulticore MegaMoE 安装说明</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../low_precision_training/">低精度训练</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../moonep/">MoonEP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../mtp/">DeepSeek-V4 MTP</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../muon_optimizer/">DeepSeek Muon 优化器与 NovaSwap</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torch_compile/">torch.compile 与 AscendC AutoFuse 特性</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_last_words/">TorchFT 遗言保存</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../torchft_preemption/">TorchFT 计划抢占</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../virtual_optimizer/">Virtual Optimizer - 优化器显存虚拟化特性</a>
+                  </li>
+              </ul>
+              <p class="caption"><span class="caption-text">User guides</span></p>
+              <ul>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/installation/">软件安装</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/quickstart/">快速上手</a>
+                  </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../user-guides/sdc/">静默数据损坏检测（SDC）</a>
+                  </li>
+              </ul>
+      </div>
+    </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap">
+      <nav class="wy-nav-top" role="navigation" aria-label="Mobile navigation menu">
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../..">torchtitan-npu</a>
+        
+      </nav>
+      <div class="wy-nav-content">
+        <div class="rst-content"><div role="navigation" aria-label="breadcrumbs navigation">
+  <ul class="wy-breadcrumbs">
+    <li><a href="../.." class="icon icon-home" aria-label="Docs"></a></li>
+          <li class="breadcrumb-item">Feature guides</li>
+      <li class="breadcrumb-item active">CPU affinity 扩展</li>
+    <li class="wy-breadcrumbs-aside">
+    </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+            <div class="section" itemprop="articleBody">
+              
+                <h1 id="cpu-affinity">CPU affinity 扩展</h1>
+<p>CPU affinity 扩展在 Linux 上为训练进程选择 CPU 核集，在模型分配前进行宽域绑定，并可在初始化后细分运行时线程。它是显式 opt-in 功能，不是 CPU 资源隔离器，也不保证 NUMA 内存绑定或性能收益。</p>
+<h2 id="_1">启用与关闭</h2>
+<p>启动训练前，在 launcher 环境中选择一种配置：</p>
+<pre><code class="language-bash">export CPU_AFFINITY_CONF=1,turbo:auto
+</code></pre>
+<p>模式 <code>1</code> 将主线程及当时已有线程绑定到选定域，初始化结束后不细分，不启动 daemon。后生线程的最终掩码仍可能被运行时改写。</p>
+<pre><code class="language-bash">export CPU_AFFINITY_CONF=2,turbo:auto
+</code></pre>
+<p>模式 <code>2</code> 在同一域内按频率优先选择 main、ACL、release、watchdog 保留核，将其余核作为 worker pool，并启动后台线程处理本进程中符合规则的未管理线程。少于四核时各类型共享，且不启用 torch-npu 原生绑核开关；恰好四核而 pool 为空时，daemon 和 worker 仅退回本 rank 的保留核集，不扩展到全机。</p>
+<p><code>turbo:0-7</code> 或 <code>turbo:0,3,5</code> 指定优先使用的高频核，不是可用 CPU 资源配额。只有域内的这些核参与优先排序。</p>
+<p>不配置 <code>turbo</code>，或使用 <code>turbo:off</code>，扩展不接管，原有 torch-npu 官方绑核行为保持不变。例如 <code>CPU_AFFINITY_CONF=2,turbo:off</code> 不等于关闭官方模式 <code>2</code>。<code>CPU_AFFINITY_CONF=0</code> 不启用扩展。非 Linux 主机不启用扩展。</p>
+<h2 id="_2">探测与设备映射</h2>
+<p>按设备依次尝试 <code>manual → npu-smi → range fallback</code>，前一来源已覆盖的设备不会被后一来源覆盖。<code>npu-smi info -t topo</code> 必须在训练环境中可执行，驱动库须可加载；不可用时继续回退，不把命令缺失当作已获得拓扑。npu-smi 通过 PATH 及常见绝对路径直接调用，不使用登录 shell，避免 profile 输出污染拓扑解析。不包含 DCMI 探测层：驱动的 libdcmi 不导出可解析的探测入口，该来源在真实环境从未生效，已整体移除。</p>
+<p>手动 <code>npuN:&lt;range&gt;</code> 在本扩展中使用物理设备编号，再按照 <code>ASCEND_RT_VISIBLE_DEVICES</code> 的位置转换为逻辑编号。例如可见列表为 <code>4</code> 时，<code>npu4:96-119</code> 对应逻辑设备 <code>0</code>。此解释保留现有扩展契约；与各 torch-npu/SDK 版本官方解析器的兼容性仍需版本匹配证据。</p>
+<p>自动来源拥有全局物理设备域时，先对相同共享域按物理设备顺序分片，再过滤可见设备并重映射。全可见八卡、每四卡共享 96 核的布局仍产生每卡 24 核；单卡可见进程也取得该物理卡的全局分片，而不是整段 NUMA 域。</p>
+<p>不使用 sysfs PCI 设备推断 NPU 局部域。CPU online、频率和 NUMA CPU 列表仍通过 sysfs 读取。无可用拓扑时的范围回退仅是 CPU 范围，不证明 NPU 局部性。</p>
+<p>可用核集探测先按 <code>/proc/self/cgroup</code> 定位本进程 cgroup（v2、v1，回退根视图），再在进程掩码为多核时与 <code>sched_getaffinity</code> 求交：子 cgroup（Slurm/K8s）或 taskset/numactl 的限制不会被根视图的全机核集掩盖，扩展不会越权绑定其他作业预留的 CPU。单核掩码视为 torch-npu eager lazy_bind 的副作用，不作为约束。</p>
+<h2 id="_3">局部性与独占边界</h2>
+<p>early 与 final 使用统一核集选择策略，final 只在保存的 early 域内划分保留核和 pool；即使运行时设备身份发生变化，也告警并保留 early 域。非法或缺失设备编号不会夹紧到另一张设备，直接规划改用本 rank 的频率排序 stride 份额并告警。</p>
+<p>完整共同可见、域互不相交且 launcher 保证一 rank 一设备时，可使用对应域作为分区。隔离可见设备时，逻辑 <code>0</code> 对应的物理卡由可见列表确定，但单进程无法证明其他 rank 没有使用同一卡，因此会提示跨 rank 独占未验证。</p>
+<p>多个 rank 共享同一设备时，保留该设备局部域并告警，不按全节点 rank/world 猜测卡内分组。launcher 应提供不相交的 cpuset 或为各进程配置明确的手动核范围。手动域重叠视为显式共享，原样保留，不静默拆分。自动域不足以分片时也保留局部性，不承诺独占。不同进程的可见拓扑、cpuset 或频率信息不一致时，自动结果不能作为跨进程隔离证明。</p>
+<p>资源规范由调度器或 cgroup 负责。为本作业预留 CPU，确认 online 与 cpuset 一致；不要与其他作业、外部 taskset 或持续重绑线程的工具争用同一资源。扩展只扫描 <code>/proc/self/task</code>，不重绑其他进程。</p>
+<h2 id="_4">生命周期与异常</h2>
+<p><code>TrainerEx</code> 在模型、量化转换和 pinned pool 分配前调用 <code>early_start()</code>，初始化末尾调用 <code>finalize()</code>，关闭时调用 <code>stop()</code>。early 未启用或降级返回 <code>None</code> 时初始化末尾不重试启动，避免重复探测和重复日志。独立调用者可以使用 <code>start()</code>（early + finalize 连续执行），但此时已发生的内存分配不会得到提前绑定的效果。</p>
+<p>full 模式依赖 Linux native TID、<code>/proc/self/task</code>、线程 comm 名和 <code>sched_setaffinity</code> 权限。多通信组下同名运行时线程（如多个 watchdog）只由第一个取得该类型保留核，其余不叠加绑定，由 daemon 归入 worker pool。daemon 启动后先将自身绑定到本 rank pool，再保留自身 TID；绑定失败告警，不让训练因该失败退出。运行时线程未找到或绑定失败按日志降级。<code>stop()</code> 可重复调用，等待超时会保留线程引用供后续清理，不宣称已经退出。</p>
+<p>初始化异常记录 warning；early/start 的 early 阶段失败返回 <code>None</code>，finalize 失败保留 extension 对象以供清理。降级不会自动回滚已经成功设置的掩码。CPU affinity 仅限制 CPU 调度，first-touch 局部性还受内存策略和实际分配线程影响，不保证 NUMA 内存绑定，也不迁移旧页面。</p>
+<h2 id="_5">验证边界</h2>
+<p>CPU 单测保护核集、映射、调用顺序与错误降级，mock 不代表 Linux affinity 或 NPU 实机验证。mode 1/2、全可见和每进程单卡布局的 NPU 集成测试仍需执行。</p>
+<p>精度按<a href="../../developer_guides/numerical_alignment/">精度对齐指南</a>验收：固定 checkpoint、数据顺序、seed、并行配置、dtype 和软件硬件栈，至少比较 100 step 的未截断 <code>loss</code> 与 <code>grad_norm</code>。模式 <code>1</code> 对比 <code>1,turbo:auto</code>，模式 <code>2</code> 对比 <code>2,turbo:auto</code>，并记录修改前后提交基线。当前不据 CPU 单测宣称精度通过或性能提升。</p>
+              
+            </div>
+          </div><footer>
+    <div class="rst-footer-buttons" role="navigation" aria-label="Footer Navigation">
+        <a href="../context_parallel/" class="btn btn-neutral float-left" title="DeepSeek-V4 系列上下文并行"><span class="icon icon-circle-arrow-left"></span> Previous</a>
+        <a href="../cpu_offload/" class="btn btn-neutral float-right" title="CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面">Next <span class="icon icon-circle-arrow-right"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <!-- Copyright etc -->
+  </div>
+
+  Built with <a href="https://www.mkdocs.org/">MkDocs</a> using a <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a> provided by <a href="https://readthedocs.org">Read the Docs</a>.
+</footer>
+          
+        </div>
+      </div>
+
+    </section>
+
+  </div>
+
+  <div class="rst-versions" role="note" aria-label="Versions">
+  <span class="rst-current-version" data-toggle="rst-current-version">
+    
+    
+      <span><a href="../context_parallel/" style="color: #fcfcfc">&laquo; Previous</a></span>
+    
+    
+      <span><a href="../cpu_offload/" style="color: #fcfcfc">Next &raquo;</a></span>
+    
+  </span>
+</div>
+    <script src="../../js/jquery-3.6.0.min.js"></script>
+    <script>var base_url = "../..";</script>
+    <script src="../../js/theme_extra.js"></script>
+    <script src="../../js/theme.js"></script>
+    <script>
+        jQuery(function () {
+            SphinxRtdTheme.Navigation.enable(true);
+        });
+    </script>
+
+</body>
+</html>

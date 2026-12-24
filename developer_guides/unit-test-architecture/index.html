@@ -87,6 +87,8 @@
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/context_parallel/">DeepSeek-V4 系列上下文并行</a>
                   </li>
+                  <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/cpu_affinity/">CPU affinity 扩展</a>
+                  </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/cpu_offload/">CPU Offload - 权重与梯度 CPU 常驻，优化器状态可选 CPU/NPU 驻留面</a>
                   </li>
                   <li class="toctree-l1"><a class="reference internal" href="../../feature_guides/deepep/">DeepEP</a>
@@ -194,7 +196,12 @@ tests/unit_tests/tooling/training_log_visualization/test_training_log_visualizat
 <p><code>torchtitan_npu/patches/torch_npu/</code> 中的文件不是「上游 torchtitan 临时 patch」：它们改变 PyTorch、Inductor 或 <code>torch_npu</code> 的 NPU 运行时行为，例如 <code>determinism.py</code> 替换 <code>torch.use_deterministic_algorithms</code>，<code>device_copy.py</code> 修改 Inductor 的 <code>DeviceCopy</code> 和 <code>prims.device_put</code>。对应测试镜像到 <code>tests/unit_tests/patches/torch_npu/</code>；强制 eager 的 TorchTitan 兼容行为则归 <code>extensions/torchtitan/</code>。</p>
 <h2 id="_3">执行归属</h2>
 <p>只要测试放在 <code>tests/unit_tests/</code>，现有 <code>.ci/unit_test.sh</code> 的 <code>pytest tests/unit_tests</code> 就能发现它；报告仍须单独标注 <code>tooling</code>，避免把 tooling 通过数写成产品覆盖。后续若保留其他目录外的测试，必须在对应 CI suite 显式列出执行路径，不能依赖开发者手工运行。</p>
-<p><code>experiments/torchao-npu</code> 保留独立测试目录，通过 <code>scripts/run_tests.sh cpu</code> 显式接入主仓 UT CI；其设备和集成测试使用手工入口。环境准备、依赖安装副作用、分层执行及报告判读见 <a href="../../experiments/torchao-npu/tests/README.md">TorchAO-NPU 测试使用说明</a>。</p>
+<p>PR 流水线按<a href="../local_testing/#按-pr-变更文件清单选择测试">变更文件清单</a>筛选已收集的单测。<a href="../../tests/pr_test_mappings.py">映射表</a>中，源码路径相对于仓库根目录，测试文件路径相对于各自的测试目录。目录规则以 <code>/</code> 结尾。新增跨模块依赖时，将所有相关组件登记在更具体的规则中。</p>
+<ul>
+<li>清单非空时，每个 CPU 套件运行直接改动且已收集的测试、组件匹配的测试和 <code>CPU_INPUTS</code> 指定的测试。改动 <code>tests/</code> 或 <code>experiments/torchao-npu/tests/</code> 下的 Python 文件，或删除映射表登记的输入时，主仓还会运行选例自测。没有匹配项时跳过该套件。</li>
+<li>新增或移动测试时，在 <code>CASES</code> 中登记对应的文件或目录。未登记的文件仍可因直接改动而运行，映射检查会报告缺失的规则。</li>
+<li>有 PR 清单时先运行 TorchAO-NPU 的 <code>cpu</code> 入口，主仓单测通过 <code>PYTHONPATH</code> 导入当前检出的实验包。若只有主仓测试需要 TorchAO，脚本先清理不兼容的 CuTeDSL，跳过实验包安装和实验包单测。设备和集成测试仍由手工入口运行。详见 <a href="../../experiments/torchao-npu/tests/README.md">TorchAO-NPU 测试使用说明</a>。</li>
+</ul>
               
             </div>
           </div><footer>
