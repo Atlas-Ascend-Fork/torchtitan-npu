@@ -174,6 +174,9 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="deepseek-v4-sft">DeepSeek V4 系列 SFT</h1>
+<blockquote>
+<p>当前 DeepSeek-V4.1 多模态实现只包含 canonical vision/caption 路径；旧 V4.1 图文 SFT dataloader 已移除，下面的 V4.1 SFT 启动示例暂不可用，待后续迁移后再恢复。需要 DeepSeek-V4.1 图文 SFT 的用户请使用 <a href="https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md"><code>0.3.0</code> 分支的 V4.1 图文 SFT 指南</a>。</p>
+</blockquote>
 <h2 id="1-deepseek">1. 准备 DeepSeek 官方发布模型资产</h2>
 <p>沿用所在集群的 CPT 环境。从官方权重启动 SFT 时，需要准备<strong>完整的 DeepSeek 官方发布模型资产</strong>，包括模型配置、权重分片及索引、tokenizer 和 <code>encoding/</code> 下的官方编码文件。<strong>不同发布日期的 <code>encoding_dsv4.py</code> 或 <code>encoding.py</code> 即使同名也不可混用。</strong> 编码文件须与权重和 tokenizer 来自同一发布版本。配方的 <code>hf_assets_path</code> 指向包含 tokenizer 和 <code>encoding/</code> 的目录，初始权重由原 CPT 配方加载。</p>
 <ul>
@@ -208,17 +211,9 @@ env &quot;${ENV_ARGS[@]}&quot; \
   &quot;${CPT_ARGS[@]}&quot; \
   --override torchtitan_npu.override.deepseek_v4.chat_dataloader.sft
 
-# V4.1
-env &quot;${ENV_ARGS[@]}&quot; \
-  HF_ASSETS_PATH=/path/to/deepseek-v4.1-assets \
-  MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
-  CONFIG=deepseek_v4_1_debugmodel_multimodal \
-  DATASET_PATH=/path/to/docci_sft.jsonl bash scripts/run_train.sh \
-  &quot;${CPT_ARGS[@]}&quot; \
-  --override torchtitan_npu.override.deepseek_v4_1.vision_language_dataloader.sft
 </code></pre>
 <p>训练步数和权重设置由 Python 配方提供。</p>
-<p>V4.1 的每个微批次包含一个对话上下文，<code>num_tokens_per_microbatch_per_dp_rank</code> 须等于 <code>max_context_length</code>。</p>
+<p>V4.1 的图文 SFT dataloader 尚未迁移；当前 <code>deepseek_v4_1_debugmodel_multimodal</code> 使用 canonical caption loader。需要 V4.1 图文 SFT 的用户请使用 <a href="https://gitcode.com/cann/torchtitan-npu/blob/0.3.0/examples/deepseek_v4_1/readme.md"><code>0.3.0</code> 分支的 V4.1 图文 SFT 指南</a>。</p>
 <h2 id="4">4. 短测</h2>
 <ul>
 <li><strong>V4</strong> 使用 512 条 Alpaca 文本对话样本。<a href="../../tests/assets/deepseek_v4/alpaca_samples.jsonl">样本文件</a> · <a href="../../tests/assets/deepseek_v4/ATTRIBUTION.md">数据来源与许可</a></li>
