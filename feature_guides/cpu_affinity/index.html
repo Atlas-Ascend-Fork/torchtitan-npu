@@ -178,7 +178,8 @@
                 <h1 id="cpu-affinity">CPU affinity 扩展</h1>
 <p>CPU affinity 扩展在 Linux 上为训练进程选择 CPU 核集，在模型分配前进行宽域绑定，并可在初始化后细分运行时线程。它是显式 opt-in 功能，不是 CPU 资源隔离器，也不保证 NUMA 内存绑定或性能收益。</p>
 <h2 id="_1">启用与关闭</h2>
-<p>启动训练前，在 launcher 环境中选择一种配置：</p>
+<p>当前训练脚本已经默认启用：1,turbo:auto，如果想要调整绑核模式，可以按照下面方式。
+启动训练前，在 launcher 环境中选择一种配置：</p>
 <pre><code class="language-bash">export CPU_AFFINITY_CONF=1,turbo:auto
 </code></pre>
 <p>模式 <code>1</code> 将主线程及当时已有线程绑定到选定域，初始化结束后不细分，不启动 daemon。后生线程的最终掩码仍可能被运行时改写。</p>

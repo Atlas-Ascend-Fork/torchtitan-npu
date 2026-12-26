@@ -278,10 +278,13 @@ PY
 <p>设备和依赖不满足时，测试可能显示 <code>SKIPPED</code>。运行结果应列出实际执行的设备用例。部分 smoke 文件未统一标记 <code>smoke</code>，按目录或文件路径选择测试可以覆盖这些文件。</p>
 <p>本地遇到 Triton host stub 使用 C++17、PyTorch 头文件要求 C++20 的编译错误时，先检查编译器和 Triton-Ascend 配套。当前 CI 对 <code>test_mhc_triton.py</code> 和 Qwen merged GDN 用例设置了工具链相关的排除项；如本地采用相同排除范围，需在结果中记录未执行的用例。<a href="../../.ci/smoke_test.sh">CI 冒烟脚本</a></p>
 <h2 id="npu_1">NPU 训练集成测试</h2>
-<p>沿用上节的 CANN 环境，运行集成测试。每次运行使用新的空输出目录。runner 会创建不存在的目录，并拒绝非空目录。</p>
-<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/local-integration
+<p>沿用上节的 CANN 环境，先<a href="../../.ci/README.md">核对 CI 的 A3 集成测试镜像</a>，优先使用与 CI 一致的设备型号和软件版本。以下命令使用 4 张 NPU 运行 <code>models</code> 套件，默认执行完整的 golden 基线比对。每次运行使用新的空输出目录。runner 会创建不存在的目录，并拒绝非空目录。</p>
+<pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/local-integration \
+  --test_suite models --ngpu 4
 </code></pre>
 <p>通过 <code>python -m tests.integration_tests.run_tests --help</code> 查看用例选择和卡数等参数。用例的设备要求和所需资产见<a href="../../tests/integration_tests/README.md">集成测试指南</a>。</p>
+<p>Python 入口默认包含 <a href="../../.ci/integration_test.sh">CI 脚本</a>排除的两个 Qwen 用例。若本地 Triton-Ascend launcher 无法以 C++20 编译 PyTorch 头文件，可追加 <code>--exclude qwen3_5_debugmodel_1rank,qwen3_5_packed_sft_cp2</code> 跳过这两个用例，保留全部 golden 校验。</p>
+<p>仅当本地环境无法与 CI 对齐、但能运行训练时，才可<a href="../../tests/integration_tests/README.md#本地运行与基线校验">追加 <code>--skip-golden-check</code></a> 跳过固定 loss 数值比对。此时仍检查训练步数和 loss 是否有限，不能据此判定 golden 比对通过。</p>
 <h2 id="_4">判断结果与排查失败</h2>
 <ul>
 <li>pytest 的退出码为 <code>0</code> 且目标用例显示 <code>PASSED</code>，表示这些用例通过。<code>SKIPPED</code> 和 <code>deselected</code> 分别记录为跳过和排除。</li>
