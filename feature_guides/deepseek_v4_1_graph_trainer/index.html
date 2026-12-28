@@ -318,7 +318,7 @@ bash scripts/run_train.sh
 <tbody>
 <tr>
 <td>并行拓扑</td>
-<td>BF16 纯文本支持逐文档 CP，要求 <code>TP = PP = 1</code>；多模态仍要求 <code>CP = 1</code>。A3 八卡 <code>FSDP = EP</code> 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。</td>
+<td>BF16 纯文本支持逐文档 CP，要求 <code>TP = PP = 1</code>；eager 多模态配方同样支持逐文档 CP（见 <a href="../context_parallel/">CP 指南</a>），GraphTrainer 多模态路径尚未接回（多模态 <code>CP &gt; 1</code> 显式抛 <code>NotImplementedError</code>）。A3 八卡 <code>FSDP = EP</code> 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。</td>
 </tr>
 <tr>
 <td>梯度累积</td>
