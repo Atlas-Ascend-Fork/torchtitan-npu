@@ -120,12 +120,16 @@
     <li class="toctree-l2"><a class="reference internal" href="#_2">特性概述</a>
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_3">启用方式</a>
+        <ul>
+    <li class="toctree-l3"><a class="reference internal" href="#_4">量化训练和通信精度</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_4">架构</a>
+        </ul>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_5">组件清单</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_5">架构</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_6">数据路径</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_6">组件清单</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_7">数据路径</a>
         <ul>
     <li class="toctree-l3"><a class="reference internal" href="#1-plan">1. plan</a>
     </li>
@@ -141,13 +145,13 @@
     </li>
         </ul>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_7">通信域与容量</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_8">通信域与容量</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_8">支持组合</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_9">支持组合</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_9">与其他特性的关系</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_10">与其他特性的关系</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_10">限制</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_11">限制</a>
     </li>
     </ul>
                   </li>
@@ -230,7 +234,7 @@ ElasticBuffer，但不再经过 DeepEP dispatcher 的虚拟专家参数拼接）
 <li><strong>虚拟专家规划</strong>：<code>moonep_plan</code> 输入每专家 token 计数和 top-k 专家 id，输出虚拟专家 id
   （扩展空间 2E）、接收区累计偏移 <code>cu_seqlens</code> 和副本清单 <code>experts_to_copy</code>。</li>
 <li><strong>权重预取</strong>：<code>moonep_prefetch_weight</code> 将本地专家和副本专家的 W13、W2 权重写入 Buffer 的
-  私有 window，返回 <code>2 × 本地专家数</code> 行的 BF16 快照；快照是独立存储，后续层可以复用同一个
+  私有 window，返回 <code>2 × 本地专家数</code> 行的权重快照；快照是独立存储，后续层可以复用同一个
   通信槽。</li>
 <li><strong>副本梯度归并</strong>：预取算子的反向调用 <code>moonep_reduce_grad</code>，把副本行的梯度跨 rank 加回
   home 行，返回原始本地专家形状的权重梯度。</li>
@@ -284,17 +288,80 @@ NGPU=8 bash scripts/run_train.sh
 <p>要验证 8 卡 BF16 分块编译，请将 <code>CONFIG</code> 改为
 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_bf16_moonep_compile</code>。
 该配置使用 Inductor 编译 Transformer block，运行 10 步，其中前 2 步预热学习率。</p>
-<p>两个 MoonEP recipe 都通过 <code>apply_transforms</code> 依次应用 <code>TokenDispatcherTransform</code> 和
+<p>这些 MoonEP recipe 都通过 <code>apply_transforms</code> 依次应用 <code>TokenDispatcherTransform</code> 和
 <code>MoonEPExpertsTransform</code>，再分别对 dispatcher 和激活函数应用 override。
 自定义 recipe 需同时选择 <code>MoonEPExpertsTransform</code> 和 <code>asc_moonep</code>。
 <code>dispatcher_capacity</code> 根据每个 DP rank 的微批 token 数和并行配置计算 <code>num_max_tokens_per_rank</code>。
 DeepSeek-V4.1 通过 <code>kwargs={"absorb_router_scores": True}</code> 保留 W2 投影前的路由分数加权。
-启用 MoonEP 时，在 <code>override.imports</code> 中选择 <code>asc_moonep</code>，保留 fused SwiGLU override，并关闭量化训练。</p>
-<p>MoonEP 要求 <code>expert_parallel_degree &gt; 1</code>，不满足时 <code>init_buffer()</code> 会抛出 <code>ValueError</code>。
-MoonEP 仅支持普通 BF16 专家权重：<code>asc_moonep</code> 会拒绝带 MXFP8 通信配置的 dispatcher，
-<code>MoonEPRoutedExperts</code> 构建和 <code>prefetch_expert_weights</code> 会拒绝量化专家配置、量化张量子类以及
-FP32 等非 BF16 权重。启用 MoonEP 的 recipe 需要关闭量化训练。</p>
-<h2 id="_4">架构</h2>
+MoonEP 要求 <code>expert_parallel_degree &gt; 1</code>，不满足时 <code>init_buffer()</code> 会抛出 <code>ValueError</code>。</p>
+<h3 id="_4">量化训练和通信精度</h3>
+<p>在使用上述两个 transform 和 <code>asc_moonep</code> 的 recipe 中，安装配套的
+<a href="../../experiments/torchao-npu/">TorchAO-NPU</a>，并在返回 <code>config</code> 前设置：</p>
+<pre><code class="language-python">quant = config.extension.quantization
+quant.enable_quantized_training = True
+quant.recipe = &quot;all_block_fp8&quot;
+quant.all_to_all_quant_format = &quot;mxfp8&quot;
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>训练方式</th>
+<th><code>all_to_all_quant_format</code></th>
+<th>dispatch 前向、combine 反向</th>
+<th>W13、W2 预取</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>普通 BF16</td>
+<td><code>None</code></td>
+<td>BF16</td>
+<td>普通 BF16 权重</td>
+</tr>
+<tr>
+<td>TorchAO 量化专家</td>
+<td><code>None</code></td>
+<td>BF16</td>
+<td>以 BF16 传输，接收端恢复计算用的量化包装</td>
+</tr>
+<tr>
+<td><code>all_block_fp8</code> 或 <code>mix</code></td>
+<td><code>"mxfp8"</code></td>
+<td>MXFP8</td>
+<td>Block FP8 数据和一份 scale</td>
+</tr>
+<tr>
+<td><code>all_mxfp8</code></td>
+<td><code>"mxfp8"</code></td>
+<td>MXFP8</td>
+<td>沿输入轴量化的 MXFP8 数据和 scale</td>
+</tr>
+</tbody>
+</table>
+<p>启用 MXFP8 通信时，两组投影需使用相同的 E4M3 激活量化配置，通信的 block size 为 32。combine 前向、dispatch
+反向保持高精度，副本权重梯度以 BF16 归并。FSDP 预量化由 <code>enable_fsdp_prequantize</code>
+单独控制，不能替代 MoonEP 通信开关。</p>
+<p>要在 DeepSeek-V4.1 上对比两种通信格式，可沿用上面的 8 卡命令，按表替换 <code>CONFIG</code>。
+两种配方均基于 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile</code>，</p>
+<table>
+<thead>
+<tr>
+<th>通信格式</th>
+<th><code>CONFIG</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>BF16</td>
+<td><code>deepseek_v4_1_flash_40layers_24experts_multimodal_all_block_fp8_moonep_no_all_to_all_compile</code></td>
+</tr>
+<tr>
+<td>MXFP8</td>
+<td><code>deepseek_v4_1_flash_40layers_24experts_multimodal_all_block_fp8_moonep_all_to_all_compile</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="_5">架构</h2>
 <pre><code class="language-text">TokenDispatcherTransform → DeepEPTokenDispatcher.Config
   → MoonEPExpertsTransform → MoonEPRoutedExperts.Config
   → asc_moonep override
@@ -302,7 +369,7 @@ FP32 等非 BF16 权重。启用 MoonEP 的 recipe 需要关闭量化训练。</
       ├─ init_buffer()
       │    ├─ get_deepep_group(ep_mesh) → 专用 EP HCCL group
       │    └─ moonep.Buffer(S=..., H=..., Hp=..., K=..., E=..., num_ep_ranks=R,
-      │                     group=..., weight_dtype=&quot;bf16&quot;, grad_dtype=&quot;bf16&quot;)
+      │                     group=..., weight_dtype=..., grad_dtype=&quot;bf16&quot;)
       │         （进程级单例；含 MoonEP context 与 ElasticBuffer）
       ├─ dispatch()
       │    ├─ moonep.plan(...) → vtopk / cu_seqlens / experts_to_copy
@@ -314,7 +381,7 @@ FP32 等非 BF16 权重。启用 MoonEP 的 recipe 需要关闭量化训练。</
 <p>0.4.0 的 <code>RoutedExperts</code> 保留融合的 gate/up 投影。MoonEP 将 <code>w13.weight</code> 和
 <code>w2.weight</code> 作为两组权重传输。各层串行复用进程级 <code>Buffer</code>，每次调用单独保存
 plan 和 dispatch handle。</p>
-<h2 id="_5">组件清单</h2>
+<h2 id="_6">组件清单</h2>
 <table>
 <thead>
 <tr>
@@ -329,7 +396,7 @@ plan 和 dispatch handle。</p>
 </tr>
 <tr>
 <td><code>ops/ascendc/moonep.py</code></td>
-<td><code>torchtitan_npu::moonep_plan</code> / <code>moonep_dispatch</code> / <code>moonep_combine</code> / <code>moonep_prefetch_weight</code> / <code>moonep_reduce_grad</code>、<code>MoonEPBufferHandle</code>、<code>MoonEPPlanHandle</code>、<code>MoonEPDispatchHandle</code>、fake/meta 与反向</td>
+<td><code>torchtitan_npu::moonep_plan</code> / <code>moonep_dispatch</code> / <code>moonep_combine</code> / <code>moonep_prefetch_weight</code> / <code>moonep_reduce_grad</code>、<code>MoonEPBufferHandle</code>、<code>MoonEPPlanHandle</code>、<code>MoonEPDispatchHandle</code>、fake/meta 与反向。低精度通信还使用 <code>moonep_prefetch_weight_quantized</code>（预取 W13、W2 量化权重及 scale）、<code>moonep_dispatch_quantized</code>（前向分发 MXFP8 激活）和 <code>moonep_combine_backward_quantized</code>（反向分发 MXFP8 梯度）</td>
 </tr>
 <tr>
 <td><code>override/common/moonep.py</code></td>
@@ -341,7 +408,7 @@ plan 和 dispatch handle。</p>
 </tr>
 </tbody>
 </table>
-<h2 id="_6">数据路径</h2>
+<h2 id="_7">数据路径</h2>
 <h3 id="1-plan">1. plan</h3>
 <p><code>moonep.plan(counts, ids, num_ranks, buffer)</code> 调用 <code>Buffer._plan</code>，在 Buffer 的 context 上执行
 跨 rank 的每专家计数交换和贪心副本分配，返回：</p>
@@ -387,6 +454,10 @@ view）。CANN <code>_plan</code> 每次调用分配独立 <code>gm_io</code>，
 <p>CANN 按专家展平每行。算子恢复各组的尾部维度并调用 <code>clone()</code>，防止下一层复用通信槽时
 覆盖快照。前 <code>L</code> 行存放本地权重，后 <code>L</code> 行预留给副本。<code>functional_call</code> 直接使用两组
 快照执行专家计算，保留 W13 的 gate/up 顺序。</p>
+<p><code>moonep_prefetch_weight_quantized</code> 按专家展平 E8M0 scale，以 <code>uint8</code> 保存原始字节，
+只在 CANN 边界对齐至 32 字节并按 E8M0 解释。BlockMX 接收端从每个 32×32 块的共享指数
+还原第二个量化轴的 scale。MXFP4 QAT 权重先转换为 Block FP8 再预取。<code>all_mxfp8</code> 的
+输入梯度计算则将前向权重解码后沿另一轴量化，不等同于从原始权重独立量化。</p>
 <h3 id="3-dispatch">3. dispatch 与专家计算</h3>
 <p><code>AscMoonEPTokenDispatcher.dispatch</code> 用 plan 结果调用 <code>moonep.dispatch</code>，后者走
 <code>Buffer.dispatch(..., plan=...)</code>（MoonEP 自己的传输，虚拟专家空间 <code>2E</code>）。返回：</p>
@@ -398,16 +469,21 @@ view）。CANN <code>_plan</code> 每次调用分配独立 <code>gm_io</code>，
 <p><code>Buffer</code> 返回 <code>cu_seqlens</code>（累计偏移），dispatcher 直接把它交给配对的 grouped experts 作为
 cumulative offsets，避免每层 counts/cumsum 往返；<code>MoonEPDispatchState</code> 保留 plan 三件套、handle 和
 staged weights。</p>
+<p>启用 MXFP8 通信时，<code>moonep_dispatch_quantized</code> 同时传输 E4M3 数据和 E8M0 scale。
+接收端将它们包装为 <code>MXTensor</code>，由 W13 的分组矩阵乘直接消费。反向调用
+<code>moonep_dispatch_backward</code>，将激活梯度和路由分数梯度传回发送端。</p>
 <p>专家计算仍走现有 routed experts：<code>routed_scores_R</code> 在 <code>absorb_router_scores=True</code> 时于
 SwiGLU 之后、W2 之前乘 score，否则由 combine 前加权。</p>
 <h3 id="4-combine">4. combine</h3>
 <p><code>AscMoonEPTokenDispatcher.combine</code> 在非 absorb 模式下先乘 <code>recv_scores</code>，再调用
 <code>moonep.combine</code>；后者走 <code>Buffer._combine_cached</code>（显式 handle，纯 gather，不在传输层重复
-加权）。反向通过 <code>Buffer._dispatch_cached</code> 把 combined 梯度按同一 handle 散回接收行。
+加权）。BF16 反向通过 <code>Buffer._dispatch_cached</code> 把 combined 梯度按同一 handle 散回接收行。
+MXFP8 反向使用 <code>moonep_combine_backward_quantized</code>，按保存的 plan 调用
+<code>Buffer.dispatch(..., do_cpu_sync=False)</code>，将数据和 scale 一起裁剪到有效接收行数。
 combine 同时保存 dispatch 返回的 <code>recv_scores</code>，仅从其 shape 恢复反向接收行数，不依赖重算的
 专家中间结果，也不在 combine 内读取其数值。</p>
 <h3 id="5-reduce_grad">5. reduce_grad</h3>
-<p><code>moonep_prefetch_weight</code> 的反向调用 <code>moonep_reduce_grad</code>。算子将 W13 和 W2 的梯度
+<p>普通和量化预取的反向都调用 <code>moonep_reduce_grad</code>。算子将 W13 和 W2 的 BF16 梯度
 分别复制到独立的连续存储，通过 <code>local_gate_up_grad</code> 和 <code>local_down_grad</code> 传给
 <code>Buffer.reduce_grad</code>。CANN 按原始 plan 将副本梯度原位归并到对应的本地行。
 算子将返回的前 <code>L</code> 行恢复为原始权重形状。某组没有本地梯度时，该 rank 以零梯度参与归并。</p>
@@ -416,13 +492,13 @@ combine 同时保存 dispatch 返回的 <code>recv_scores</code>，仅从其 sha
 <code>FullActivationRematConfig</code>），不使用 0.3.0 的 <code>SelectiveAC</code> save-op 编辑。MoonEP 的
 plan/dispatch/combine 是带 autograd 的 custom op，遵循 recipe 的激活重算策略；重放会重新执行
 跨 rank 通信，需要与 recipe 的重算策略一起评估。</p>
-<h2 id="_7">通信域与容量</h2>
+<h2 id="_8">通信域与容量</h2>
 <p>MoonEP 使用一个专用 EP HCCL group（<code>get_deepep_group(ep_mesh)</code>）。<code>Buffer</code> 的 MoonEP
 context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 group；这是 CANN 新接口
 的明确设计（token 传输与权重预取各自使用独立的内存区域，不共享 heap）。</p>
 <ul>
 <li><code>Buffer</code> 构造时按 <code>(S, H, Hp, K, E, R, weight_dtype, grad_dtype, slots)</code> 精算 workspace；
-  当前 <code>weight_dtype=bf16</code>、<code>grad_dtype=bf16</code>、<code>slots=1</code>，两组权重对应 W13 和 W2。
+  <code>weight_dtype</code> 由通信格式决定（BF16 或 E4M3），<code>grad_dtype=bf16</code>、<code>slots=1</code>，两组权重对应 W13 和 W2。
   首次预取后，Buffer 固定组数和每组行宽，后续各层须保持一致。</li>
 <li>workspace 是本 rank 私有的注册内存，不受 <code>HCCL_BUFFSIZE</code> / <code>hccl_buffer_size</code> 约束；
   容量不足由 <code>check_heap_capacity()</code> 在初始化阶段报错。</li>
@@ -435,7 +511,7 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
   （dem/order 的 UB 预算）。</li>
 <li>权重行宽 <code>W = H × Hp</code> 须为 64 的倍数（reduce 尾块约束）。</li>
 </ul>
-<h2 id="_8">支持组合</h2>
+<h2 id="_9">支持组合</h2>
 <table>
 <thead>
 <tr>
@@ -472,8 +548,8 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 </tr>
 <tr>
 <td>量化权重 / 量化通信</td>
-<td>不支持</td>
-<td><code>asc_moonep</code> 检测到 MXFP8 通信配置时直接报错</td>
+<td>支持</td>
+<td>量化专家可选择 BF16 或 MXFP8 通信，见<a href="#量化训练和通信精度">量化训练和通信精度</a></td>
 </tr>
 <tr>
 <td>A3</td>
@@ -482,7 +558,7 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 </tr>
 </tbody>
 </table>
-<h2 id="_9">与其他特性的关系</h2>
+<h2 id="_10">与其他特性的关系</h2>
 <table>
 <thead>
 <tr>
@@ -513,7 +589,7 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 </tr>
 </tbody>
 </table>
-<h2 id="_10">限制</h2>
+<h2 id="_11">限制</h2>
 <ul>
 <li>需要 Ascend 950 和提供 <code>cann_ops_transformer.ops.mc2.moonep.Buffer/MoonepPlan</code> 的
   <code>cann_ops_transformer</code>；接口按 CANN 9.3.0 适配，使用 <code>Buffer._plan</code>、<code>_combine_cached</code>、
@@ -522,7 +598,7 @@ context（私有 workspace/UbMem 连接）和其内部 ElasticBuffer 共用该 g
 <li>同进程多配置不支持：<code>Buffer</code> 按进程级单例复用，要求 EP group、device、S/H/Hp/K/E
   一致；详见「通信域与容量」。</li>
 <li>要求 <code>expert_parallel_degree &gt; 1</code>。不支持 PP、TP。</li>
-<li>只支持 BF16 专家权重传输；量化 dispatch/combine 会被拒绝。</li>
+<li>MXFP8 通信需配套的 TorchAO-NPU 和支持量化权重与 scale 预取的 CANN。当前 <code>GraphTrainer</code> 不接受 MXFP8 all-to-all。</li>
 <li>权重传输只有一个可复用通信槽，下一层的预取会覆盖该槽；快照必须 clone。</li>
 <li>plan/dispatch/combine 重放会重复跨 rank 通信；使用 activation remat 时需评估通信开销。</li>
 </ul>

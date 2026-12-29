@@ -135,7 +135,9 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#fsdp">FSDP 权重预量化</a>
         <ul>
-    <li class="toctree-l3"><a class="reference internal" href="#_4">工作原理</a>
+    <li class="toctree-l3"><a class="reference internal" href="#_4">在配方中选择模块</a>
+    </li>
+    <li class="toctree-l3"><a class="reference internal" href="#_5">分片条件与回退</a>
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#moe">MoE 专家低精度通信</a>
     </li>
@@ -147,11 +149,15 @@
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#deepep">DeepEP 启用方式</a>
     </li>
+    <li class="toctree-l3"><a class="reference internal" href="#moonep">MoonEP 启用方式</a>
+    </li>
         </ul>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_5">配置与生效检查</a>
+    <li class="toctree-l2"><a class="reference internal" href="#cpu-offload">与 CPU offload 的组合</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_6">实现与验证入口</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_6">配置与生效检查</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_7">实现与验证入口</a>
     </li>
     </ul>
                   </li>
@@ -216,7 +222,7 @@
 <li>按<a href="../../user-guides/installation/">软件安装</a>准备基础环境，并安装其中的可选依赖 TorchAO-NPU。仓内适配包依赖 <code>torchao==0.17.0</code>，也可按安装文档通过 <code>PYTHONPATH</code> 加载源码。</li>
 <li>数据集、Tokenizer、CANN 环境变量及单机启动命令见<a href="../../user-guides/quickstart/">快速上手</a>。下文旧参数组合仅用于说明配置含义，当前配置方式见文首迁移说明。</li>
 </ul>
-<p>配置默认关闭量化训练，DeepSeek-V4/DeepSeek-V4.1 的 A5 示例脚本会显式启用量化。</p>
+<p>配置默认关闭量化训练。DeepSeek-V4 和 DeepSeek-V4.1 的 A5 低精度配方会显式启用量化。</p>
 <h2 id="deepseek-v4-fsdp">DeepSeek-V4 FSDP 参数精度</h2>
 <p>DeepSeek-V4 的混合精度 FSDP 保留 mHC、compressor APE、attention sink 和训练 router 的参数精度，覆盖主干与 MTP 层。FP32 主参数搭配 BF16 默认计算时，这些参数仍以 FP32 参与计算，其他参数按 BF16 计算；主参数存储与 <code>reduce_dtype</code> 保持训练配置指定的值。</p>
 <p>共享策略使用参数自身 dtype 与 <code>param_dtype</code> 中较宽的类型。DeepSeek-V4 继续拒绝受保护参数自身和默认计算 dtype 均为 BF16 的组合，保持 TorchTitan 0.4.0 原有 FP32 override 请求的拒绝边界；该清理不新增这一训练模式。</p>
@@ -287,9 +293,9 @@
 </tr>
 </tbody>
 </table>
-<p>recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（<code>mtp_layers.N</code>）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 <code>e_proj</code> / <code>h_proj</code> 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。</p>
+<p>recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（<code>mtp_layers.N</code>）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 <code>e_proj</code> / <code>h_proj</code> 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 <code>all_block_fp8</code> 同时启用 <code>hmc_megamoe.block_fp8</code> 或 <code>hmc_megamoe.block_fp8_graph</code> 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
 <h2 id="mxfp4-qat">MXFP4 QAT</h2>
-<p><code>--extension.quantization.enable-mxfp4-qat</code> 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 <code>mix</code> 和 <code>all_block_fp8</code> 中的 routed expert 生效，默认关闭。</p>
+<p><code>--extension.quantization.enable-mxfp4-qat</code> 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 <code>mix</code> 和 <code>all_block_fp8</code> 中的 routed expert 生效，默认关闭；与 <code>hmc_megamoe.block_fp8*</code> 同时启用会在转换阶段抛 <code>ValueError</code>（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
 <p>在训练命令中使用以下参数组合：</p>
 <pre><code class="language-bash">--extension.quantization.enable-quantized-training \
 --extension.quantization.recipe all_block_fp8 \
@@ -416,57 +422,62 @@ QLI 是一个 launch 入口背后的两个 kernel，各读一条 schedule：建�
 </code></pre>
 <p>未启用时，recipe 仍会量化匹配的线性层和专家模块，稀疏 attention 保持原始路径。此开关仅用于 V4.1，若没有对应的匹配节点，会记录警告并跳过替换。</p>
 <h2 id="fsdp">FSDP 权重预量化</h2>
-<p><code>--extension.quantization.enable-fsdp-prequantize</code> 将 Block FP8 权重的量化提前到 FSDP all-gather 之前：各 rank 先量化本地权重分片，再传输 FP8 权重与 scale，前向和反向在同一次 unshard 周期内复用量化结果。相较于先聚合高精度权重、再在各 rank 上量化完整权重，该方式减少了参数通信量和重复量化计算，主要用于 attention 等 dense 权重的 FP8 训练优化。</p>
-<h3 id="_4">工作原理</h3>
-<p>FSDP 的参数通信和梯度通信是两个阶段：参数在模块计算前通过 all-gather 恢复，反向结束后通过 reduce-scatter 规约并重新分片。预量化只改变参数 all-gather 的 payload，不改变梯度 reduce-scatter 使用的 <code>reduce_dtype</code>：</p>
-<pre><code class="language-text">本地权重 shard
-    │ fsdp_pre_all_gather()
-    ├─ 满足条件：cast 到 param_dtype → Block MX 量化
-    │              → B_q（FP8）+ B_s1/B_s2（scale）
-    ├─ 结构性 no-op（不在白名单 / 无 FSDP 分片 / 本地存储未分配）：
-    │              回退普通参数通信（高精度 + 运行时量化），不报错
-    └─ 白名单命中但对齐失败（axis=-2 非 64 倍数 / 末维非 32 倍数）：
-                   抛 ValueError 立即终止，不静默回退
-    │
-    ├─ FSDP 分别 all-gather B_q、B_s1、B_s2
-    │
-    └─ fsdp_post_all_gather()
-       重建 wrapper：逻辑参数接口保持 BF16，内部保存 FP8 权重和 scale
-       → 前向/反向复用预量化 payload
-       → 梯度按 reduce_dtype reduce-scatter
+<p>FSDP2 权重预量化让各 rank 在参数 all-gather 前量化本地分片，传输量化数据和 scale。它只改变参数通信格式与权重量化时点，不改变计算量化范围、梯度 reduce-scatter 的 <code>reduce_dtype</code>、优化器主权重或 checkpoint 格式。</p>
+<h3 id="_4">在配方中选择模块</h3>
+<p>预量化默认关闭。在 <a href="../../developer_guides/python_recipes/">Python 配方</a>返回 <code>config</code> 前设置以下字段。部分 A5 配方已有显式名单，要恢复模型和量化 recipe 的默认范围，需在基础配方返回后将该字段设为 <code>None</code> 或 <code>[]</code>，而不是只省略赋值。</p>
+<pre><code class="language-python">q = config.extension.quantization
+q.enable_quantized_training = True
+q.recipe = &quot;all_block_fp8&quot;
+q.enable_fsdp_prequantize = True
+q.fsdp_prequantize_fqns = None
 </code></pre>
-<p><code>fsdp_pre_all_gather()</code> 只处理当前 rank 持有的本地分片；量化结果由 FP8 权重 <code>B_q</code> 和两个方向的 scale <code>B_s1</code>、<code>B_s2</code> 组成，FSDP 对三类数据分别执行 all-gather。通信完成后，<code>fsdp_post_all_gather()</code> 首次创建 wrapper，后续更新已分配的 wrapper。wrapper 对 PyTorch、FSDP 和 autograd 暴露 shape 不变的逻辑参数，量化 MatMul 则直接读取内部的 <code>B_q + scale</code>，避免在同一次 unshard 周期的每个 MatMul 前重复量化权重。</p>
-<p>这里的逻辑 dtype 与物理 payload 是两个概念：逻辑参数仍用于梯度路由和 FSDP 状态管理，实际通信和量化计算使用 FP8 权重及 scale。量化 wrapper 的自定义反向将梯度转换回逻辑权重，再交给 FSDP 按 <code>reduce_dtype</code> 做 reduce-scatter；优化器参数和 checkpoint 不会因此永久变成 FP8。</p>
-<p>该选项默认关闭，需要同时启用低精度训练。它只作用于 <code>mix</code> 中的 routed expert 和 <code>all_block_fp8</code> 中匹配的 Block FP8 模块；<code>all_mxfp8</code>/<code>all_hif8</code> 没有任何预量化 scope，与该开关同开属于矛盾配置，转换阶段直接抛出 <code>ValueError</code>（提示改用 <code>all_block_fp8</code>/<code>mix</code> 或关闭开关），不会被静默忽略：</p>
-<pre><code class="language-bash">--extension.quantization.enable-quantized-training \
---extension.quantization.recipe all_block_fp8 \
---extension.quantization.enable-fsdp-prequantize
-</code></pre>
-<p>哪些权重保留预量化由 <code>--extension.quantization.fsdp-prequantize-fqns</code> 白名单控制：未设置时使用 recipe 默认白名单（按 dim 0 分片的 Block FP8 投影，但不含 stacked gate/up 与 MTP 的 <code>e_proj</code> / <code>h_proj</code>），显式空表与开关同开在配置校验时报 <code>ValueError</code>。默认白名单不含 stacked gate/up（<code>shared_experts.w13</code>）：该权重被 FSDP 按 dim 1 分片，而非 dim 0 分片的多分量 payload 无法还原，开启即报错；它仍在 unshard 之后量化，计算精度不变。MTP 的 <code>e_proj</code> / <code>h_proj</code>（<code>mtp_layers.N</code> 下）虽按 dim 0 分片，当前也不在默认白名单内，同样只量化、不预量化。白名单命中后，退出路径分为两类，行为刻意不同：</p>
+<p><code>all_block_fp8</code> 的默认范围包括 attention 投影、shared experts 的 <code>w2</code> 和 routed experts 的 <code>w13</code>、<code>w2</code>；V4.1 还包括模型中存在的 <code>.engram.gate.wkv</code>（若 <code>all_block_fp8</code> 同时启用 <code>hmc_megamoe.block_fp8*</code>，routed experts 不经 TorchAO 参数替换，仅 dense 投影参与 FSDP 预量化，见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。<code>mix</code> 只有 routed experts 使用 Block FP8。<code>all_mxfp8</code>、<code>all_hif8</code> 和 BERT 的 <code>W8A8_INT</code> 没有支持此预量化路径的权重，开启时会告警并跳过预量化。</p>
 <ul>
-<li><strong>结构性 no-op（回退，不报错）</strong>：没有 FSDP 分片（mesh size 1，如 EFSDP=1 的 MoE）、本地存储未分配（反向重建阶段）或本地形状即全局形状时，回退为高精度通信加运行时量化。这是并行拓扑决定的正常路径，不是错误。</li>
-<li><strong>对齐失败（报错，不回退）</strong>：分片后的量化维（axis=-2）须为 64 的倍数、最后一维须为 32 的倍数，不满足时抛 <code>ValueError</code> 立即终止，报错信息给出本地/全局分片形状与 mesh size，并提示从 <code>fsdp-prequantize-fqns</code> 移除该权重或调整并行度。按专家轴分片（Shard(0)）的专家权重（<code>w2</code> 为 <code>[E, dim, F]</code>、stacked <code>w13</code> 为 <code>[E, 2, F, D]</code>）本地量化维完整，不受 64 对齐约束；只有 <code>edp_shard * ep</code>（等于 <code>dp_shard * cp * tp</code>）大于 <code>num_experts</code> 时 FSDP 才改为切矩阵行维，此时与 dense stacked 权重同样无法还原。静默回退会让训练行为偏离配置，因此对齐失败是硬错误。</li>
+<li><strong>只选部分模块</strong>：例如 <code>q.fsdp_prequantize_fqns = [".attention.wq_b", ".attention.wo_a"]</code>。每项是配置树模块的完整路径或点分后缀，不带 <code>.weight</code>，不使用逗号拼接字符串。去除首尾空白、空元素与重复项后，空列表使用默认范围；非空列表替换默认名单，只能选择已有计算量化且支持预量化的节点。</li>
+<li><strong>默认排除与强制排除</strong>：MTP 的 <code>e_proj</code> 和 <code>h_proj</code> 默认只做计算量化，在 <code>all_block_fp8</code> 下可显式选中。堆叠的 <code>.feed_forward.shared_experts.w13</code> 沿维度 1 分片，显式指定也会剔除。它和 <code>.feed_forward.routed_experts.w13</code> 是不同节点。</li>
+<li><strong>非空列表筛选后为空</strong>：不启用任何权重预量化，不重新套用默认范围。要主动关闭预量化，设 <code>q.enable_fsdp_prequantize = False</code>；计算量化仍由原 recipe 控制。</li>
 </ul>
-<p>典型示例：默认白名单包含 <code>.attention.wkv</code>（dim0=512）。<code>dp_shard=8</code> 时每卡分片 64 行，满足对齐、正常预量化；<code>dp_shard=16</code> 时每卡 32 行，启动即报错，需把 <code>.attention.wkv</code> 从 <code>fsdp-prequantize-fqns</code> 中排除（列出默认白名单的其余模式）。更高并行度会成批触发：如 <code>dp_shard=128</code> 时要求 dim0 为 8192 的倍数，均分切分的 <code>wq_a</code>/<code>wkv</code>/<code>wo_b</code> 与 shared experts 的 <code>w2</code>（dim0 为 512–4096）全部违规；dim0 较大的 <code>wq_b</code>（32768）与 <code>wo_a</code>（8192）仍满足，<code>indexer.wq_b</code> 取决于模型宽度（V4 为 8192 满足，V4.1 为 4096、每卡 32 行不满足），按专家轴分片（dim 0）的 routed experts 不受该对齐约束。</p>
+<h3 id="_5">分片条件与回退</h3>
+<p>白名单只决定哪些权重尝试预量化。实际分片组大小大于 1 时，<code>fsdp_pre_all_gather()</code> 根据分片布局和对齐条件选择通信数据，<code>fsdp_post_all_gather()</code> 重建用于计算的权重。</p>
+<table>
+<thead>
+<tr>
+<th>路径</th>
+<th>分片条件</th>
+<th>通信与计算</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>FP8</td>
+<td><code>Shard(0)</code>，本地末两维均为 <code>2 × block_size</code> 的倍数（默认 64）；二维矩阵须均分</td>
+<td>传输 FP8 数据及两组 scale，计算时复用 Block FP8 权重</td>
+</tr>
+<tr>
+<td>MXFP4</td>
+<td><code>Shard(0)</code>，末维为 MXFP4 配置中 <code>2 × block_size</code> 的倍数（默认 64）</td>
+<td>传输 MXFP4 数据及一组 scale，矩阵乘前转换为 Block FP8</td>
+</tr>
+<tr>
+<td>未选中或回退</td>
+<td>未选中、非维度 0 分片或不符合上述分片条件</td>
+<td>按混合精度策略传输高精度权重，计算时按原 recipe 量化</td>
+</tr>
+</tbody>
+</table>
+<p><strong>同一权重在分片组内统一回退，其他权重不受影响。</strong> 例如 <code>.attention.wkv</code> 有 512 行且末维对齐时，均分到 8 个 rank 后每片 64 行，满足默认 FP8 对齐；均分到 16 个 rank 后每片 32 行，改用高精度通信。二维 FP8 权重的 127 行切成 64 行和 63 行时，两个 rank 均回退。沿维度 0 切分会产生空分片时也统一回退。回退不会忽略非法配置、算子异常或通信错误。</p>
+<p>分片组大小为 1（如 <code>EFSDP=1</code>）时没有跨 rank 的参数通信。pre hook 返回高精度张量，命中预量化的权重在 post hook 中按指定格式量化，不走多卡回退判断。</p>
 <h3 id="moe">MoE 专家低精度通信</h3>
 <p>专家存在 EFSDP 分片时，也支持 FP8 或 MXFP4 参数通信。该能力主要用于功能支持，不以增加 EFSDP 并行度来获取训练加速为目标。
 专家参数 all-gather 在 <code>EFSDP&gt;1</code> 时发生，EP 切分本身不产生该通信。</p>
-<p>默认专家通信格式为 <code>fp8</code>。在 <code>all_block_fp8</code> recipe 下，以下配置将启用 MXFP4 QAT 的 routed experts 切换为 MXFP4 通信，同时保留 attention 等 dense 权重的 FP8 通信：</p>
-<pre><code class="language-bash">--extension.quantization.enable-quantized-training \
---extension.quantization.recipe all_block_fp8 \
---extension.quantization.enable-mxfp4-qat \
---extension.quantization.enable-fsdp-prequantize \
---extension.quantization.fsdp-prequantize-dtype mxfp4
+<p>默认专家通信格式为 <code>fp8</code>。在上述 <code>all_block_fp8</code> 配方中设置以下字段，可将符合条件的 routed experts 切换为 MXFP4 通信；命中的 dense 权重仍使用 FP8 通信：</p>
+<pre><code class="language-python">q.enable_mxfp4_qat = True
+q.fsdp_prequantize_dtype = &quot;mxfp4&quot;
 </code></pre>
-<p><code>enable-fsdp-prequantize</code> 启用参数通信预量化；<code>fsdp-prequantize-dtype mxfp4</code> 只将 routed experts 的通信格式切换为 MXFP4，
-attention 等 dense 权重仍使用 FP8。专家在 <code>[E, N, K]</code> 布局下沿 K 轴量化；all-gather 返回的 MXFP4 权重直接保留为反分片权重，
-在前向矩阵乘时再转换为 Block FP8，因此计算仍按 FP8 × FP8 执行。梯度通信仍使用 FSDP 原有配置。</p>
-<p>该模式要求 routed experts 启用 MXFP4 QAT，并使用 <code>Shard(0)</code> 分片（不均分时自动 pad 对齐、通信后 trim 还原）、2D/3D 权重和 block size 32；不支持 <code>Shard(1)</code>。
-未显式设置 <code>fsdp-prequantize-fqns</code> 时使用 recipe 默认白名单；若只指定 <code>.feed_forward.routed_experts.w13,.feed_forward.routed_experts.w2</code>，则只启用专家预量化通信，attention 的 FP8 预量化通信也会关闭。白名单不影响原有计算量化。</p>
-<p>该功能基于 FSDP2，当前不支持 FSDP1 低精度通信。<code>EFSDP=1</code> 时不发生 all-gather；开启该开关后，post-all-gather 仍会按
-<code>fsdp-prequantize-dtype</code> 量化反分片权重，使单卡与多卡路径保存相同的权重格式。</p>
+<p>仅开启 MXFP4 QAT 不会切换通信格式。若只对 routed experts 预量化，设置 <code>q.fsdp_prequantize_fqns = [".feed_forward.routed_experts.w13", ".feed_forward.routed_experts.w2"]</code>。此时 attention 使用高精度通信，计算量化不变。</p>
+<p>专家权重 <code>w13</code> 为 <code>[E, 2, F, D]</code>，<code>w2</code> 为 <code>[E, D, F]</code>。沿专家轴切分时，末两维仍需满足对应格式的对齐条件；专家数不均分时，通信前补齐专家轴，重建时裁剪。若改为切分矩阵行（<code>w13</code> 的维度 2 或 <code>w2</code> 的维度 1），则使用高精度通信，即使矩阵行数满足对齐要求也不启用多组件通信。</p>
 <h2 id="moe-mxfp8">MoE 专家激活 MXFP8 通信</h2>
-<p>Python 字段 <code>config.extension.quantization.all_to_all_quant_format</code> 控制 EP token 通信的量化格式，默认 <code>None</code>，关闭通信量化。通信后端由模型 recipe 选择。<code>mxfp8</code> 支持 Standard AllToAll 和 CANN DeepEP。</p>
+<p>Python 字段 <code>config.extension.quantization.all_to_all_quant_format</code> 控制 EP token 通信的量化格式，默认 <code>None</code>，关闭通信量化。通信后端由模型 recipe 选择。<code>mxfp8</code> 支持 Standard AllToAll、CANN DeepEP 和 MoonEP。</p>
 <h3 id="standard-alltoall">Standard AllToAll 启用方式</h3>
 <p>使用已选择 Standard AllToAll 的 eager recipe，将 expert parallel degree 设为大于 1，并设置：</p>
 <pre><code class="language-python">config.extension.quantization.enable_quantized_training = True
@@ -488,12 +499,28 @@ def deepseek_v4_flash_cpt_4k_a5_mxfp8():
 <p>启用条件</p>
 <ul>
 <li>模型的 routed experts 统一使用 DeepEP。converter 自动选择 MXFP8 CANN DeepEP，已有的 <code>asc_deepep</code> override 可保留。其他 dispatcher 或混用 dispatcher 家族时，转换报错。</li>
-<li>设置 <code>enable_quantized_training=True</code>，<code>recipe</code> 为 <code>all_block_fp8</code> 或 <code>mix</code>（两者都预量化 routed experts）。专家的 <code>w13</code> 和 <code>w2</code> 须使用相同的 E4M3 激活量化配置，块大小为 32。</li>
+<li>设置 <code>enable_quantized_training=True</code>，<code>recipe</code> 为 <code>all_block_fp8</code> 或 <code>mix</code>（两者都对 routed experts 使用 Block FP8 计算量化）。专家的 <code>w13</code> 和 <code>w2</code> 须使用相同的 E4M3 激活量化配置，块大小为 32。EP token 通信不要求开启 FSDP 权重预量化。</li>
 <li>使用 eager 训练和 <code>expert_parallel_degree &gt; 1</code>。<code>num_max_tokens_per_rank</code> 须覆盖每个 EP rank 的输入 token 数。CANN wheel 须支持普通和 cached 两种 <code>(qdata, scale)</code> dispatch。</li>
 </ul>
-<p>dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 <code>Installed torchao-npu MXFP8 communication on N dispatcher node(s)</code> 的 <code>N &gt; 0</code> 表示已完成 dispatcher 配置替换。</p>
-<h2 id="_5">配置与生效检查</h2>
-<p>以下字段均位于 <code>--extension.quantization</code> 下，表中省略公共前缀。EP 通信量化的 Python 字段见 <a href="#moe-专家激活-mxfp8-通信">MoE 专家激活 MXFP8 通信</a>。</p>
+<p>dispatch 前向和 combine 反向传输 MXFP8（E4M3 数据与 E8M0 scale）。combine 前向和 dispatch 反向使用高精度。启动日志中 <code>Installed torchao-npu MXFP8 MoonEP/EP communication on N dispatcher node(s)</code> 的 <code>N &gt; 0</code> 表示已完成 dispatcher 配置替换。</p>
+<h3 id="moonep">MoonEP 启用方式</h3>
+<p>在 recipe 中同时选择 <code>MoonEPExpertsTransform</code> 和 <code>asc_moonep</code>。启用量化训练后，将
+<code>all_to_all_quant_format</code> 设为 <code>"mxfp8"</code>，dispatch 前向和 combine 反向使用 MXFP8 通信，
+W13、W2 预取使用专家的量化格式。<code>all_block_fp8</code>、<code>mix</code> 使用 BlockMX，<code>all_mxfp8</code> 使用 MX。
+将通信格式设回 <code>None</code> 可保留量化计算并使用 BF16 通信。详见 <a href="../moonep/#量化训练和通信精度">MoonEP 量化训练和通信精度</a>。</p>
+<p>每个 EP rank 的输入 token 数须等于 <code>num_max_tokens_per_rank</code>，接收行数可以随路由变化。
+使用 <code>all_block_fp8</code> 和 MXFP8 通信时，MoonEP 为每组权重传输一份 scale，接收端恢复另一轴的 scale。
+两种通信格式下，combine 前向和 dispatch 反向都保持高精度，路由分数使用 FP32，
+副本权重梯度以 BF16 归并。当前 <code>GraphTrainer</code> 不支持 MXFP8 all-to-all。</p>
+<h2 id="cpu-offload">与 CPU offload 的组合</h2>
+<p>低精度训练可与 CPU offload 同时启用，详细的 offload 机制与路径说明见 <a href="../cpu_offload/#与量化训练的组合">CPU offload 与量化训练的组合</a>。</p>
+<ul>
+<li>支持能力：Block MX 量化权重可在 CPU offload 下保留量化包装类型、量化配置与 FSDP 扩展；参数 pin 到 CPU 内存池后仍参与 FSDP 分片、all-gather 与反分片重建。</li>
+<li>批量 H2D：FSDP = 1（参与参数 all-gather 的 FSDP 分片通信组大小为 1）时，上游快速路径默认在 pre-all-gather 返回空 payload，再由 post-all-gather 在设备端基于完整本地高精度分片重建并量化；量化包装通过 <code>fsdp_singleton_payload_is_empty</code> 声明支持该 size-1 空 payload 契约后可进入批量 copy-in。FSDP &gt; 1 时，高精度本地分片先按 dtype 批量 H2D 到设备端 staging；随后逐参数重建 wrapper、执行预量化、记录 padding 元数据，并将量化 payload（FP8 数据与多组 scale）逐参数 staging 与 all-gather。这里的“逐参数”仅指量化 payload 的生成与 staging，高精度分片的 H2D 仍为批量搬运。</li>
+<li>回退与限制：FSDP &gt; 1 时，参数组少于 2 个、非 <code>SHARDED</code>、混合 offload 或 wrapper 未实现 <code>_rebuild_with_data</code> 会回退逐参数 H2D；FSDP = 1 时，非 <code>SHARDED</code>、wrapper 未声明 size-1 空 payload 契约或批量 copy-in plan 不可用会回退上游逐参数路径；关闭路由专家 <code>fsdp_prequantize</code> 时传输高精度分片，批量 copy-in 只减少拷贝次数、不减少字节数；<code>all-to-all</code> 低精度通信属于 EP token 通信，与 CPU offload 参数搬运无关。</li>
+</ul>
+<h2 id="_6">配置与生效检查</h2>
+<p>以下字段均位于 Python 配方的 <code>config.extension.quantization</code> 下，表中省略公共前缀。各配方可覆盖表中的默认值。</p>
 <table>
 <thead>
 <tr>
@@ -504,76 +531,79 @@ def deepseek_v4_flash_cpt_4k_a5_mxfp8():
 </thead>
 <tbody>
 <tr>
-<td><code>enable-quantized-training</code></td>
+<td><code>enable_quantized_training</code></td>
 <td><code>False</code></td>
 <td>低精度训练总开关</td>
 </tr>
 <tr>
 <td><code>recipe</code></td>
 <td><code>all_block_fp8</code></td>
-<td>选择 <code>all_mxfp8</code>、<code>all_hif8</code>、<code>mix</code> 或 <code>all_block_fp8</code></td>
+<td>DeepSeek 选择 <code>all_mxfp8</code>、<code>all_hif8</code>、<code>mix</code> 或 <code>all_block_fp8</code>；BERT 使用 <code>W8A8_INT</code></td>
 </tr>
 <tr>
-<td><code>enable-mxfp4-qat</code></td>
+<td><code>enable_mxfp4_qat</code></td>
 <td><code>False</code></td>
 <td>Routed expert 的 MXFP4 fake quant 约束</td>
 </tr>
 <tr>
-<td><code>li-quantization</code></td>
+<td><code>li_quantization</code></td>
 <td><code>None</code></td>
 <td>LI Q/K 量化；V4 可选 <code>fp8</code>、<code>mxfp8</code>、<code>mxfp4</code>、<code>hif8</code>，V4.1 仅支持 <code>mxfp4</code></td>
 </tr>
 <tr>
-<td><code>enable-sparse-attention-quantization</code></td>
+<td><code>enable_sparse_attention_quantization</code></td>
 <td><code>False</code></td>
 <td>V4.1 KV source Compressor 与稀疏 attention 混合量化</td>
 </tr>
 <tr>
-<td><code>dst-type-max</code></td>
+<td><code>dst_type_max</code></td>
 <td><code>0.0</code></td>
 <td>用于 MXFP4 量化的目标类型最大值，可取值 0.0, 6.0-12.0</td>
 </tr>
 <tr>
-<td><code>enable-fsdp-prequantize</code></td>
+<td><code>enable_fsdp_prequantize</code></td>
 <td><code>False</code></td>
-<td>启用 FSDP 参数 all-gather 前预量化</td>
+<td>启用 FSDP 权重预量化，需要同时开启计算量化</td>
 </tr>
 <tr>
-<td><code>fsdp-prequantize-dtype</code></td>
+<td><code>fsdp_prequantize_dtype</code></td>
 <td><code>fp8</code></td>
-<td>Routed experts 的预量化通信格式；<code>mxfp4</code> 要求专家启用 MXFP4 QAT。<code>all_block_fp8</code> 下 attention 等 dense 权重仍使用 FP8 通信，启用范围由白名单决定</td>
+<td>Routed experts 的预量化通信格式；<code>mxfp4</code> 要求专家启用 MXFP4 QAT；启用 <code>hmc_megamoe.block_fp8*</code> 时 routed experts 不参与 FSDP 预量化通信（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）</td>
 </tr>
 <tr>
-<td><code>fsdp-prequantize-fqns</code></td>
+<td><code>fsdp_prequantize_fqns</code></td>
 <td><code>None</code></td>
-<td>预量化权重 FQN 后缀白名单，多个模式写在同一参数内并以英文逗号分隔（如 <code>.attention.wq_b,.attention.wo_a</code>）；<code>None</code> 用 recipe 默认白名单（按 dim 0 分片、不含 stacked gate/up 与 MTP <code>e_proj</code>/<code>h_proj</code> 的 Block FP8 投影），显式空表与开关同开报 <code>ValueError</code>，命中但对齐失败的权重启动即报错</td>
+<td>模块 FQN 后缀列表。<code>None</code> 或空列表使用默认范围；非空列表只保留有效匹配。详见<a href="#在配方中选择模块">在配方中选择模块</a></td>
 </tr>
 <tr>
-<td><code>all-to-all-quant-format</code></td>
+<td><code>all_to_all_quant_format</code></td>
 <td><code>None</code></td>
-<td>EP token 通信量化格式；<code>mxfp8</code> 支持 Standard AllToAll 和 CANN DeepEP，需 <code>enable-quantized-training</code> 与 Block MX 专家配置</td>
+<td>EP 通信量化格式。<code>mxfp8</code> 需启用 <code>enable_quantized_training</code>。Standard AllToAll 和 CANN DeepEP 要求 BlockMX 专家，MoonEP 支持 BlockMX 或 MX 专家并同时支持对搬运权重进行量化</td>
 </tr>
 <tr>
-<td><code>kv-norm-quantization.format</code></td>
+<td><code>kv_norm_quantization.format</code></td>
 <td>未设置</td>
 <td>V4 nope KV Cache 量化格式，目前为 <code>mxfp8</code>（8 bit E4M3）</td>
 </tr>
 <tr>
-<td><code>kv-norm-quantization.fqns</code></td>
+<td><code>kv_norm_quantization.fqns</code></td>
 <td>空列表</td>
-<td>V4 的量化插入位置，脚本使用 <code>.attention.kv_norm,.attention.compressor.norm,.attention.compressor_128.norm</code></td>
+<td>V4 的量化插入位置，例如 <code>[".attention.kv_norm", ".attention.compressor.norm", ".attention.compressor_128.norm"]</code></td>
 </tr>
 <tr>
-<td><code>kv-norm-quantization.block-size</code></td>
+<td><code>kv_norm_quantization.block_size</code></td>
 <td><code>32</code></td>
-<td>V4 KV Cache MXFP8 的 block size；A5 脚本使用 <code>64</code></td>
+<td>V4 KV Cache MXFP8 的 block size；A5 配方使用 <code>64</code></td>
 </tr>
 </tbody>
 </table>
-<p>布尔开关可通过对应的 <code>no-</code> 形式显式关闭，例如 <code>--extension.quantization.no-enable-mxfp4-qat</code>、<code>--extension.quantization.no-enable-fsdp-prequantize</code>。使用 <code>--extension.quantization.no-enable-quantized-training</code> 可关闭量化训练总开关。</p>
-<p>启动日志中的 <code>Applied TorchAO-NPU recipe=...</code> 表示 recipe 已应用；同时检查 <code>mxfp4_qat</code>、<code>li_quantization</code>、<code>sparse_attention_quantization</code> 和 <code>enable_fsdp_prequantize</code> 是否符合预期。预量化白名单的生效来源由 <code>fsdp_prequantize whitelist = recipe default ...</code>（默认白名单）或 <code>fsdp_prequantize whitelist = user ...</code>（用户白名单）日志行确认。该日志用于确认配置应用情况，不能替代训练精度和性能验证。</p>
+<p><code>--print-config</code> 只打印配方输入，不能验证模块是否命中。开始训练后，先检查 <code>Applied TorchAO-NPU recipe=...</code> 中的计算量化配置，再查看 <code>[FSDP Prequantize]</code> 日志：</p>
+<ul>
+<li><strong>配置筛选</strong>：显式名单中的模式未命中有效节点时记录 WARNING，默认名单的可选模块缺失时记录 INFO。所有模式都无效或没有可预量化范围时记录 WARNING。INFO 汇总名单来源、筛选结果和节点数；配方中已经赋值的非空列表也属于显式名单。</li>
+<li><strong>运行时回退</strong>：已选权重因布局或对齐限制回退时，WARNING 给出模块和原因。相同模块在相同条件下的告警按流水线并行（PP）阶段去重。配置命中不代表实际执行了低精度通信，也不能替代精度和性能验证。</li>
+</ul>
 <p>需要采集性能信息时，可增加 <code>--profiler.enable-profiling</code>。参考实现（模型目录默认 attention，attn-gym 的 <code>gather_attn</code>）与 Ascend 融合路径在 Python recipe 的 <code>config.override.imports</code> 中显式声明（V4.1 Flash 配方通过 <code>_flash_overrides()</code> 组合），与低精度训练总开关相互独立。</p>
-<h2 id="_6">实现与验证入口</h2>
+<h2 id="_7">实现与验证入口</h2>
 <p>量化入口根据模型类型选择匹配规则，通过 converter 转换模型配置节点，并在模块构建时应用 TorchAO-NPU 量化。本文依据当前配置、转换逻辑和启动脚本整理，未在本文档重构中执行 NPU 训练；不同并行配置的精度与性能需在目标环境中验证。</p>
 <ul>
 <li><a href="../../torchtitan_npu/config/configs.py">量化配置字段</a></li>
