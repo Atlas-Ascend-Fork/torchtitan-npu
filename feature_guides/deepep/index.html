@@ -360,7 +360,7 @@
 <tr>
 <td>GraphTrainer + DeepEP</td>
 <td>配置入口提供</td>
-<td><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code> 复用 <code>deepseek_v4_flash_cpt_4k_a5</code> 的 DeepEP 配置；EP overlap 关系见 <a href="../graph_trainer_ep_overlap/">GraphTrainer EP overlap</a></td>
+<td><code>graph_trainer_deepseek_v4_flash_cpt_4k_a5</code> 复用 V4 的 DeepEP 配置。<a href="../deepseek_v4_1_graph_trainer/#启动训练">V4.1 A5 八卡普通配方</a>的纯文本和多模态入口默认使用 DeepEP，EP overlap 独立配置。</td>
 </tr>
 <tr>
 <td>TP &gt; 1 / PP &gt; 1</td>
@@ -407,7 +407,7 @@
 </tr>
 <tr>
 <td>标准 all-to-all</td>
-<td>A3 与默认路径使用 <code>AscAllToAllTokenDispatcher</code> 和 <code>asc</code> override；DeepEP 仅在显式选择时替换 dispatcher</td>
+<td>A3 普通配方和显式选择 <code>asc</code> 的配方使用 <code>AscAllToAllTokenDispatcher</code>。</td>
 </tr>
 <tr>
 <td>GraphTrainer / EP overlap</td>

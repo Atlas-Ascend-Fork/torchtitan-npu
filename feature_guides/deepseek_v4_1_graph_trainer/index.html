@@ -91,6 +91,8 @@
         <ul>
     <li class="toctree-l3"><a class="reference internal" href="#launcher">公共 launcher</a>
     </li>
+    <li class="toctree-l3"><a class="reference internal" href="#a5-full-inductor">A5 上的 Full Inductor</a>
+    </li>
     <li class="toctree-l3"><a class="reference internal" href="#_2">三种图执行模式</a>
     </li>
         </ul>
@@ -249,6 +251,7 @@ bash scripts/run_train.sh
 </tr>
 </tbody>
 </table>
+<p>A5 八卡普通配方默认使用 <a href="../deepep/">CANN DeepEP</a>，可在 <code>_graph_example</code> 中设置 <code>dispatcher="asc"</code> 改用标准 All-to-All。普通配方默认关闭 EP overlap 和 Auto Overlap。</p>
 <p>MegaMoE recipe 使用 BF16 专家计算，关闭 EP overlap，并将 <code>pass_pipeline</code> 设为 <code>mutation-functionalization</code>。安装方法和适用范围见 <a href="../hmc_megamoe/">MegaMoE 指南</a>。</p>
 <p>默认 8 卡、4K、40 步、FSDP8/EP8，A3 使用 40 层 / 16 experts，A5 使用 40 层 / 24 experts。<code>num_tokens_per_train_step=-1</code> 由框架推导 token budget，保持每步一个 microbatch。层数、步数和其他训练字段在 Python recipe 中修改，配置组织见 <a href="../../torchtitan_npu_recipes/README.md">recipe 指南</a>。</p>
 <p>多模态使用同一模块，更换 <code>CONFIG</code> 和数据目录：</p>
@@ -259,6 +262,9 @@ MODULE=torchtitan_npu_recipes.tests.graph_trainer.deepseek_v4_1 \
 CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a3_multimodal \
 bash scripts/run_train.sh
 </code></pre>
+<h3 id="a5-full-inductor">A5 上的 Full Inductor</h3>
+<p>将 <code>config.compile.inductor_compilation</code> 设为 <code>"full"</code>。默认优化路径要求 PP1、GA1、启用图优化和在线编译。请勿在同一进程中并发编译其他模型。
+八卡固定路由示例沿用上方多模态命令，设置 <code>TORCHINDUCTOR_NPU_BACKEND=ascendc</code> 和 <code>CONFIG=graph_trainer_deepseek_v4_1_flash_8p_cpt_4k_a5_multimodal_ga1_full_inductor</code>。每个 rank 的每个 microbatch 仅支持一张单帧图片。</p>
 <h3 id="_2">三种图执行模式</h3>
 <p>在返回配置前修改 <code>config.compile</code>：</p>
 <table>
@@ -281,7 +287,7 @@ bash scripts/run_train.sh
 <td><code>mutation-functionalization</code></td>
 </tr>
 <tr>
-<td>Auto Overlap（普通配方默认）</td>
+<td>Auto Overlap</td>
 <td><code>True</code></td>
 <td><code>mutation-functionalization+npu_auto_overlap</code></td>
 </tr>
@@ -301,7 +307,7 @@ bash scripts/run_train.sh
 <p>图训练 recipe 复用 DSV4.1 的模型和优化器配置，接入上游 GraphTrainingEngine，并提供以下能力：</p>
 <ul>
 <li><strong>文本与单图多模态</strong>：保留跨层稀疏注意力和 Lightning Indexer 训练逻辑，多模态路径支持视觉编码、图像特征对齐和图像 token 路由。</li>
-<li><strong>MoE 通信重叠</strong>：普通配方支持基础 GraphTrainer、EP overlap 和 Auto Overlap，默认开启 Auto Overlap。多模态的图像 mask 与 token 一起切分。</li>
+<li><strong>MoE 通信重叠</strong>：启用 EP overlap 时，沿序列维度切分 MoE 的输入。</li>
 <li><strong>Torch Host Engram</strong>：与 FSDP2 一样默认开启，CPU 表使用独立 SparseAdam，稠密参数使用 Muon / AdamW。候选图校准与正式训练的稀疏梯度状态隔离。</li>
 <li><strong>CANN Host Engram</strong>：Ascend 950 通过 <code>override.imports</code> 选择 <code>torchtitan_npu.override.deepseek_v4_1.engram.host_offload</code>（FP32 查表）或 <code>torchtitan_npu.override.deepseek_v4_1.engram.host_offload_mxfp8</code>（MXFP8 数据与 E8M0 scale）。使用支持训练和 Host 存储注册的 <code>cann_ops_transformer</code>，设置 EP 大于 1，并使 <code>num_max_tokens_per_rank</code> 覆盖单卡最大 token 数乘每 token 的哈希行数。联合图调用 Fetch 和 FetchGrad。MXFP8 前向将查表结果解量化为 BF16，反向以 FP32 累积稀疏梯度。SparseAdam 更新 CPU 上的 FP32 主权重后，MXFP8 路径重新量化本步更新的行。</li>
 </ul>
@@ -318,7 +324,7 @@ bash scripts/run_train.sh
 <tbody>
 <tr>
 <td>并行拓扑</td>
-<td>BF16 纯文本支持逐文档 CP，要求 <code>TP = PP = 1</code>；eager 多模态配方同样支持逐文档 CP（见 <a href="../context_parallel/">CP 指南</a>），GraphTrainer 多模态路径尚未接回（多模态 <code>CP &gt; 1</code> 显式抛 <code>NotImplementedError</code>）。A3 八卡 <code>FSDP = EP</code> 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。</td>
+<td>BF16 纯文本支持逐文档 CP，要求 <code>TP = PP = 1</code>；eager 多模态配方同样支持逐文档 CP（见 <a href="../context_parallel/">CP 指南</a>），GraphTrainer 单图多模态要求 <code>CP = 1</code>（多模态 <code>CP &gt; 1</code> 显式抛 <code>NotImplementedError</code>）。A3 八卡 <code>FSDP = EP</code> 下，CP1/CP2 已完成固定布局 100 步 loss、grad_norm 标量对照，以及 CP2 动态布局 3 步运行；其他组合的整网精度未验证。</td>
 </tr>
 <tr>
 <td>梯度累积</td>
@@ -326,7 +332,7 @@ bash scripts/run_train.sh
 </tr>
 <tr>
 <td>多模态</td>
-<td>视觉实现迁移后 GraphTrainer 多模态路径尚未接回；本轮只保证纯文本图配方。</td>
+<td>支持单帧、单图输入，图片分辨率可随步变化。图像占位符数量必须与 Aligner 下采样后的图像 token 数一致。</td>
 </tr>
 <tr>
 <td>Host Engram</td>
@@ -334,7 +340,7 @@ bash scripts/run_train.sh
 </tr>
 </tbody>
 </table>
-<p>使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖默认 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。</p>
+<p>使用 Ascend token dispatcher 时，CANN FP32 与 MXFP8 均通过 A5 双卡小规模纯文本图训练验证，覆盖 Auto Overlap 的校准隔离、查表、稀疏反向与主权重更新。冻结表的联合图回放在两种后端上均已验证。Torch Host 图路径已与未接入 CANN 的 GraphTrainer 基线完成百步回归，loss 和 grad_norm 比特一致。既有 CANN FP32 百步回归以首次接入 FP32 图查表的版本为基线，验证启用 MXFP8 后 FP32 图训练数值保持一致。</p>
 <p>当前已验证 A3 八卡裁层模型的短步功能；A5 FP8、完整模型精度和长期稳定性仍需分别验收。</p>
 <h2 id="_4">相关文档</h2>
 <ul>

@@ -256,7 +256,7 @@
   --test_suite deepseek_cp --test_name dsv4_graph_cp2_chunk --ngpu 2 --no-parallel
 </code></pre>
 <h2 id="graphtrainer_1">GraphTrainer 四卡集成用例</h2>
-<p>V4.1 的 <code>dsv41_graph_cp2_engram_ga2</code> 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes、重计算、EP overlap 和 Auto Overlap。执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建；<code>check_loss=False</code> 仅作功能检查。</p>
+<p>V4.1 的 <code>dsv41_graph_cp2_engram_ga2</code> 用例使用四卡 CP2/GA2 和 Host Engram，保留默认 passes 和重计算，显式开启 EP overlap 和 Auto Overlap。用例执行三步，检查梯度累积状态、Host 表更新和单 rank 缓存失效后的全员图重建。<code>check_loss=False</code> 仅作功能检查。</p>
 <pre><code class="language-bash">python -m tests.integration_tests.run_tests ./test_reports/dsv41-graph-cp \
   --test_suite deepseek_v4_1_graph_cp \
   --test_name dsv41_graph_cp2_engram_ga2 --ngpu 4 --no-parallel

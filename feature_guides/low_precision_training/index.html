@@ -139,6 +139,8 @@
     </li>
     <li class="toctree-l3"><a class="reference internal" href="#_5">分片条件与回退</a>
     </li>
+    <li class="toctree-l3"><a class="reference internal" href="#bert-w8a8-int-qat">BERT W8A8-int QAT</a>
+    </li>
     <li class="toctree-l3"><a class="reference internal" href="#moe">MoE 专家低精度通信</a>
     </li>
         </ul>
@@ -215,7 +217,7 @@
 <blockquote>
 <p><strong>启动接口说明：</strong> 本文保留旧字段 CLI 的配置示例，不能直接追加到 TorchTitan 0.4.0 启动命令。当前训练参数在 Python recipe 中设置，见 <a href="../../developer_guides/python_recipes/">Python 配置指南</a>。下文历史命令及支持记录不代表当前依赖下的对应组合已经完成验证。</p>
 </blockquote>
-<p>torchtitan-npu 通过 TorchAO-NPU 为 DeepSeek-V4 和 DeepSeek-V4.1 提供 MXFP8、Block FP8 低精度训练，以及 MXFP4 量化感知训练（QAT）。量化配置复用现有预训练和续训练循环，可按需选择线性层、专家权重和 attention Q/KV 的量化方式。</p>
+<p>torchtitan-npu 通过 TorchAO-NPU 为 DeepSeek-V4 和 DeepSeek-V4.1  提供 MXFP8、Block FP8 低精度训练，以及 MXFP4 量化感知训练（QAT）。BERT 提供 encoder FFN 投影的 <code>W8A8_INT</code> recipe。量化配置复用现有预训练和续训练循环，可按需选择线性层、专家权重和 attention Q/KV 的量化方式。</p>
 <h2 id="_2">环境要求</h2>
 <ul>
 <li>当前低精度训练面向 A5（Ascend 950）硬件，需要配套的 torch_npu、CANN、HCCL 和融合算子环境。</li>
@@ -293,9 +295,9 @@
 </tr>
 </tbody>
 </table>
-<p>recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（<code>mtp_layers.N</code>）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 <code>e_proj</code> / <code>h_proj</code> 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 <code>all_block_fp8</code> 同时启用 <code>hmc_megamoe.block_fp8</code> 或 <code>hmc_megamoe.block_fp8_graph</code> 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
+<p>recipe 按模型配置中的模块路径匹配 Attention linear、shared expert 和 routed expert，将匹配上的模块转化为对应的量化实现；MTP 层（<code>mtp_layers.N</code>）下的 attention、shared expert 和 routed expert 按同样的后缀命中，MTP 独有的 <code>e_proj</code> / <code>h_proj</code> 也在量化范围内。MXFP8 路径对权重和激活使用 MX 量化；Block FP8 路径对权重使用 Block FP8 量化，激活使用 MX 量化。当 <code>all_block_fp8</code> 同时启用 <code>mega_moe.hmc</code>（<code>precision="block_fp8"</code>） 时，TorchAO 跳过 routed experts 的参数替换，仅量化 dense 投影，路由专家的 Block FP8 计算交由 HMC 处理（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
 <h2 id="mxfp4-qat">MXFP4 QAT</h2>
-<p><code>--extension.quantization.enable-mxfp4-qat</code> 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 <code>mix</code> 和 <code>all_block_fp8</code> 中的 routed expert 生效，默认关闭；与 <code>hmc_megamoe.block_fp8*</code> 同时启用会在转换阶段抛 <code>ValueError</code>（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
+<p><code>--extension.quantization.enable-mxfp4-qat</code> 为 routed expert 的 Block FP8 权重增加 MXFP4 fake quant 数值约束，先将权重量化至 MXFP4 格式然后再反量化至 Block FP8，用于在训练中模拟 MXFP4 量化误差。它仅对 <code>mix</code> 和 <code>all_block_fp8</code> 中的 routed expert 生效，默认关闭；与 <code>mega_moe.hmc</code>（<code>precision="block_fp8"</code>） 同时启用会在转换阶段抛 <code>ValueError</code>（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。</p>
 <p>在训练命令中使用以下参数组合：</p>
 <pre><code class="language-bash">--extension.quantization.enable-quantized-training \
 --extension.quantization.recipe all_block_fp8 \
@@ -431,7 +433,7 @@ q.recipe = &quot;all_block_fp8&quot;
 q.enable_fsdp_prequantize = True
 q.fsdp_prequantize_fqns = None
 </code></pre>
-<p><code>all_block_fp8</code> 的默认范围包括 attention 投影、shared experts 的 <code>w2</code> 和 routed experts 的 <code>w13</code>、<code>w2</code>；V4.1 还包括模型中存在的 <code>.engram.gate.wkv</code>（若 <code>all_block_fp8</code> 同时启用 <code>hmc_megamoe.block_fp8*</code>，routed experts 不经 TorchAO 参数替换，仅 dense 投影参与 FSDP 预量化，见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。<code>mix</code> 只有 routed experts 使用 Block FP8。<code>all_mxfp8</code>、<code>all_hif8</code> 和 BERT 的 <code>W8A8_INT</code> 没有支持此预量化路径的权重，开启时会告警并跳过预量化。</p>
+<p><code>all_block_fp8</code> 的默认范围包括 attention 投影、shared experts 的 <code>w2</code> 和 routed experts 的 <code>w13</code>、<code>w2</code>；V4.1 还包括模型中存在的 <code>.engram.gate.wkv</code>（若 <code>all_block_fp8</code> 同时启用 <code>mega_moe.hmc</code>（<code>precision="block_fp8"</code>），routed experts 不经 TorchAO 参数替换，仅 dense 投影参与 FSDP 预量化，见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）。<code>mix</code> 只有 routed experts 使用 Block FP8。<code>all_mxfp8</code>、<code>all_hif8</code> 和 BERT 的 <code>W8A8_INT</code> 没有支持此预量化路径的权重，开启时会告警并跳过预量化。</p>
 <ul>
 <li><strong>只选部分模块</strong>：例如 <code>q.fsdp_prequantize_fqns = [".attention.wq_b", ".attention.wo_a"]</code>。每项是配置树模块的完整路径或点分后缀，不带 <code>.weight</code>，不使用逗号拼接字符串。去除首尾空白、空元素与重复项后，空列表使用默认范围；非空列表替换默认名单，只能选择已有计算量化且支持预量化的节点。</li>
 <li><strong>默认排除与强制排除</strong>：MTP 的 <code>e_proj</code> 和 <code>h_proj</code> 默认只做计算量化，在 <code>all_block_fp8</code> 下可显式选中。堆叠的 <code>.feed_forward.shared_experts.w13</code> 沿维度 1 分片，显式指定也会剔除。它和 <code>.feed_forward.routed_experts.w13</code> 是不同节点。</li>
@@ -467,6 +469,21 @@ q.fsdp_prequantize_fqns = None
 </table>
 <p><strong>同一权重在分片组内统一回退，其他权重不受影响。</strong> 例如 <code>.attention.wkv</code> 有 512 行且末维对齐时，均分到 8 个 rank 后每片 64 行，满足默认 FP8 对齐；均分到 16 个 rank 后每片 32 行，改用高精度通信。二维 FP8 权重的 127 行切成 64 行和 63 行时，两个 rank 均回退。沿维度 0 切分会产生空分片时也统一回退。回退不会忽略非法配置、算子异常或通信错误。</p>
 <p>分片组大小为 1（如 <code>EFSDP=1</code>）时没有跨 rank 的参数通信。pre hook 返回高精度张量，命中预量化的权重在 post hook 中按指定格式量化，不走多卡回退判断。</p>
+<h3 id="bert-w8a8-int-qat">BERT W8A8-int QAT</h3>
+<p>BERT 通过 <code>BERT_QUANTIZED_TRAINING=1</code> 和 <code>BERT_QUANTIZATION_RECIPE=W8A8_INT</code> 启用 W8A8-int QAT。Base SQuAD v1 固定入口默认使用仓内示例数据，训练 14598 步。下面的命令用 <code>BERT_STEPS</code> 缩短为 100 步。各 Base 入口的默认步数见 <a href="../../examples/bert/readme.md">BERT 微调示例</a>。</p>
+<pre><code class="language-bash">mkdir -p outputs
+run_dir=&quot;$(mktemp -d ./outputs/bert_w8a8_smoke.XXXXXX)&quot;
+BERT_STEPS=100 BERT_OUTPUT_DIR=&quot;$run_dir&quot; bash examples/bert/bert_base_squad_v1_w8a8.sh
+</code></pre>
+<p>该 recipe 只匹配每个 Encoder 层的 FFN 升维投影 <code>intermediate.dense</code> 和降维投影 <code>output.dense</code>。激活按 token、权重按输出通道分别调用一次 <code>npu_dynamic_quant</code>，将返回的 INT8 编码和缩放系数直接传给 <code>npu_quant_matmul</code>。</p>
+<p>BERT recipe 默认使用 <code>BERT_TRAINING_DTYPE=float32</code>、<code>BERT_MIXED_PRECISION_PARAM=bfloat16</code> 和 <code>mixed_precision_reduce=float32</code>。参数和优化器主状态保持 FP32，FSDP2 前向参数使用 BF16，梯度按 FP32 归约。FFN 量化矩阵乘接收 INT8 激活和权重，输出 BF16。反向保存 INT8 codes 和 scale，先反量化为 BF16，再使用普通矩阵乘计算激活和权重梯度，不执行 INT8 梯度矩阵乘。当前 BERT recipe 配置的是 FSDP2 数据并行路径，未提供 TP、PP、CP 或 EP 并行入口。Base 和 Large 的 BF16、W8A8 recipe 均默认 eager。设置 <code>BERT_EAGER=0</code> 可显式编译 Encoder 层。</p>
+<pre><code class="language-bash">mkdir -p outputs
+run_dir=&quot;$(mktemp -d ./outputs/bert_base_squad_v1_w8a8.XXXXXX)&quot;
+HF_ASSETS_PATH=./assets/hf/bert-base-uncased \
+NGPU=4 BERT_STEPS=1000 BERT_WARMUP_STEPS=100 \
+BERT_OUTPUT_DIR=&quot;$run_dir&quot; \
+bash examples/bert/bert_base_squad_v1_w8a8.sh
+</code></pre>
 <h3 id="moe">MoE 专家低精度通信</h3>
 <p>专家存在 EFSDP 分片时，也支持 FP8 或 MXFP4 参数通信。该能力主要用于功能支持，不以增加 EFSDP 并行度来获取训练加速为目标。
 专家参数 all-gather 在 <code>EFSDP&gt;1</code> 时发生，EP 切分本身不产生该通信。</p>
@@ -538,7 +555,7 @@ W13、W2 预取使用专家的量化格式。<code>all_block_fp8</code>、<code>
 <tr>
 <td><code>recipe</code></td>
 <td><code>all_block_fp8</code></td>
-<td>DeepSeek 选择 <code>all_mxfp8</code>、<code>all_hif8</code>、<code>mix</code> 或 <code>all_block_fp8</code>；BERT 使用 <code>W8A8_INT</code></td>
+<td>DeepSeek 选择 <code>all_mxfp8</code>、<code>all_hif8</code>、<code>mix</code> 或 <code>all_block_fp8</code>；BERT 选择 <code>W8A8_INT</code>，仅作用于 encoder FFN 的两个线性投影</td>
 </tr>
 <tr>
 <td><code>enable_mxfp4_qat</code></td>
@@ -568,7 +585,7 @@ W13、W2 预取使用专家的量化格式。<code>all_block_fp8</code>、<code>
 <tr>
 <td><code>fsdp_prequantize_dtype</code></td>
 <td><code>fp8</code></td>
-<td>Routed experts 的预量化通信格式；<code>mxfp4</code> 要求专家启用 MXFP4 QAT；启用 <code>hmc_megamoe.block_fp8*</code> 时 routed experts 不参与 FSDP 预量化通信（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）</td>
+<td>Routed experts 的预量化通信格式；<code>mxfp4</code> 要求专家启用 MXFP4 QAT；启用 <code>mega_moe.hmc</code>（<code>precision="block_fp8"</code>） 时 routed experts 不参与 FSDP 预量化通信（见 <a href="../hmc_megamoe/">HyperMulticore MegaMoE</a>）</td>
 </tr>
 <tr>
 <td><code>fsdp_prequantize_fqns</code></td>

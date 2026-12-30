@@ -119,9 +119,11 @@
     </li>
     <li class="toctree-l2"><a class="reference internal" href="#_1">加载环境并验证</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_2">专家计算</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_2">配置路由专家</a>
     </li>
-    <li class="toctree-l2"><a class="reference internal" href="#_3">适用范围与限制</a>
+    <li class="toctree-l2"><a class="reference internal" href="#_3">专家计算</a>
+    </li>
+    <li class="toctree-l2"><a class="reference internal" href="#_4">适用范围与限制</a>
         <ul>
     <li class="toctree-l3"><a class="reference internal" href="#a5-block-fp8-graphtrainer">A5 Block FP8 GraphTrainer</a>
     </li>
@@ -186,7 +188,7 @@
             <div class="section" itemprop="articleBody">
               
                 <h1 id="hypermulticore-megamoe">HyperMulticore MegaMoE 安装说明</h1>
-<p>启用 <code>hmc_megamoe</code> 前，需要在各训练节点安装可选依赖
+<p>启用 <code>mega_moe.hmc</code> 前，需要在各训练节点安装可选依赖
 <code>hyper_multicore</code>。先激活训练使用的 Python 环境并加载配套的 CANN <code>set_env.sh</code>。
 该 Python 环境需已安装匹配的 PyTorch、<code>torch_npu</code> 和 <code>numpy&gt;=1.26,&lt;2</code>。</p>
 <h2 id="wheel">安装配套 wheel</h2>
@@ -215,32 +217,55 @@ python -c 'import hyper_multicore; print(hyper_multicore.__file__)'
 <p>使用 GraphTrainer 时，再确认已安装的构建提供 <code>forward_fx()</code>。GraphTrainer 会在专家模块并行化时检查此接口。</p>
 <pre><code class="language-bash">python -c 'from hyper_multicore import MegaMoeExperts; assert hasattr(MegaMoeExperts, &quot;forward_fx&quot;)'
 </code></pre>
-<p>启用方式见 <a href="../../torchtitan_npu/override/README.md#common">MegaMoE override 条目</a>。</p>
-<h2 id="_2">专家计算</h2>
+<h2 id="_2">配置路由专家</h2>
+<p>DeepSeek-V4 和 V4.1 的 HMC 测试配方统一使用 <code>torchtitan_npu.override.common.mega_moe.hmc</code>。配方启用 <code>all_block_fp8</code> 量化训练时，自动将路由专家的 <code>precision</code> 设为 <code>"block_fp8"</code>。自定义配方在 <code>override.imports</code> 中按下表选择一个条目，其中 <code>target = "torchtitan_npu.override.common.mega_moe.hmc"</code>。</p>
+<table>
+<thead>
+<tr>
+<th>专家精度</th>
+<th>eager</th>
+<th>FX</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>BF16</td>
+<td><code>target</code></td>
+<td><code>(target, {"use_fx": True})</code></td>
+</tr>
+<tr>
+<td>Block FP8</td>
+<td><code>(target, {"precision": "block_fp8"})</code></td>
+<td><code>(target, {"precision": "block_fp8", "use_fx": True})</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>use_fx=True</code> 让 HMC 调用 <code>forward_fx</code>，用于 GraphTrainer 和下文的 Block FP8 <code>block_compile</code> 配方。只有 Block FP8 的 FX 路径支持自定义 <code>forward_dispatch_dtype</code> 和 <code>token_reduction</code>。整层融合入口 <code>mega_moe.asc</code> 的配置见 <a href="../../torchtitan_npu/override/README.md#cann-megamoe">CANN MegaMoE</a>。</p>
+<h2 id="_3">专家计算</h2>
 <p>BF16 模式使用 BF16 专家权重。第一组专家线性变换后执行 <code>LimitedSwiGLU</code>，再将激活结果乘以路由权重，最后送入第二个专家线性层（W2）。</p>
-<h2 id="_3">适用范围与限制</h2>
+<h2 id="_4">适用范围与限制</h2>
 <ul>
 <li>并行配置目前仅支持 <code>EP &gt; 1</code>、<code>TP = CP = PP = 1</code>，且专家总数能被 EP 整除。</li>
 <li>MegaMoE 替换整个 <code>routed_experts</code> 节点。启用前，从 <code>override.imports</code> 中移除作用于同一节点内部的 <code>token_dispatcher.*</code> 和 <code>swiglu_group.*</code> override，避免嵌套替换冲突。</li>
-<li>GraphTrainer 使用 <code>hmc_megamoe.bf16_graph</code> 或 <code>hmc_megamoe.block_fp8_graph</code> 时，将 <code>compile.ep_overlap.enabled</code> 设为 <code>False</code>，并将 <code>compile.pass_pipeline</code> 设为 <code>"mutation-functionalization"</code>。</li>
+<li>GraphTrainer 使用 <code>mega_moe.hmc</code> 时，设置 <code>use_fx=True</code>，将 <code>compile.ep_overlap.enabled</code> 设为 <code>False</code>，并将 <code>compile.pass_pipeline</code> 设为 <code>"mutation-functionalization"</code>。</li>
 <li>A5 上的 DeepSeek-V4 和 DeepSeek-V4.1 多模态模型可使用 <code>all_block_fp8</code> 配方。需安装 TorchAO-NPU 和支持 <code>precision="block_fp8"</code> 的 HyperMulticore，隐藏维度和专家中间维度均须为 64 的倍数。</li>
 </ul>
 <h3 id="a5-block-fp8-graphtrainer">A5 Block FP8 GraphTrainer</h3>
-<p><code>hmc_megamoe.block_fp8_graph</code> 需要支持显式前向状态输出的 HMC。
+<p>Block FP8 的 FX 路径需要支持显式前向状态输出的 HMC。
 <code>dsv4-mhc-moe-save</code> 保留 MegaMoE 的 W13 和路由状态，反向在 HMC 内恢复输入排列、量化和 SwiGLU 激活。
 反向仍会对 BF16 逻辑权重重新执行块量化。该配置不改变 eager 的保存策略。
-<code>block_fp8_graph</code> 默认将 <code>token_reduction=None</code> 透传给 HMC 预设（A5 默认 <code>aiv_bound</code> 预设下对应
-<code>"expert_order_fp32"</code>，依赖 UDMA）；与 eager <code>block_fp8</code> 默认固定 <code>"default"</code> 不同，如需在
+FX 路径默认将 <code>token_reduction=None</code> 透传给 HMC 预设（A5 默认 <code>aiv_bound</code> 预设下对应
+<code>"expert_order_fp32"</code>，依赖 UDMA）；与 eager 路径默认固定 <code>"default"</code> 不同，如需在
 FX 路径固定 <code>"default"</code>，可像 <code>block_compile</code> 配方一样在 override 参数中显式指定
 <code>token_reduction="default"</code>。</p>
 <h3 id="a5-block-fp8-eager">A5 Block FP8 eager</h3>
 <p>使用 <code>deepseek_v4_flash_43layers_16experts_eager_block_fp8_hmc_megamoe</code> 或
 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_hmc_megamoe</code>，搭配支持
-<code>precision="block_fp8"</code> 的 HMC。配方使用 <code>all_block_fp8</code> 和 <code>hmc_megamoe.block_fp8</code>。
+<code>precision="block_fp8"</code> 的 HMC。配方使用 <code>all_block_fp8</code> 和 <code>mega_moe.hmc</code>。
 保留 Dense 预量化白名单，单次前向中路由专家由 override 对本地 BF16 权重执行一次 Block MX 量化并共享给 HMC 前反向；当外层开启激活重计算（上述 eager 配方默认使用 <code>FullActivationRematConfig</code>）时，反向重放 <code>megamoe</code> 区域会重新量化。不支持路由专家 FSDP 预量化和 MXFP4 QAT。</p>
 <h3 id="a5-block-fp8-block_compile">A5 Block FP8 <code>block_compile</code></h3>
 <p>使用 <code>deepseek_v4_1_flash_40layers_24experts_multimodal_block_fp8_compile_hmc_megamoe</code>，通过
-<code>hmc_megamoe.block_fp8_graph</code>（<code>forward_dispatch_dtype="mxfp8"</code>、<code>token_reduction="default"</code>）接入
+<code>mega_moe.hmc</code>（<code>use_fx=True</code>、<code>forward_dispatch_dtype="mxfp8"</code>、<code>token_reduction="default"</code>）接入
 <code>torch.compile(fullgraph=True)</code>，并在 <code>activation_remat.save_regions</code> 中保留 <code>"*megamoe*"</code>
 以跳过反向对路由专家前向的重复计算。</p>
               
