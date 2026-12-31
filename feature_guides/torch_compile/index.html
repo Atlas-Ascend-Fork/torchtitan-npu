@@ -256,7 +256,7 @@
 <h2 id="deepseek-v41-fp8-localcompile">DeepSeek-V4.1 FP8 localcompile</h2>
 <p>DeepSeek-V4.1 Flash 的 FP8 局部编译测试配方在 8 张 A5 卡上使用 EP8、FSDP8、40 层、24 个路由专家和全量激活重算。
 为便于和逐层编译比较，配方沿用相同的轮询路由（<code>RoundRobinDeepSeekV41Router</code>）、40 步训练计划和融合算子配置，
-关闭 <code>model.block_compile</code>，默认启用下表中的六个区域。</p>
+关闭 <code>model.block_compile</code>，默认启用下表中的七个区域。</p>
 <p>启动前需<a href="../../user-guides/installation/">单独安装 torchao-npu</a>，并将 <code>HF_ASSETS_PATH</code> 设为包含
 <code>tokenizer.json</code> 的 DeepSeek-V4.1 分词器目录。在仓库根目录运行以下命令。</p>
 <pre><code class="language-bash">NGPU=8 MODULE=torchtitan_npu_recipes.tests.models.deepseek_v4_1 \
@@ -279,7 +279,11 @@
 </tr>
 <tr>
 <td><code>deepseek_v41_qkv_projection</code></td>
-<td><code>wq_a</code>、<code>q_norm</code>、<code>wq_b</code>、<code>wkv</code> 和 <code>kv_norm</code>，不含注意力输入归一化和 RoPE</td>
+<td><code>wq_a</code>、<code>q_norm</code>、<code>wq_b</code>、<code>wkv</code> 和 <code>kv_norm</code>，以及 Q 和滑窗 K 的 RoPE</td>
+</tr>
+<tr>
+<td><code>deepseek_v41_output_projection</code></td>
+<td>将注意力输出按头分组重排，执行逆向 RoPE 和分组投影 <code>wo_a</code></td>
 </tr>
 <tr>
 <td><code>sparse_indexer_aux_kl</code></td>
@@ -299,6 +303,9 @@
 </tr>
 </tbody>
 </table>
+<p>两个投影区域之间的稀疏注意力以 eager 模式执行，避免上下文并行时变化的注意力输入形状进入编译图。
+输出区域先按组排列各个 token，再按相同顺序重复位置索引。展平和 <code>wo_b</code> 在该区域外执行。
+关闭输出区域或使用逐层编译时，仍先执行逆向 RoPE，再按组投影。</p>
 <p>Engram、辅助 KL 损失和分块交叉熵分别设置 <code>max_fusion_size=1</code>。为限制 A5 上反向归约的工作区大小，
 Engram 还将 <code>realize_opcount_threshold</code> 和 <code>realize_reads_threshold</code> 设为 <code>1</code>。这些限制不影响同层的其他区域。
 默认情况下，路由专家沿用融合 SwiGLU 算子，局部编译从 W2 前的分数加权开始。</p>
@@ -588,7 +595,7 @@ Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子�
 <tr>
 <td>DeepSeek-V4.1 FP8 局部编译</td>
 <td><a href="#deepseek-v41-fp8-localcompile">配方及编译区域</a></td>
-<td>默认编译 Engram、QKV 投影、索引器辅助 KL 损失、W2 前的路由分数加权、最终 mHC 合并和分块交叉熵</td>
+<td>默认编译 Engram、含 RoPE 的 QKV 投影、分组输出投影、索引器辅助 KL 损失、W2 前的路由分数加权、最终 mHC 合并和分块交叉熵</td>
 </tr>
 <tr>
 <td>AscendC AutoFuse</td>
