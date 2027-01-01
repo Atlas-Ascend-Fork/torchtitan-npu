@@ -249,7 +249,7 @@
   bash scripts/run_train.sh
 </code></pre>
 <ul>
-<li><code>inductor</code> 后端下，仅在非 Round-Robin 路由且存在 <code>EP &gt; 1</code> 的 <code>AllToAllTokenDispatcher</code> 时降为 <code>fullgraph=False</code>，并将 <code>AllToAll</code> 的 <code>dispatch</code> 和 <code>combine</code> 保留在 eager；<code>RoundRobinDeepSeekV4Router</code>、<code>DeepEP</code>（<code>AscDeepEPTokenDispatcher</code>）与 <code>EP = 1</code> 保持 <code>fullgraph=True</code>。</li>
+<li><code>inductor</code> 后端下，Round-Robin 路由或所有 block 都自带 token dispatcher（<code>owns_token_dispatch=True</code>，如 <code>MegaMoE</code>、<code>MXMegaMoE</code>）时保持 <code>fullgraph=True</code>；其他非 Round-Robin 路由模型降为 <code>fullgraph=False</code>，并将 stock <code>AllToAllTokenDispatcher</code> 的 <code>dispatch</code> 和 <code>combine</code> 保留在 eager。</li>
 <li>在 arch22 上启用 <code>CP &gt; 1</code> 时，<code>compiles_under_cp</code> 返回 <code>False</code>，模型跳过 <code>block_compile</code>、输出告警并回退 eager。</li>
 <li>普通 <code>TrainerEx</code> 仍要求 <code>config.compile</code> 为 <code>None</code>；<code>model.block_compile</code> 配方默认将 <code>model.local_compile_regions</code> 置空，与 GraphTrainer 整步编译分属独立路径。</li>
 </ul>
@@ -590,7 +590,7 @@ Dynamo 的 <code>use_recursive_dict_tags_for_guards</code>，加快已匹配子�
 <tr>
 <td>DeepSeek-V4 按 Block 编译</td>
 <td><code>model.block_compile = ModelCompileConfig()</code></td>
-<td>在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 <code>TrainerEx</code> 仍要求 <code>config.compile</code> 为 <code>None</code>，配方默认将 <code>model.local_compile_regions</code> 置空。<code>inductor</code> 下仅非 Round-Robin 路由且使用 <code>EP &gt; 1</code> 的 <code>AllToAllTokenDispatcher</code> 时降为 <code>fullgraph=False</code>；<code>DeepEP</code> 与 <code>EP = 1</code> 保持 <code>fullgraph=True</code>；arch22 上 <code>CP &gt; 1</code> 自动跳过编译并告警回退 eager</td>
+<td>在 activation remat 之后、FSDP 之前编译各 decoder block 与 MTP block；普通 <code>TrainerEx</code> 仍要求 <code>config.compile</code> 为 <code>None</code>，配方默认将 <code>model.local_compile_regions</code> 置空。<code>inductor</code> 下 Round-Robin 路由或所有 block 自带 token dispatcher 时保持 <code>fullgraph=True</code>；其他非 Round-Robin 路由模型降为 <code>fullgraph=False</code>，并将 stock <code>AllToAllTokenDispatcher</code> 的 dispatch/combine 保留在 eager；arch22 上 <code>CP &gt; 1</code> 自动跳过编译并告警回退 eager</td>
 </tr>
 <tr>
 <td>DeepSeek-V4.1 FP8 局部编译</td>
