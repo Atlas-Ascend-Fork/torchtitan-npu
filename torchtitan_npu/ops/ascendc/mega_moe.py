@@ -7,6 +7,7 @@
 
 __all__ = ["MegaMoeSymmBufferHandle"]
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -151,9 +152,9 @@ def _npu_mega_moe_impl(
         activation = "swiglu"
     if activation != "swiglu":
         raise ValueError(f"npu_mega_moe currently supports activation='swiglu' only, got {activation!r}")
-    if activation_clamp is not None and activation_clamp <= 0.0:
+    if activation_clamp is not None and (not math.isfinite(activation_clamp) or activation_clamp <= 0.0):
         raise ValueError(
-            f"npu_mega_moe requires a positive activation_clamp (or None for no clamp); got {activation_clamp}."
+            f"npu_mega_moe requires a finite positive activation_clamp (or None for no clamp); got {activation_clamp}."
         )
     _validate_stock_weight_forms(l1_weights, l2_weights, shared_l1_weights, shared_l2_weights)
     # The gate/up projection axis flattens the same way on every platform; the

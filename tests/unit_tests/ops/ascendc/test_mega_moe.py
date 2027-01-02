@@ -115,8 +115,12 @@ def _re_routing(tokens: torch.Tensor, counts: torch.Tensor, per_token_scales: to
             start = end
         source_bounds.append(bounds)
     order = torch.tensor(
-        [index for local_expert in range(per_rank.shape[1]) for source in range(per_rank.shape[0])
-         for index in range(*source_bounds[source][local_expert])],
+        [
+            index
+            for local_expert in range(per_rank.shape[1])
+            for source in range(per_rank.shape[0])
+            for index in range(*source_bounds[source][local_expert])
+        ],
         dtype=torch.int64,
     )
     scales = None if per_token_scales is None else per_token_scales[order]
@@ -236,7 +240,7 @@ def test_non_positive_clamp_raises(mega_moe, monkeypatch):
         "swiglu",
     )
 
-    for clamp in (0.0, -1.0):
+    for clamp in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError, match="positive activation_clamp"):
             mega_moe._npu_mega_moe_impl(*args, clamp)
     mega_moe._npu_mega_moe_impl(*args, 10.0)
