@@ -230,6 +230,69 @@ def test_read_metadata_presents_logical_fp32_tensors(readers, tmp_path):
     ]
 
 
+def test_read_metadata_rejects_duplicate_physical_key_across_shards(readers, tmp_path):
+    prefix = "model.layers.0.self_attn.q_a_proj._weight_"
+    entries = {Q_A_FQN: _mx_entry("float8_e4m3fn")}
+    qdata = torch.ones(2, 64).to(torch.float8_e4m3fn)
+    _write_shard(tmp_path / "model_00001.safetensors", {prefix + "qdata": qdata}, entries)
+    _write_shard(tmp_path / "model_00002.safetensors", {prefix + "qdata": qdata}, entries)
+
+    with pytest.raises(ValueError, match="Duplicate tensor") as excinfo:
+        readers.ao_hf_storage.MxAOHuggingFaceStorageReader(str(tmp_path)).read_metadata()
+
+    message = str(excinfo.value)
+    assert prefix + "qdata" in message
+    assert "model_00001.safetensors" in message
+    assert "model_00002.safetensors" in message
+
+
+def test_read_metadata_rejects_conflicting_ao_metadata_across_shards(readers, tmp_path):
+    prefix = "model.layers.0.self_attn.q_a_proj._weight_"
+    entry_a = _mx_entry("float8_e4m3fn")
+    entry_b = json.loads(entry_a)
+    entry_b["_data"]["quant_axis"] = 0
+    entry_b = json.dumps(entry_b)
+    _write_shard(
+        tmp_path / "model_00001.safetensors",
+        {prefix + "qdata": torch.ones(2, 64).to(torch.float8_e4m3fn)},
+        {Q_A_FQN: entry_a},
+    )
+    _write_shard(
+        tmp_path / "model_00002.safetensors",
+        {prefix + "scale": torch.full((2, 1, 2), 127, dtype=torch.uint8)},
+        {Q_A_FQN: entry_b},
+    )
+
+    with pytest.raises(ValueError, match="AO metadata conflict") as excinfo:
+        readers.ao_hf_storage.MxAOHuggingFaceStorageReader(str(tmp_path)).read_metadata()
+
+    message = str(excinfo.value)
+    assert Q_A_FQN in message
+    assert "model_00001.safetensors" in message
+    assert "model_00002.safetensors" in message
+
+
+def test_read_metadata_rejects_logical_name_collision(readers, tmp_path):
+    prefix = "model.layers.0.self_attn.q_a_proj._weight_"
+    logical_name = "layers.0.attn.wq_a.weight"
+    _write_shard(
+        tmp_path / "model_00001.safetensors",
+        {
+            prefix + "qdata": torch.ones(2, 64).to(torch.float8_e4m3fn),
+            prefix + "scale": torch.full((2, 1, 2), 127, dtype=torch.uint8),
+            logical_name: torch.ones(2, 64, dtype=torch.bfloat16),
+        },
+        {Q_A_FQN: _mx_entry("float8_e4m3fn")},
+    )
+
+    with pytest.raises(ValueError, match="Logical tensor") as excinfo:
+        readers.ao_hf_storage.MxAOHuggingFaceStorageReader(str(tmp_path)).read_metadata()
+
+    message = str(excinfo.value)
+    assert logical_name in message
+    assert "model_00001.safetensors" in message
+
+
 def test_cpu_target_reads_without_an_accelerator_stream(readers, monkeypatch, tmp_path):
     expected = _build_ao_checkpoint(tmp_path)
     reader = readers.ao_hf_storage.MxAOHuggingFaceStorageReader(str(tmp_path))

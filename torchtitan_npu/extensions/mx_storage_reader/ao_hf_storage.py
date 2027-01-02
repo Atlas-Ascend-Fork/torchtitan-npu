@@ -261,6 +261,7 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
             return metadata
 
         ao_entries: dict[str, Any] = {}
+        ao_origins: dict[str, str] = {}
         physical: dict[str, _PhysicalTensor] = {}
         skipped: list[str] = []
 
@@ -274,10 +275,23 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                 skipped.append(safetensors_file)
                 continue
             for name, entry in shard_entries.items():
-                ao_entries.setdefault(name, entry)
+                if name in ao_entries:
+                    if ao_entries[name] != entry:
+                        raise ValueError(
+                            f"AO metadata conflict for {name!r}: shards {ao_origins[name]} and "
+                            f"{safetensors_file} disagree"
+                        )
+                else:
+                    ao_entries[name] = entry
+                    ao_origins[name] = safetensors_file
             for key, info in header.items():
                 if key == "__metadata__" or not isinstance(info, dict):
                     continue
+                previous = physical.get(key)
+                if previous is not None:
+                    raise ValueError(
+                        f"Duplicate tensor {key!r} across shards {previous.relative_path} and {safetensors_file}"
+                    )
                 physical[key] = _PhysicalTensor(
                     key=key,
                     relative_path=safetensors_file,
@@ -296,6 +310,7 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
             logger.warning("Ignoring %d shard(s) without AO protocol metadata: %s", len(skipped), preview)
 
         state_dict_metadata: dict[str, TensorStorageMetadata] = {}
+        metadata_origins: dict[str, str] = {}
         storage_data: dict[MetadataIndex, _HFStorageInfo] = {}
         logical_regions: dict[str, AOQuantizedRegion] = {}
         quantized_keys = self._quantized_physical_keys(ao_entries)
@@ -308,6 +323,7 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                 size=tensor.size,
                 chunks=[ChunkStorageMetadata(offsets=torch.Size((0,) * len(tensor.size)), sizes=tensor.size)],
             )
+            metadata_origins[key] = tensor.relative_path
             storage_data[MetadataIndex(key, torch.Size((0,) * len(tensor.size)))] = _HFStorageInfo(
                 relative_path=tensor.relative_path,
                 shape=tensor.size,
@@ -319,12 +335,18 @@ class MxAOHuggingFaceStorageReader(HuggingFaceStorageReader):
                 continue
             regions = self._expand_mx_tensor(fqn, entry, physical)
             for logical_fqn, region in regions.items():
+                if logical_fqn in state_dict_metadata:
+                    raise ValueError(
+                        f"Logical tensor {logical_fqn!r} from MX entry {fqn!r} in {region.qdata.relative_path} "
+                        f"collides with metadata from {metadata_origins[logical_fqn]}"
+                    )
                 size = region.logical_size
                 state_dict_metadata[logical_fqn] = TensorStorageMetadata(
                     properties=TensorProperties(dtype=torch.float32),
                     size=size,
                     chunks=[ChunkStorageMetadata(offsets=torch.Size((0, 0)), sizes=size)],
                 )
+                metadata_origins[logical_fqn] = region.qdata.relative_path
                 storage_data[MetadataIndex(logical_fqn, torch.Size((0, 0)))] = _HFStorageInfo(
                     relative_path=region.qdata.relative_path,
                     shape=size,
